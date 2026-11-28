@@ -34,6 +34,7 @@
 #include <QImageReader>
 #include <QFileInfo>
 #include <QGraphicsRectItem>
+#include <QGraphicsPathItem>
 #include <QGraphicsPixmapItem>
 #include <QGraphicsScene>
 #include <QImage>
@@ -1271,6 +1272,35 @@ int main(int argc, char **argv)
     assert(regions->selectedItems().isEmpty() && regions->count() == 2);
     recognizeSelection(1);
     assert(regionWords->count() == 2 && regions->selectedItems().isEmpty());
+    auto *selectWords = pageView->wordSelectionAction();
+    assert(selectWords->isCheckable() && !selectWords->isChecked());
+    assert(regionWindow.findChild<QMenu *>("pageToolsMenu")->actions().contains(selectWords));
+    auto *selectWordsButton = qobject_cast<QToolButton *>(imageTools->widgetForAction(selectWords));
+    assert(selectWordsButton);
+    selectWordsButton->click();
+    assert(selectWords->isChecked());
+    {
+        yagf::ui::PageView reopened;
+        assert(reopened.wordSelectionAction()->isChecked());
+    }
+    QVector<QRectF> wordBounds(2);
+    for (const auto *item : pageView->scene()->items())
+        if (auto *word = qgraphicsitem_cast<const QGraphicsPathItem *>(item); word && word->data(0).isValid())
+            wordBounds[word->data(0).toInt()] = word->sceneBoundingRect();
+    assert(!wordBounds[0].isEmpty() && !wordBounds[1].isEmpty());
+    QTest::mouseClick(pageView->viewport(), Qt::LeftButton, {}, pageView->mapFromScene(wordBounds[0].center()));
+    assert(regionWords->selectedItems().size() == 1 && regionWords->item(0)->isSelected());
+    assert(regionWindow.findChild<QTextEdit *>("recognizedTextEditor")->toPlainText() == regionWords->item(0)->text());
+    const auto both = pageView->mapFromScene(wordBounds[0].united(wordBounds[1])).boundingRect();
+    QTest::mousePress(pageView->viewport(), Qt::LeftButton, {}, both.bottomRight());
+    QTest::mouseMove(pageView->viewport(), both.topLeft());
+    QTest::mouseRelease(pageView->viewport(), Qt::LeftButton, {}, both.topLeft());
+    assert(regionWords->selectedItems().size() == 2 && regions->count() == 2 && regions->selectedItems().isEmpty());
+    QTest::keyClick(pageView, Qt::Key_Escape);
+    assert(regionWords->selectedItems().isEmpty());
+    selectWordsButton->click();
+    QTest::mouseClick(pageView->viewport(), Qt::LeftButton, {}, pageView->mapFromScene(regionBox(0).center()));
+    assert(!selectWords->isChecked() && regions->item(0)->isSelected());
     regions->setCurrentRow(0, QItemSelectionModel::ClearAndSelect);
     QTest::mouseClick(regions->viewport(), Qt::LeftButton, Qt::ControlModifier,
                       regions->visualItemRect(regions->item(1)).center());
