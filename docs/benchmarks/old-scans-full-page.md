@@ -32,6 +32,14 @@ For 62 references with independently reviewed source rectangles, the evaluator c
 
 A well-covered box may still contain several neighboring expressions. The next reader experiment can compare the 25 missed readings from tightly localized boxes with readings from their manually verified crops. This isolates the effect of crop boundaries on the same expressions. A separate reader check on 44 manually isolated formulas from Bass, LNM 966 and Dudeney scored 9/44 for both pretrained UniMERNet and the trained candidate.
 
+## Retry separated display rows
+
+When UniMERNet leaves a detected display crop incomplete, YAGF can use the remaining page time to reread rows separated by an ink-free gap. A recovered row must have balanced braces and a top-level relation. The retry preserves each row's source rectangle and skips rows that substantially overlap a completed formula crop.
+
+A controlled CPU run used the same three detector boxes on `2_pg39` with a 22-second decoder limit and a 160-second page budget. Both first passes left the two stacked display crops incomplete. The retry recovered three individual readings, of which one passed the strict whole-expression comparison. The score across the 17 rules on that page rose from 0 to 1. The input boxes were `[160,120,742,372]`, `[147,454,708,605]`, and `[184,710,653,750]`, in page pixels from left, top to right, bottom.
+
+Under the normal full-page settings on `1_pg10`, `2_pg39`, `2_pg238`, and `3_pg204`, the updated run passed the same 15 of 54 rules as the previous recorded run. Neither run placed a formula in any of the three reviewed prose regions on these pages. The controlled result isolates a recovery under a shorter decoder limit. The 36-page score above is from the earlier pipeline.
+
 ## Reproduce the page run
 
 Configure the detector, reader and local Tesseract language data as in the [user guide](../user-guide.md). This run used English Tesseract, PDF-Extract-Kit 1.0 MFD, the UniMERNet small 2503 weights and CPU inference. Use the 36 frozen PNGs, the official Old Scans Math JSONL rules and the archived olmOCR KaTeX renderer. The scorer environment needs Playwright, a compatible Chrome executable and the renderer’s Python dependencies.

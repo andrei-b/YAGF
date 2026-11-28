@@ -5,12 +5,15 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import sys
 import time
 
 import numpy as np
 from PIL import Image
-import torch
+
+
+INCOMPLETE_FORMULA = "UniMERNet returned no complete formula"
 
 
 def detect(path):
@@ -32,6 +35,7 @@ def detect(path):
 
 
 def decode(model, views, timeout, max_tokens=256):
+    import torch
     from transformers import VisionEncoderDecoderModel
     pixels = torch.stack(views)
     if pixels.shape[1] == 1:
@@ -44,7 +48,123 @@ def decode(model, views, timeout, max_tokens=256):
             for ids, latex in zip(tokens, decoded, strict=True)]
 
 
+def separate_display_rows(gray, box):
+    """Find stacked, independently spaced ink bands inside a failed crop."""
+    x, y, right, bottom = box
+    width, height = right - x, bottom - y
+    if height < 48 or width < height:
+        return []
+    ink = np.asarray(gray.crop(box)) < 160
+    occupied = ink.any(axis=1)
+    if not occupied.any():
+        return []
+    blank_bands = np.flatnonzero(np.diff(np.r_[True, occupied, True])).reshape(-1, 2)
+    min_gap = max(4, min(8, height // 40))
+    min_band = max(12, height // 12)
+    cuts = [0, height]
+    for start, end in sorted(blank_bands, key=lambda gap: gap[0] - gap[1]):
+        if start == 0 or end == height or end - start < min_gap:
+            continue
+        middle = int((start + end) // 2)
+        if all(abs(middle - other) >= min_band for other in cuts):
+            cuts.append(middle)
+    if not 3 <= len(cuts) <= 5:
+        return []
+
+    bands = []
+    cuts.sort()
+    for top, end in zip(cuts, cuts[1:]):
+        ys, xs = np.nonzero(ink[top:end])
+        if not ys.size:
+            continue
+        ink_height = int(ys.max() - ys.min() + 1)
+        left, last = int(xs.min()), int(xs.max()) + 1
+        if ink_height >= 10 and last - left >= ink_height:
+            margin = max(2, ink_height // 10)
+            bands.append((ink_height, (x + max(0, left - margin), y + top,
+                                      x + min(width, last + margin), y + end)))
+    if not bands:
+        return []
+    # Very short bands often contain prose above a displayed derivation, an
+    # equation number, or a piece of a divided fraction.
+    tallest = max(ink_height for ink_height, _ in bands)
+    boxes = [band for ink_height, band in bands if ink_height * 2 >= tallest]
+    return boxes if len(boxes) >= 2 else []
+
+
+def has_complete_relation(latex):
+    """A retry must read a complete equation/inequality or a continuation row."""
+    depth = 0
+    relation = False
+    for token in re.finditer(r"\\[A-Za-z]+|\\.|[{}=<>]", latex):
+        value = token.group()
+        if value == "{":
+            depth += 1
+        elif value == "}":
+            depth -= 1
+            if depth < 0:
+                return False
+        elif depth == 0 and value in {"=", "<", ">", r"\le", r"\leq", r"\ge", r"\geq",
+                                     r"\approx", r"\equiv", r"\ne", r"\neq"}:
+            relation |= bool(re.search(r"[\w\\]", latex[token.end():]))
+    return depth == 0 and relation
+
+
+def substantially_overlaps(first, second):
+    x, y, right, bottom = first
+    a, b, c, d = second
+    shared = max(0, min(right, c) - max(x, a)) * max(0, min(bottom, d) - max(y, b))
+    return shared * 2 >= min((right - x) * (bottom - y), (c - a) * (d - b))
+
+
+def retry_display_rows(image, model, rows, deadline, timeout):
+    """Spend spare page time on failed detector crops, keeping completed readings."""
+    if time.monotonic() >= deadline:
+        return []
+    seen = set()
+    completed = []
+    candidates = []
+    for row in rows:
+        x, y, width, height = row["box"]
+        parent = (x, y, x + width, y + height)
+        seen.add(parent)
+        if row.get("text"):
+            completed.append(parent)
+        elif row["label"] == "isolated" and row.get("error") == INCOMPLETE_FORMULA:
+            candidates.append((parent, row["box"]))
+
+    if not candidates:
+        return []
+    gray = image.convert("L")
+    recovered = []
+    for parent, parent_box in candidates:
+        if time.monotonic() >= deadline:
+            break
+        bands = [box for box in separate_display_rows(gray, parent)
+                 if box not in seen and not any(substantially_overlaps(box, old) for old in completed)]
+        for start in range(0, len(bands), 3):
+            batch = bands[start:start + 3]
+            try:
+                views = [model.transform(np.asarray(image.crop(box).convert("RGB"))) for box in batch]
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                readings = decode(model, views, min(remaining, timeout))
+            except (RuntimeError, ValueError):
+                continue
+            for box, text in zip(batch, readings, strict=True):
+                if not has_complete_relation(text):
+                    continue
+                x, y, right, bottom = box
+                recovered.append(dict(box=[x, y, right - x, bottom - y], text=text,
+                                      label="isolated", retry_parent=parent_box))
+                seen.add(box)
+                completed.append(box)
+    return recovered
+
+
 def recognize(args):
+    import torch
     sys.path.insert(0, str(Path(os.environ["YAGF_UNIMERNET_SOURCE"]).resolve()))
     from mineru.model.mfr.unimernet.unimernet_hf import UnimernetModel
     deadline = time.monotonic() + args.time_budget
@@ -77,12 +197,18 @@ def recognize(args):
                         if latex:
                             entry["text"] = latex
                         else:
-                            entry["error"] = "UniMERNet returned no complete formula"
+                            entry["error"] = INCOMPLETE_FORMULA
                 except (RuntimeError, ValueError) as error:
                     for entry in entries:
                         entry["error"] = str(error)
             rows.extend(entries)
             print("YAGF_PROGRESS "+json.dumps(dict(done=len(rows), total=len(regions))), file=sys.stderr, flush=True)
+        if not args.boxes:
+            retry_deadline = min(deadline, time.monotonic() + args.crop_timeout)
+            recovered = retry_display_rows(image, model, rows, retry_deadline, args.crop_timeout)
+            if recovered:
+                rows.extend(recovered)
+                rows.sort(key=lambda row: (2 * row["box"][1] + row["box"][3], row["box"][0]))
     return rows
 
 

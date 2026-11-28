@@ -199,6 +199,8 @@ To try the higher-resolution retry, launch YAGF with `YAGF_MATH_RETRY_POLICY` se
 
 For the local PDF-Extract-Kit detector and UniMERNet reader, set these environment variables before launching YAGF. Select the local formula provider and use **Recognize** on an unmarked page. YAGF reads detected expressions in their original page coordinates and keeps the native prose. Explicit formula crops go directly to UniMERNet.
 
+If a detected display crop fails to produce a complete reading and has clearly separated rows, YAGF uses the remaining page time to read those rows individually. A recovered equation is placed at its own source rectangle. Unread areas keep the Tesseract reading.
+
 | Variable | Local path |
 | --- | --- |
 | `YAGF_UNIMERNET_PYTHON` | Python executable in an environment containing PyTorch, Transformers, Ultralytics, Pillow and NumPy |
