@@ -70,8 +70,10 @@ public:
     void fitPage();
     void zoomBy(qreal factor);
     QToolBar *imageTools() const { return imageToolbar; }
+    QAction *wordSelectionAction() const { return selectWordsAction; }
 signals:
     void wordClicked(int index);
+    void wordsSelected(const QVector<int> &indices);
     void regionSelected(const QRectF &bounds);
     void regionActivated(int index, bool toggle = false);
     void regionChanged(int index, const QRectF &bounds);
@@ -94,6 +96,7 @@ protected:
 signals:
     void inputDropped(const QMimeData *mime);
 private:
+    int wordAt(const QPoint &position) const;
     void updateRegionDrag(const QPoint &position);
     void positionImageToolbar();
     void updateImageToolbar(const QPoint &position);
@@ -103,6 +106,7 @@ private:
     QPointF regionAnchor;
     QRect drawingRegion;
     std::optional<QPoint> panPosition;
+    std::optional<QPoint> wordSelectionStart;
     bool fitMode = true;
     int activeRegionIndex = -1;
     int editingRegionIndex = -1;
@@ -112,6 +116,7 @@ private:
     QGraphicsRectItem *editingRegionItem = nullptr;
     QToolBar *imageToolbar = nullptr;
     QAction *pinImageToolbar = nullptr;
+    QAction *selectWordsAction = nullptr;
     QTimer *hideImageToolbar = nullptr;
 };
 
@@ -199,6 +204,7 @@ private:
     void reviewSelectedWord();
     void showDocument();
     void selectWord(int index);
+    void selectWords(const QVector<int> &indices, bool centerOnWord = false);
     void selectRegion(const QRectF &bounds);
     void activateImageRegion(int index, bool toggle = false);
     void moveImageRegion(int index, const QRectF &bounds);

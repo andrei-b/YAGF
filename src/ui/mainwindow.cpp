@@ -355,6 +355,21 @@ PageView::PageView(QWidget *parent) : QGraphicsView(parent), rubberBand(new QRub
     qobject_cast<QToolButton *>(imageToolbar->widgetForAction(fit))->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
     auto *in = imageToolbar->addAction(QIcon(":/legacy/larger.png"), tr("Zoom in"), this, [this] { zoomBy(1.25); });
     in->setObjectName("zoomInAction");
+    selectWordsAction = imageToolbar->addAction(tr("Select words"));
+    selectWordsAction->setObjectName("selectWordsAction");
+    selectWordsAction->setCheckable(true);
+    selectWordsAction->setChecked(QSettings("YAGF", "YAGF Revival").value("view/selectWords", false).toBool());
+    selectWordsAction->setToolTip(tr("Click a recognized word or drag around several words. Turn off to draw or edit blocks."));
+    qobject_cast<QToolButton *>(imageToolbar->widgetForAction(selectWordsAction))->setToolButtonStyle(Qt::ToolButtonTextOnly);
+    viewport()->setCursor(selectWordsAction->isChecked() ? Qt::IBeamCursor : Qt::CrossCursor);
+    connect(selectWordsAction, &QAction::toggled, this, [this](bool enabled) {
+        QSettings("YAGF", "YAGF Revival").setValue("view/selectWords", enabled);
+        if (wordSelectionStart) {
+            wordSelectionStart.reset();
+            rubberBand->hide();
+        }
+        viewport()->setCursor(enabled ? Qt::IBeamCursor : Qt::CrossCursor);
+    });
     pinImageToolbar = imageToolbar->addAction(toolbarPinIcon(), tr("Pinned"));
     pinImageToolbar->setObjectName("pinImageToolbarAction");
     pinImageToolbar->setCheckable(true);
@@ -445,6 +460,14 @@ void PageView::zoomBy(qreal factor)
     scale(factor, factor);
 }
 
+int PageView::wordAt(const QPoint &position) const
+{
+    for (auto *hit : items(position))
+        if (auto *box = qgraphicsitem_cast<QGraphicsPathItem *>(hit); box && box->data(0).isValid())
+            return box->data(0).toInt();
+    return -1;
+}
+
 void PageView::mousePressEvent(QMouseEvent *event)
 {
     if (event->button() == Qt::MiddleButton) {
@@ -453,18 +476,21 @@ void PageView::mousePressEvent(QMouseEvent *event)
         event->accept();
         return;
     }
-    if (event->button() == Qt::LeftButton &&
-        event->modifiers().testFlag(Qt::ControlModifier)) {
-        for (QGraphicsItem *hit : items(event->pos()))
-            if (auto *box = qgraphicsitem_cast<QGraphicsPathItem *>(hit);
-                box && box->data(0).isValid()) {
-                emit wordClicked(box->data(0).toInt());
+    if (event->button() == Qt::LeftButton) {
+        setFocus();
+        if (selectWordsAction->isChecked()) {
+            wordSelectionStart = event->pos();
+            event->accept();
+            return;
+        }
+        if (event->modifiers().testFlag(Qt::ControlModifier)) {
+            const int word = wordAt(event->pos());
+            if (word >= 0) {
+                emit wordClicked(word);
                 event->accept();
                 return;
             }
-    }
-    if (event->button() == Qt::LeftButton) {
-        setFocus();
+        }
         if (auto *item = qgraphicsitem_cast<QGraphicsRectItem *>(itemAt(event->pos()));
             item && item->data(1).isValid()) {
             const int index = item->data(1).toInt();
@@ -578,14 +604,21 @@ void PageView::mouseMoveEvent(QMouseEvent *event)
         event->accept();
         return;
     }
+    if (wordSelectionStart) {
+        rubberBand->setGeometry(QRect(*wordSelectionStart, event->pos()).normalized());
+        rubberBand->setVisible((event->pos() - *wordSelectionStart).manhattanLength() >= QApplication::startDragDistance());
+        event->accept();
+        return;
+    }
     if (editingRegionItem || rubberBand->isVisible()) {
         updateRegionDrag(event->pos());
         event->accept();
         return;
     }
     if (event->buttons() == Qt::NoButton) {
-        Qt::CursorShape cursor = Qt::CrossCursor;
-        if (auto *item = qgraphicsitem_cast<QGraphicsRectItem *>(itemAt(event->pos()));
+        const bool words = selectWordsAction->isChecked();
+        Qt::CursorShape cursor = words ? Qt::IBeamCursor : Qt::CrossCursor;
+        if (auto *item = words ? nullptr : qgraphicsitem_cast<QGraphicsRectItem *>(itemAt(event->pos()));
             item && item->data(1).isValid()) {
             const QRectF box = item->rect();
             const QPointF point = mapToScene(event->pos());
@@ -606,7 +639,25 @@ void PageView::mouseReleaseEvent(QMouseEvent *event)
 {
     if (event->button() == Qt::MiddleButton && panPosition) {
         panPosition.reset();
-        viewport()->setCursor(Qt::CrossCursor);
+        viewport()->setCursor(selectWordsAction->isChecked() ? Qt::IBeamCursor : Qt::CrossCursor);
+        event->accept();
+        return;
+    }
+    if (event->button() == Qt::LeftButton && wordSelectionStart) {
+        const QPoint start = *wordSelectionStart;
+        wordSelectionStart.reset();
+        rubberBand->hide();
+        QVector<int> words;
+        if ((event->pos() - start).manhattanLength() < QApplication::startDragDistance()) {
+            const int word = wordAt(event->pos());
+            if (word >= 0) words.append(word);
+        } else {
+            const auto selection = QRect(start, event->pos()).normalized();
+            for (auto *hit : items(selection, Qt::IntersectsItemShape))
+                if (auto *box = qgraphicsitem_cast<QGraphicsPathItem *>(hit); box && box->data(0).isValid())
+                    words.append(box->data(0).toInt());
+        }
+        emit wordsSelected(words);
         event->accept();
         return;
     }
@@ -654,12 +705,19 @@ void PageView::contextMenuEvent(QContextMenuEvent *event)
 
 void PageView::keyPressEvent(QKeyEvent *event)
 {
+    if (selectWordsAction->isChecked() && event->key() == Qt::Key_Escape) {
+        wordSelectionStart.reset();
+        rubberBand->hide();
+        emit wordsSelected({});
+        event->accept();
+        return;
+    }
     if (event->key() == Qt::Key_Escape && !editingRegionItem && !rubberBand->isVisible()) {
         emit regionActivated(-1);
         event->accept();
         return;
     }
-    if (activeRegionIndex >= 0 &&
+    if (!selectWordsAction->isChecked() && activeRegionIndex >= 0 &&
         (event->key() == Qt::Key_Delete || event->key() == Qt::Key_Backspace)) {
         emit regionDeleteRequested(activeRegionIndex);
         event->accept();
@@ -1172,10 +1230,11 @@ MainWindow::MainWindow()
     scene = new QGraphicsScene(this);
     view->setScene(scene);
     view->setAcceptDrops(true);
-    view->setToolTip(tr("Drag to draw a region. Shift-click regions to toggle selection. Click empty space to clear it. Middle-drag to pan."));
+    view->setToolTip(tr("Drag to draw a block. Shift-click blocks to toggle selection. Ctrl-click a word to select it, or turn on Select words. Middle-drag to pan."));
     view->setRenderHint(QPainter::Antialiasing);
     view->setBackgroundBrush(QColor(QStringLiteral("#e9eef5")));
     auto *imageTools = view->imageTools();
+    pageToolsMenu->addAction(view->wordSelectionAction());
     imageTools->addSeparator();
     rotateLeftAction = imageTools->addAction(QIcon(":/actions/rotate-left.png"), tr("Rotate image left"));
     rotateLeftAction->setObjectName("rotateImageLeftAction");
@@ -1442,6 +1501,7 @@ MainWindow::MainWindow()
     connect(reviewWordButton, &QPushButton::clicked, this, &MainWindow::reviewSelectedWord);
     connect(selectionEditor, &QTextEdit::textChanged, this, [this] { editorPending = true; teachSymbolAction->setEnabled(false); });
     connect(view, &PageView::wordClicked, this, &MainWindow::selectWord);
+    connect(view, &PageView::wordsSelected, this, [this](const QVector<int> &indices) { selectWords(indices); });
     connect(wordList, &QListWidget::itemSelectionChanged, this, [this] {
         QStringList ids;
         for (QListWidgetItem *item : wordList->selectedItems()) {
@@ -3451,16 +3511,22 @@ void MainWindow::showDocument()
 void MainWindow::selectWord(int index)
 {
     if (index < 0 || index >= wordBoxes.size()) return;
-    const QString id = displayedWords.at(index)->id;
+    selectWords({index}, true);
+}
+
+void MainWindow::selectWords(const QVector<int> &indices, bool centerOnWord)
+{
+    QStringList ids;
+    for (int index : indices)
+        if (index >= 0 && index < displayedWords.size()) ids.append(displayedWords.at(index)->id);
     if (!maybeApplyEditor()) return;
-    const QVector<int> matches = indicesForIds({id});
-    if (matches.isEmpty()) return;
-    index = matches.first();
+    const QVector<int> matches = indicesForIds(ids);
+    if (matches.isEmpty() && !indices.isEmpty()) return;
     selectedRegionIds.clear();
     selectedImageRegion = -1;
     refreshImageRegionSelection(false);
-    updateSelection({index});
-    view->centerOn(wordBoxes.at(index));
+    updateSelection(matches);
+    if (centerOnWord && !matches.isEmpty()) view->centerOn(wordBoxes.at(matches.first()));
 }
 
 bool MainWindow::captureLayoutEdit(OcrPage &page, const QImage &image, const QVector<ImageRegion> &proposed,
