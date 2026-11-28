@@ -40,6 +40,12 @@ A controlled CPU run used the same three detector boxes on `2_pg39` with a 22-se
 
 Under the normal full-page settings on `1_pg10`, `2_pg39`, `2_pg238`, and `3_pg204`, the updated run passed the same 15 of 54 rules as the previous recorded run. Neither run placed a formula in any of the three reviewed prose regions on these pages. The controlled result isolates a recovery under a shorter decoder limit. The 36-page score above is from the earlier pipeline.
 
+### Reread a selected multiline equation
+
+UniMERNet now requires a decoder end token and closed LaTeX groups and environments. For a selected crop with an incomplete reading, it rereads rows separated by blank space and combines them into one formula if every row is readable. The combined result keeps the selected rectangle. Continuation rows that start with a relation can align on that relation.
+
+On the four multiline crops in the Hardy and Thompson pilot, the frozen whole-formula score was 0/4 in both runs. For `thompson-58-08`, the retry recovered the omitted `+2ax^5+2bx` in the third row and matched the derivation in a separate rendered comparison that included the comma printed at the end of the scan. The frozen reference omits that comma. The selected crop took 26.1 seconds with the retry on the local CPU. For `thompson-172-05`, the retry recovered the last row and misread an exponent in the first row.
+
 ## Reproduce the page run
 
 Configure the detector, reader and local Tesseract language data as in the [user guide](../user-guide.md). This run used English Tesseract, PDF-Extract-Kit 1.0 MFD, the UniMERNet small 2503 weights and CPU inference. Use the 36 frozen PNGs, the official Old Scans Math JSONL rules and the archived olmOCR KaTeX renderer. The scorer environment needs Playwright, a compatible Chrome executable and the renderer’s Python dependencies.

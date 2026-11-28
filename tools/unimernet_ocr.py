@@ -14,6 +14,32 @@ from PIL import Image
 
 
 INCOMPLETE_FORMULA = "UniMERNet returned no complete formula"
+LATEX_STRUCTURE = re.compile(r"\\(begin|end)\s*\{([^{}]+)\}|\\[A-Za-z]+|\\.|[{}]")
+SINGLE_ROW_ARRAY = re.compile(r"\\begin\s*\{\s*array\s*\}\s*\{[lcr\s]+\}(.*?)\\end\s*\{\s*array\s*\}", re.DOTALL)
+
+
+def complete_latex(text):
+    if not text.strip():
+        return False
+    braces = 0
+    environments = []
+    for match in LATEX_STRUCTURE.finditer(text):
+        command, environment = match.groups()
+        token = match.group()
+        if command == "begin":
+            environments.append(environment.strip())
+        elif command == "end":
+            if not environments or environments.pop() != environment.strip():
+                return False
+        elif token in (r"\begin", r"\end"):
+            return False
+        elif token == "{":
+            braces += 1
+        elif token == "}":
+            braces -= 1
+            if braces < 0:
+                return False
+    return braces == 0 and not environments
 
 
 def detect(path):
@@ -42,13 +68,13 @@ def decode(model, views, timeout, max_tokens=256):
         pixels = pixels.repeat(1, 3, 1, 1)
     tokens = VisionEncoderDecoderModel.generate(
         model, pixel_values=pixels, do_sample=False, max_new_tokens=max_tokens,
-        max_time=timeout, decoder_start_token_id=model.tokenizer.bos_token_id)
+        max_time=timeout, forced_eos_token_id=None, decoder_start_token_id=model.tokenizer.bos_token_id)
     decoded = model._decode_generate_outputs(tokens, return_full_result=False)["fixed_str"]
-    return [latex.strip() if model.tokenizer.eos_token_id in ids[1:].tolist() else ""
+    return [latex.strip() if model.tokenizer.eos_token_id in ids[1:].tolist() and complete_latex(latex) else ""
             for ids, latex in zip(tokens, decoded, strict=True)]
 
 
-def separate_display_rows(gray, box):
+def separate_display_rows(gray, box, *, preserve_all=False):
     """Find stacked, independently spaced ink bands inside a failed crop."""
     x, y, right, bottom = box
     width, height = right - x, bottom - y
@@ -85,6 +111,10 @@ def separate_display_rows(gray, box):
                                       x + min(width, last + margin), y + end)))
     if not bands:
         return []
+    if preserve_all:
+        # Reassembly must account for every physical row, including shorter
+        # continuation lines underneath a tall fraction.
+        return [band for _, band in bands] if len(bands) == len(cuts) - 1 else []
     # Very short bands often contain prose above a displayed derivation, an
     # equation number, or a piece of a divided fraction.
     tallest = max(ink_height for ink_height, _ in bands)
@@ -92,10 +122,10 @@ def separate_display_rows(gray, box):
     return boxes if len(boxes) >= 2 else []
 
 
-def has_complete_relation(latex):
+def relation_offset(latex):
     """A retry must read a complete equation/inequality or a continuation row."""
     depth = 0
-    relation = False
+    relation = None
     for token in re.finditer(r"\\[A-Za-z]+|\\.|[{}=<>]", latex):
         value = token.group()
         if value == "{":
@@ -103,11 +133,66 @@ def has_complete_relation(latex):
         elif value == "}":
             depth -= 1
             if depth < 0:
-                return False
-        elif depth == 0 and value in {"=", "<", ">", r"\le", r"\leq", r"\ge", r"\geq",
-                                     r"\approx", r"\equiv", r"\ne", r"\neq"}:
-            relation |= bool(re.search(r"[\w\\]", latex[token.end():]))
-    return depth == 0 and relation
+                return None
+        elif relation is None and depth == 0 and value in {
+                "=", "<", ">", r"\le", r"\leq", r"\ge", r"\geq", r"\approx", r"\equiv", r"\ne", r"\neq"}:
+            if re.search(r"[\w\\]", latex[token.end():]):
+                relation = token.start()
+    return relation if depth == 0 else None
+
+
+def has_complete_relation(latex):
+    return complete_latex(latex) and relation_offset(latex) is not None
+
+
+def unwrap_row_group(text):
+    """Remove outer grouping that encloses the entire row or array cell."""
+    while text.startswith("{") and text.endswith("}") and complete_latex(text[1:-1]):
+        text = text[1:-1].strip()
+    return text
+
+
+def reassemble_display_rows(readings):
+    """Keep a separated derivation as one editable formula."""
+    rows, offsets = [], []
+    for reading in readings:
+        row = unwrap_row_group(reading.strip())
+        # UniMERNet can use single-row arrays to represent a wide gap between
+        # operands. Within a verified row, remove the table alignment wrapper.
+        array = SINGLE_ROW_ARRAY.fullmatch(row)
+        if array:
+            row = " ".join(unwrap_row_group(cell.strip()) for cell in re.split(r"(?<!\\)&", array[1]))
+        if any(mark in row for mark in (r"\\", r"\begin", r"\end")) or not complete_latex(row):
+            return ""
+        offset = relation_offset(row)
+        if offset is None:
+            return ""
+        rows.append(row)
+        offsets.append(offset)
+    if len(rows) < 2 or offsets[0] == 0:
+        return ""
+    environment = "gathered"
+    if 0 in offsets[1:]:
+        environment = "aligned"
+        rows = [row[:offset] + "&" + row[offset:] for row, offset in zip(rows, offsets, strict=True)]
+    return rf"\begin{{{environment}}}" + r" \\ ".join(rows) + rf"\end{{{environment}}}"
+
+
+def recover_display_formula(image, model, box, deadline, timeout, max_tokens=256):
+    if time.monotonic() >= deadline:
+        return ""
+    crop = image.crop(box)
+    bands = separate_display_rows(crop.convert("L"), (0, 0, *crop.size), preserve_all=True)
+    if not bands:
+        return ""
+    try:
+        views = [model.transform(np.asarray(crop.crop(band).convert("RGB"))) for band in bands]
+        remaining = deadline - time.monotonic()
+        if remaining > 0:
+            return reassemble_display_rows(decode(model, views, min(remaining, timeout), max_tokens))
+    except (RuntimeError, ValueError):
+        pass
+    return ""
 
 
 def substantially_overlaps(first, second):
@@ -203,12 +288,24 @@ def recognize(args):
                         entry["error"] = str(error)
             rows.extend(entries)
             print("YAGF_PROGRESS "+json.dumps(dict(done=len(rows), total=len(regions))), file=sys.stderr, flush=True)
+        retry_deadline = min(deadline, time.monotonic() + args.crop_timeout)
         if not args.boxes:
-            retry_deadline = min(deadline, time.monotonic() + args.crop_timeout)
             recovered = retry_display_rows(image, model, rows, retry_deadline, args.crop_timeout)
             if recovered:
                 rows.extend(recovered)
                 rows.sort(key=lambda row: (2 * row["box"][1] + row["box"][3], row["box"][0]))
+        else:
+            for entry in rows:
+                if time.monotonic() >= retry_deadline:
+                    break
+                if entry.get("error") != INCOMPLETE_FORMULA:
+                    continue
+                x, y, width, height = entry["box"]
+                text = recover_display_formula(image, model, (x, y, x + width, y + height),
+                                               retry_deadline, args.crop_timeout)
+                if text:
+                    entry.pop("error")
+                    entry.update(text=text, retry="display_rows")
     return rows
 
 

@@ -33,6 +33,34 @@ class DisplayRowRetryTests(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertFalse(reader.has_complete_relation(text))
 
+    def test_requires_closed_groups_and_matching_environments(self):
+        self.assertTrue(reader.complete_latex(r"\left\{\begin{aligned}x&=2\\y&=3\end{aligned}\right."))
+        for latex in (r"\frac{1}{2", r"\begin{aligned}x&=2", r"\begin{array}x\end{aligned}",
+                      r"\end{aligned}", r"\begin x"):
+            with self.subTest(latex=latex):
+                self.assertFalse(reader.complete_latex(latex))
+
+    def test_retry_reassembles_all_rows_including_a_short_continuation(self):
+        image = Image.new("L", (240, 150), "white")
+        draw = ImageDraw.Draw(image)
+        draw.rectangle((24, 18, 185, 56), fill="black")
+        draw.rectangle((48, 70, 169, 84), fill="black")
+        draw.rectangle((48, 96, 168, 113), fill="black")
+        box = (10, 10, 210, 130)
+        self.assertEqual(reader.separate_display_rows(image, box), [])
+        self.assertEqual(len(reader.separate_display_rows(image, box, preserve_all=True)), 3)
+
+        readings = [r"{\frac{dy}{dx}=x+x}", r"\begin{array}{rlr}{=x}&{{}}&{+x}\end{array}", "=2x,"]
+        with patch.object(reader, "decode", return_value=readings):
+            result = reader.recover_display_formula(image, Mock(), box, time.monotonic() + 1, 1)
+        self.assertEqual(result, r"\begin{aligned}\frac{dy}{dx}&=x+x \\ &=x {} +x \\ &=2x,\end{aligned}")
+
+    def test_incomplete_or_ambiguous_rows_do_not_replace_a_crop(self):
+        for readings in (["a=b", ""], ["a=b", "x="], ["=a", "=b"],
+                         ["a=b", r"\begin{array}{c}a=b\\a=c\end{array}"]):
+            with self.subTest(readings=readings):
+                self.assertEqual(reader.reassemble_display_rows(readings), "")
+
     def test_retry_uses_only_failed_display_crops_and_keeps_existing_readings(self):
         previous = dict(box=[28, 20, 98, 35], label="embedding", text="x=y")
         failed = dict(box=[17, 20, 133, 76], label="isolated", error=reader.INCOMPLETE_FORMULA)
