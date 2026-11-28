@@ -185,6 +185,10 @@ python3 -m venv "$math_env"
 "$math_env/bin/python" -c 'from rapid_latex_ocr import LaTeXOCR; LaTeXOCR()'
 ```
 
+To opt into local UniMERNet, set `YAGF_UNIMERNET_PYTHON` to a Python executable with PyTorch, Transformers, Pillow and NumPy, `YAGF_UNIMERNET_SOURCE` to the MinerU checkout, and `YAGF_UNIMERNET_WEIGHTS` to the UniMERNet small 2503 checkpoint directory. Launch YAGF with these settings, select a Formula block and click **Recognize**. If the first reading of a multiline formula is incomplete, YAGF can reread clearly separated rows and assemble them as one editable formula within the original block. Each row must be readable and pass the structural checks.
+
+If you use **Math only** on an unmarked page with UniMERNet, the optional detector additionally needs Ultralytics and `YAGF_MFD_WEIGHTS` set to the PDF-Extract-Kit 1.0 checkpoint `yolo_v8_ft.pt`.
+
 ## Scientific books
 
 Choose **Tools → Recognition → OCR engine… → Surya**, open a scan, and recognize the page or use **Tools → Recognition → Recognize all pages** for a PDF. The Surya service detects layout, predicts reading order, and transcribes inline and display mathematics into LaTeX. Tables retain row and cell boundaries, header cells, and merged-cell spans. Figures and diagrams retain their source rectangles even when they contain no recognized text. See the [service setup](../service/README.md#surya).
