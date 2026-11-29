@@ -224,6 +224,7 @@ static void testInlineTarget(const QTemporaryDir &directory, const QString &sour
             QTimer::singleShot(0, &window, [&] {
                 auto *dialog = QApplication::activeModalWidget();
                 assert(dialog && dialog->objectName()=="inlineFormulaTarget");
+                assert(dialog->findChild<QPushButton *>("readInlineFormulaWithAi"));
                 assert(dialog->findChild<QPlainTextEdit *>()->textCursor().selectedText()=="с=2");
                 if (attempt == 0) { qobject_cast<QDialog *>(dialog)->reject(); return; }
                 auto *view = dialog->findChild<QGraphicsView *>();
@@ -1754,6 +1755,19 @@ int main(int argc, char **argv)
                 auto *input = dialog->findChild<QPlainTextEdit *>("formulaSource");
                 auto *preview = dialog->findChild<QLabel *>("formulaPreview");
                 assert(input && preview && input->toPlainText() == "x = 2");
+                auto *reread = dialog->findChild<QPushButton *>("rereadFormulaWithAi");
+                assert(reread);
+                if (!save) {
+                    QTimer::singleShot(0, dialog, [] {
+                        auto *review = qobject_cast<QDialog *>(QApplication::activeModalWidget());
+                        assert(review && review->objectName() == "aiReviewDialog");
+                        auto *surroundings = review->findChild<QLabel *>("aiReviewSurroundingText");
+                        assert(surroundings && surroundings->text().contains("истинно."));
+                        review->reject();
+                    });
+                    reread->click();
+                    assert(input->toPlainText() == "x = 2");
+                }
                 if (hasPreview && !save) {
                     input->setPlainText(R"(\unknowncommand{x})");
                     QElapsedTimer wait;

@@ -17,7 +17,7 @@ const katex = require(process.argv[1]);
 const inputs = JSON.parse(require('fs').readFileSync(0, 'utf8'));
 const rows = inputs.map(latex => {
   if (!latex.trim()) return null;
-  try { return katex.renderToString(latex, {output: 'mathml', displayMode: true}); }
+  try { return katex.renderToString(latex, {output: 'mathml', displayMode: true, trust: false}); }
   catch (error) { if (error instanceof katex.ParseError) return null; throw error; }
 });
 process.stdout.write(JSON.stringify(rows));
@@ -66,14 +66,18 @@ def symbols(mathml):
     return {'scripts': scripts, 'operators': operators, 'context': notation(root, omit_targets=True)}
 
 
-def parse_formulas(expressions, katex):
+def render_mathml(expressions, katex):
     unique = list(dict.fromkeys(expressions))
     process = subprocess.run(['node', '-e', RENDER, str(katex.resolve())],
-                             input=json.dumps(unique), capture_output=True, text=True)
+                             input=json.dumps(unique), capture_output=True, text=True, timeout=60)
     if process.returncode:
         raise ValueError(f'KaTeX renderer failed: {process.stderr.strip()}')
+    return dict(zip(unique, json.loads(process.stdout), strict=True))
+
+
+def parse_formulas(expressions, katex):
     return {latex: symbols(markup) if markup else None
-            for latex, markup in zip(unique, json.loads(process.stdout), strict=True)}
+            for latex, markup in render_mathml(expressions, katex).items()}
 
 
 def differences(before, after):

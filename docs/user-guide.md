@@ -166,6 +166,8 @@ Recognition reports its current stage and formula counts in the status bar. Auto
 
 Select an equation in the word list and click **Edit formula…** above the recognized text. Edit its LaTeX and watch the preview update. If several equations are selected, choose the one you want. **Save** applies the correction to its original position, including inline equations within prose. **Edit → Undo** reverses it. The live preview uses the optional `pdflatex` and `pdftoppm` programs. You can edit and save the source with either tool absent.
 
+Use **Reread with AI…** in the formula editor when a subscript, superscript, or another symbol is hard to read. The dialog shows the marked crop, the LaTeX draft, and adjacent recognized text and formulas. Enter a vision model's chat-completions endpoint and model name, then click **Ask AI for readings** to send that evidence. Choose a suggestion, check its preview against the scan, and save it if it matches. During inline recognition, **Read crop with AI…** opens the same review for the selected expression. **Recognize crop** opens the formula editor with the specialist's draft first.
+
 Enable **Use Unicode formulas** in the **Recognize** dropdown for Unicode output in the text editor and text, HTML, JSON, and searchable PDF exports. For example, `\(p_{3}=2\)` becomes `p₃=2`, and `\psi\leq1` becomes `ψ≤1`. The option applies to existing and future recognized formulas, is saved with the project, and supports Undo/Redo. The original formula-bearing LaTeX is retained for **Edit formula…**, LaTeX document export, and typeset PDF output. Switching the option off restores that source while preserving subsequent manual text edits.
 
 Unicode output uses Greek letters, operators, supported superscript/subscript characters, linear fractions, and parenthesized roots. Scripts that cannot be expressed with the supported Unicode characters use `_(...)` or `^(...)`; matrix rows use newlines. Unsupported expressions retain their LaTeX and show a status notice. The converter uses the [Unicode superscript/subscript](https://www.unicode.org/charts/PDF/U2070.pdf) and [mathematical operator](https://www.unicode.org/charts/PDF/U2200.pdf) characters. **Use raw OCR output** bypasses automatic formula conversion during recognition.
@@ -209,6 +211,8 @@ If a display crop fails to produce a complete reading and has clearly separated 
 | `YAGF_MFD_WEIGHTS` | PDF-Extract-Kit 1.0 formula detector checkpoint `yolo_v8_ft.pt` |
 
 On 36 Old Scans Math pages, this configuration recovered 93 of 458 complete reference expressions. [Full-page benchmark and results by book](benchmarks/old-scans-full-page.md)
+
+Use the standalone formula tool to read selected equations as LaTeX, compare local readers on verified crops, or label page blocks locally. [Formula reader and page layout](benchmarks/formula-tool.md)
 
 For a doubtful exponent, subscript or arithmetic sign in a PDF, the command-line rereader compares the same formula at two scan resolutions and lists the symbols that changed. [Reread a formula and inspect its small symbols](benchmarks/formula-small-symbols.md#reread-a-formula)
 

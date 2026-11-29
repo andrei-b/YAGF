@@ -75,8 +75,9 @@ QImage markedImage(const QImage &image, const QRect &target, qreal scale)
 
 AiReviewDialog::AiReviewDialog(QString recognized, QString context, QImage crop, QRect target,
                                const QString &sessionToken, QWidget *parent,
-                               const core::SpecialistReading *specialist, bool reviewPassage)
-    : QDialog(parent), passage(specialist || reviewPassage), recognized(std::move(recognized)), context(std::move(context)),
+                               const core::SpecialistReading *specialist, bool reviewPassage, bool reviewFormula)
+    : QDialog(parent), passage(specialist || reviewPassage || reviewFormula), formulaTarget(reviewFormula),
+      recognized(std::move(recognized)), context(std::move(context)),
       crop(std::move(crop)), target(target)
 {
     if (specialist) {
@@ -85,7 +86,7 @@ AiReviewDialog::AiReviewDialog(QString recognized, QString context, QImage crop,
         formula = specialist->formula;
     }
     setObjectName(QStringLiteral("aiReviewDialog"));
-    setWindowTitle(tr("Review uncertain reading"));
+    setWindowTitle(formulaTarget ? tr("Review formula with AI") : tr("Review uncertain reading"));
     resize(850, 650);
     auto enhanced = processing::ImageProcessor::apply(this->crop,
         {.autoContrast = true});
@@ -116,6 +117,7 @@ AiReviewDialog::AiReviewDialog(QString recognized, QString context, QImage crop,
         connect(use, &QPushButton::clicked, this, [this] { setCandidate(secondReading); });
     }
     auto *surrounding = new QLabel(tr("Context: %1").arg(this->context), this);
+    surrounding->setObjectName("aiReviewSurroundingText");
     surrounding->setWordWrap(true);
     surrounding->setTextFormat(Qt::PlainText);
     layout->addWidget(surrounding);
@@ -288,7 +290,15 @@ void AiReviewDialog::askAi()
         message->setText(tr("Could not prepare the review image crop."));
         return;
     }
-    QString prompt = passage
+    QString prompt = formulaTarget
+        ? tr("Transcribe only the formula inside the red rectangle as LaTeX. Focus on ambiguous subscripts, "
+             "superscripts and their placement. Use the surrounding text and formulas only to distinguish "
+             "readings supported by the marked pixels. Preserve notation, punctuation and line breaks. "
+             "Do not solve, simplify, or silently correct the mathematics. Return up to three formula bodies "
+             "without outer math delimiters as JSON: {\"candidates\":[\"reading\"]}. Return an empty list "
+             "when the image cannot support a reading. OCR draft:\n%1\nSurroundings:\n%2")
+              .arg(recognized.left(4000), context.left(2400))
+        : passage
         ? tr("Transcribe only the passage inside the red rectangle. Use the surrounding text to resolve "
              "visually ambiguous readings. Preserve identifiers, numbers, language and punctuation. "
              "Do not paraphrase or fill in missing facts. If the pixels are insufficient return an empty list. "
@@ -327,7 +337,8 @@ void AiReviewDialog::finishAi(ReviewChat::Answer answer)
     }
     suggestions->clear();
     suggestions->addItems(readings);
-    message->setText(tr("Compare each suggestion with the enlarged letters before using it."));
+    message->setText(formulaTarget ? tr("Compare the subscripts and superscripts with the scan before using a reading.")
+                                   : tr("Compare each suggestion with the enlarged letters before using it."));
 }
 
 } // namespace yagf::ui

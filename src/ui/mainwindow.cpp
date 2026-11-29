@@ -4304,7 +4304,7 @@ void MainWindow::markSelectedInlineFormula(QRect crop)
     }
     if (crop.isEmpty()) crop = page->words[index].bounds;
     auto edited = markInlineFormula(this, *page, index, start, length, displayedPageImage(), crop,
-                                    processor.formulaOcrService(), originalPath, document.unicodeFormulas);
+                                    processor.formulaOcrService(), originalPath, document.unicodeFormulas, aiReviewToken);
     if (!edited) return;
     undoStack.push(new ReplacePageCommand(document, currentPage, std::move(*edited), tr("Mark as inline formula")));
     updateSelection({index});
@@ -4339,7 +4339,13 @@ void MainWindow::editFormulaAt(int index, qsizetype start, qsizetype length, boo
     const auto original=core::formulaSourceText(page->words[index]);
     if (start<0 || length<=0 || start>original.size()-length) return;
     const auto source = original.mid(start,length);
-    const auto replacement = editFormulaSource(this, source, display);
+    const auto image = displayedPageImage();
+    const auto bounds = page->words[index].bounds.intersected(image.rect());
+    FormulaReread reread;
+    if (!bounds.isEmpty()) reread = [&](QWidget *parent, const QString &draft) {
+        return reviewFormulaWithAi(parent, *page, index, start, length, image, bounds, draft, aiReviewToken);
+    };
+    const auto replacement = editFormulaSource(this, source, display, reread);
     if (!replacement || *replacement == source) return;
     auto edited = *page;
     auto &word = edited.words[index];

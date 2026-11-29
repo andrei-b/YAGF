@@ -22,7 +22,8 @@ class AiReviewDialog final : public QDialog {
 public:
     AiReviewDialog(QString recognized, QString context, QImage crop, QRect target,
                    const QString &sessionToken = {}, QWidget *parent = nullptr,
-                   const core::SpecialistReading *specialist = nullptr, bool passage = false);
+                   const core::SpecialistReading *specialist = nullptr, bool passage = false,
+                   bool formulaTarget = false);
     void setBookSuggestions(const QVector<core::CorrectionSuggestion> &items);
     void setDocumentContext(core::ReconstructionContext context);
     [[nodiscard]] QString correction() const;
@@ -37,6 +38,7 @@ private:
     bool passage;
     QString secondEngine, secondReading;
     bool formula = false;
+    bool formulaTarget;
     QString recognized;
     QString context;
     core::ReconstructionContext documentContext;
