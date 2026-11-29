@@ -246,12 +246,24 @@ def main():
     read = commands.add_parser("read", help="Return LaTeX for a single formula")
     layout = commands.add_parser("layout", help="Identify the content and bounds of page blocks")
     review = commands.add_parser("review", help="Show the source crop and rendered LaTeX readings side by side")
+    book = commands.add_parser("book", help="Learn small script glyphs and reread formulas from the same book")
     for command in (read, layout, review):
         command.add_argument("input", type=Path, help="Image or PDF")
         command.add_argument("--page", type=int, default=1, help="One-based PDF page number")
         command.add_argument("--dpi", type=int, default=300, help="PDF render resolution")
-    for command in (read, layout):
+    for command in (read, layout, book):
         add_reader_options(command)
+    book.add_argument("manifest", type=Path, help="JSON with the pages and optional verified readings of one book")
+    book.add_argument("output", type=Path, help="Save both passes and glyph evidence as JSON")
+    book.add_argument("--katex", type=Path, required=True, help="Local KaTeX JavaScript bundle")
+    book.add_argument("--layout-model", type=Path, default=os.getenv("YAGF_LAYOUT_MODEL"))
+    book.add_argument("--threshold", type=float, default=.5)
+    book.add_argument("--agreement", type=Path, help="First-pass report from a different engine")
+    book.add_argument("--first-pass", type=Path, help="Reuse this engine's first-pass report")
+    modes = book.add_mutually_exclusive_group()
+    modes.add_argument("--first-pass-only", action="store_true", help="Save first-pass readings and glyph crops")
+    modes.add_argument("--compare-glyph-sources", action="store_true",
+                       help="Also try subscript-only examples, superscript-only examples and plain upscaling")
     read.add_argument("--box", type=int, nargs=4, metavar=("LEFT", "TOP", "RIGHT", "BOTTOM"))
     read.add_argument("--json", action="store_true", help="Return the LaTeX, model and source rectangle")
     read.add_argument("--ai-context", type=Path, help="Text with surrounding prose and equations for AI review")
@@ -269,6 +281,17 @@ def main():
                         help="A JSON reading from the read command")
     review.add_argument("--katex", type=Path, required=True, help="Local KaTeX JavaScript bundle")
     args = parser.parse_args()
+    if args.command == "book":
+        if min(args.threads, args.crop_timeout, args.max_tokens) <= 0 or not 0 <= args.threshold <= 1:
+            parser.error("Book reader limits must be positive and the layout threshold must be between 0 and 1")
+        try:
+            from book_script_reread import run_book
+
+            with redirect_stdout(sys.stderr):
+                run_book(args, reader_for(args))
+        except (RuntimeError, ValueError, OSError, ImportError, KeyError, subprocess.SubprocessError) as error:
+            parser.exit(1, f"formula_tool: {error}\n")
+        return
     if min(args.page, args.dpi) <= 0 or (args.command != "review" and
                                        min(args.threads, args.crop_timeout, args.max_tokens) <= 0):
         parser.error("Page, resolution, thread count and decoder limits must be positive")

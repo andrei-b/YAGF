@@ -96,6 +96,10 @@ def load_exemplars(table, directory, size, work):
     return bank
 
 
+def shape_similarity(padded, example):
+    return float(cv2.matchTemplate(padded, example, cv2.TM_CCORR_NORMED).max())
+
+
 def compare(ink, bank):
     glyph = descriptor(ink)
     if glyph is None:
@@ -104,8 +108,7 @@ def compare(ink, bank):
     padded = np.pad(glyph, 2)
     scores = {}
     for label, examples in bank.items():
-        scores[label] = sorted((float(cv2.matchTemplate(padded, example, cv2.TM_CCORR_NORMED).max())
-                                for example in examples), reverse=True)
+        scores[label] = sorted((shape_similarity(padded, example) for example in examples), reverse=True)
     first, second = sorted(scores, key=lambda key: scores[key][0], reverse=True)[:2]
     best = scores[first]
     margin = best[0] - scores[second][0]

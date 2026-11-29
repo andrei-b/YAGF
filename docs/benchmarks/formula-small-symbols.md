@@ -62,3 +62,95 @@ The TSV records source rectangles, references, all three LaTeX readings, per-cro
 python3 tools/benchmark_formula_symbols.py docs/benchmarks/data/formula-small-symbols.tsv scores.json \
   --modes normal detail enlarged --katex "$SCANS/official/katex.min.js"
 ```
+
+## Reread scripts across a book
+
+`formula_tool.py book` runs an optional second pass with UniMERNet or Paddle. It
+collects isolated script crops during the first pass. It labels them using
+reviewed formulas, reviewed glyph boxes, or agreement with a different local
+formula reader. A page's own glyphs are excluded when rereading that page.
+Superscripts and subscripts share the shape matcher while keeping their original
+positions and attachments.
+
+Create a JSON manifest with one entry per source page. Image paths are relative
+to the manifest. PDF pages use one-based `page` and optional `dpi` (default 300).
+The boxes give left, top, right and bottom in rendered page pixels.
+
+```json
+{
+  "book": "My calculus book",
+  "pages": [
+    {
+      "source": "book.pdf",
+      "page": 12,
+      "split": "examples",
+      "formulas": [
+        {"id": "12-1", "box": [210, 340, 650, 413], "verified": "x^2+y^2+z^3+w^3=1"}
+      ]
+    },
+    {
+      "source": "book.pdf",
+      "page": 13,
+      "formulas": [
+        {"id": "13-1", "box": [210, 370, 720, 445]}
+      ]
+    }
+  ]
+}
+```
+
+Omit `formulas` and pass `--layout-model` to detect the formulas automatically.
+An `examples` page contributes examples only. A `test` page is reread with its
+labels held out. The default `auto` lets a page contribute labels for use on
+other pages. A page entry can also supply a `glyphs` array of reviewed crops
+with a `box`, a one-character `label`, and a `role` of `sup` or `sub`.
+The matcher proposes a change when two distinct crops support the same label
+and their match is clearly better than the closest competing label.
+
+```sh
+"$YAGF_FORMULANET_PYTHON" tools/formula_tool.py book book.json paddle-first.json \
+  --katex "$KATEX" --engine paddle --first-pass-only
+"$YAGF_UNIMERNET_PYTHON" tools/formula_tool.py book book.json book-reread.json \
+  --katex "$KATEX" --agreement paddle-first.json
+```
+
+The reader environments need Pillow, NumPy and OpenCV. KaTeX runs via local
+Node.js. Automatic formula discovery also uses the layout model and ONNX
+Runtime. A run with reviewed examples can omit `--agreement`. Use
+`--first-pass` to reuse saved readings from the primary engine. [Formula reader setup](formula-tool.md#read-an-equation)
+
+Each report stores the first LaTeX, the detected glyph crops and their boxes,
+the temporary-image reread attempts, and the accepted LaTeX. `glyph_latex`
+is a shape-based proposal for review when the glyph bank supports a change.
+An automatic change requires the main reader to produce the proposed symbol
+and the tool to verify that the original attachment is preserved. The
+experimental pass handles isolated, single-character scripts in flat formulas.
+Touching glyphs, fractions, nested scripts and uncertain placement are deferred.
+
+### Scanned-book check
+
+The pilot used example pages 94 and 199 and evaluated 14 formula crops on
+pages 101, 204 and 634 of the same scanned book. The formula crops were supplied
+in the manifest and script locations were detected within them. Pages 101 and
+204 were used in the earlier small-symbol study. Evaluation labels were excluded
+from the bank.
+
+| UniMERNet reading | Subscript edits (37 references) | Superscript edits (2 references) |
+| --- | ---: | ---: |
+| First pass | 10 | 1 |
+| Plain 2× upscaling on eligible crops | 9 | 1 |
+| Glyph suggestions using subscripts only | 7 | 1 |
+| Glyph suggestions using superscripts only | 10 | 1 |
+| Glyph suggestions using both roles | 7 | 1 |
+| Engine-confirmed reread | 10 | 1 |
+
+The glyph bank suggested the correct `x` under all three bases on page 204.
+UniMERNet kept misreading the reconstructed glyphs and no automatic change was
+accepted on these crops. The glyph proposal also retained an unrelated stray
+letter from the first pass. Paddle started with eight subscript edits and zero
+superscript edits and had no accepted changes on the same crops.
+
+In a separate shape-only check at the scan's larger
+render size, with all subscript `2` exemplars withheld, the two superscript
+`2` specimens supported one of three eligible subscript `2` queries. This
+shows a transfer in shape matching and leaves the end-to-end benefit open.

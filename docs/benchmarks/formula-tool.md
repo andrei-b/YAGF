@@ -2,6 +2,8 @@
 
 The standalone tool reads a selected equation as LaTeX or labels the blocks of a full page. It accepts a raster image or a PDF page and runs the configured models locally.
 
+Use `formula_tool.py book` to collect small glyphs and try a second pass on formulas from the same book. [Book script rereading](formula-small-symbols.md#reread-scripts-across-a-book)
+
 ## Read an equation
 
 For UniMERNet set `YAGF_UNIMERNET_SOURCE` to the MinerU checkout and `YAGF_UNIMERNET_WEIGHTS` to the local weights. For Paddle set `YAGF_FORMULANET_MODEL` to the installed PP-FormulaNet_plus-L directory. The two engines can run in separate Python environments. [UniMERNet setup](../user-guide.md#local-math-ocr) · [PP-FormulaNet worker setup](../../service/OCR_DISCOVERY.md#pp-formulanet_plus-l-worker)
