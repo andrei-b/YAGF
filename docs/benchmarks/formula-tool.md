@@ -25,6 +25,8 @@ python tools/formula_tool.py read equation.png --ai-context surroundings.txt \
 
 Enabling the AI reread produces JSON. The `ai_review` field reports its proposed LaTeX, an unresolved status, or a request error. The original reader's result remains in `latex`. The `review` command displays successful readings side by side with the source crop.
 
+For paired candidate selection, higher-resolution source retries, and targeted training results, see [Formula refinement on scanned books](archive-formula-refinement.md).
+
 Save one `read --json` result per engine. The review command uses Node.js and a local KaTeX bundle to generate a self-contained HTML file with the crop, rendered alternatives and text fields for copying or editing LaTeX. For PDF input, use the same page and rendering DPI as in the reading commands.
 
 ```sh

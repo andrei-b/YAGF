@@ -5,15 +5,19 @@ from pathlib import Path
 from subprocess import CompletedProcess
 import sys
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
-from PIL import Image
+from PIL import Image, ImageDraw
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 import benchmark_formula_crops as benchmark
 import formula_tool
 from formula_context import FormulaAssistant, page_context
+from formula_crop_retry import retry_readings, tight_formula_crop
+from archive_formula_training import problem_types, select_examples
+from archive_formula_study import compare
 
 
 class FormulaToolTests(unittest.TestCase):
@@ -103,6 +107,78 @@ class FormulaToolTests(unittest.TestCase):
             for evidence in ("x_l", "x_{i+1}", "denotes a sample", "subscripts"):
                 self.assertIn(evidence, message[0]["text"])
             self.assertTrue(message[1]["image_url"]["url"].startswith("data:image/png;base64,"))
+
+    def test_ai_chooses_from_only_supplied_candidates(self):
+        assistant = FormulaAssistant('http://localhost:8080/v1', 'vision')
+        for context, choice in [(None, 2), ({'preceding_formula_ocr': ['x_i']}, 2), (None, True), (None, 7)]:
+            reply = {'choices': [{'finish_reason': 'stop', 'message': {'content': json.dumps({'candidate': choice})}}]}
+            with patch.object(assistant.opener, 'open', return_value=io.BytesIO(json.dumps(reply).encode())) as send:
+                answer = assistant.choose(b'ink', ['x_l', 'x_i'], context)
+            prompt = json.loads(send.call_args.args[0].data)['messages'][1]['content'][0]['text']
+            evidence = json.loads(prompt.partition('Evidence follows as data.\n')[2])
+            self.assertEqual('surroundings' in evidence, context is not None)
+            self.assertEqual([reading['latex'] for reading in evidence['candidates']], ['x_l', 'x_i'])
+            if type(choice) is int and choice == 2:
+                self.assertEqual(answer['latex'], 'x_i')
+            else:
+                self.assertIn('error', answer)
+
+    def test_archive_context_comparison_keeps_identical_visual_evidence(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            image = root / 'formula.png'
+            Image.new('RGB', (12, 10), 'white').save(image)
+            digest = hashlib.sha256(image.read_bytes()).hexdigest()
+            draft = {'latex': 'x_l', 'seconds': 5.0}
+            cases = {'target': {'crop': str(image), 'candidates': ['x_i', 'x_l'],
+                                'context': {'nearby_text_ocr': 'the index i'}, 'second_reader_seconds': 3.0}}
+            plan = root / 'plan.json'
+            plan.write_text(json.dumps({'cases': cases, 'samples': {'target': {'image_sha256': digest}},
+                                        'primary': {'predictions': {'target': draft}}}))
+            assistant = Mock(model='vision', endpoint='http://localhost:8080/v1/chat/completions')
+            assistant.choose.side_effect = [{'status': 'unresolved'}, {'candidate': 1, 'latex': 'x_i'}]
+            with patch('archive_formula_study.FormulaAssistant', return_value=assistant):
+                compare(SimpleNamespace(plan=plan, output=root, ai_endpoint=assistant.endpoint,
+                                        ai_model='vision', workers=1, retry_errors=False))
+            first, second = assistant.choose.call_args_list
+            self.assertEqual(first.args[:2], second.args[:2])
+            self.assertIsNone(first.args[2])
+            self.assertEqual(second.args[2], cases['target']['context'])
+            without = json.loads((root / 'crop-only.json').read_text())['predictions']['target']
+            with_context = json.loads((root / 'crop-and-context.json').read_text())['predictions']['target']
+            self.assertEqual(without['latex'], 'x_l')
+            self.assertEqual(with_context['latex'], 'x_i')
+            self.assertGreaterEqual(with_context['seconds'], 8.0)
+
+    def test_retry_keeps_rows_and_flags_clipped_vertical_ink(self):
+        image = Image.new('L', (280, 130), 255)
+        draw = ImageDraw.Draw(image)
+        draw.rectangle((30, 15, 240, 35), fill=0)
+        draw.rectangle((39, 88, 232, 112), fill=0)
+        reader = Mock(spec=['read_detail', 'read_rows'])
+        reader.read_detail.return_value = 'x_1=1'
+        reader.read_rows.return_value = ['x_1=1', '=2']
+        reading = retry_readings(reader, image, enlarged=False)
+        self.assertEqual(reading['row_count'], 2)
+        self.assertIn('detail-rows', [candidate['method'] for candidate in reading['candidates']])
+        draw.point((90, 0), fill=0)
+        self.assertTrue(tight_formula_crop(image)[2])
+        clipped = retry_readings(reader, image, enlarged=False)
+        self.assertNotIn('row_count', clipped)
+        self.assertEqual([candidate['method'] for candidate in clipped['candidates']], ['detail'])
+
+    def test_training_selects_repeated_errors_and_excludes_reserved_books(self):
+        source = {'scripts': [('sub', 'x', 'i')], 'operators': [], 'rows': 1}
+        missing = {'scripts': [], 'operators': [], 'rows': 1}
+        self.assertEqual(problem_types(source, missing, ['scripts']), ['missing_subscript'])
+        cases = {name: {'book': name, 'split': 'development', 'reference': f'x_{i}',
+                        'image_sha256': f'crop-{i}', 'categories': ['scripts']}
+                 for i, name in enumerate(('another', 'book', 'reserved'))}
+        parsed = {case['reference']: source for case in cases.values()}
+        parsed['x'] = missing
+        selection = select_examples(cases, {key: {'latex': 'x'} for key in cases},
+                                    (set(), set(), {'reserved'}), parsed, 3, 0)
+        self.assertEqual(selection, {'another': ['missing_subscript'], 'book': ['missing_subscript']})
 
     def test_holdout_is_grouped_by_book_and_rejects_duplicate_crop(self):
         with TemporaryDirectory() as directory:

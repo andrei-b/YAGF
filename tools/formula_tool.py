@@ -70,6 +70,19 @@ class UniMERNetReader:
                                                          monotonic() + self.crop_timeout,
                                                          self.crop_timeout, self.max_tokens)
 
+    def read_detail(self, image, enlarged=False):
+        transform = self.model_instance.transform
+        if enlarged:
+            transform = type(transform)(image_size=(256, 896))
+        with self.torch.inference_mode():
+            view = transform(self.np.asarray(image.convert('RGB')))
+            return self.decode(self.model_instance, [view], self.crop_timeout, self.max_tokens)[0]
+
+    def read_rows(self, images):
+        with self.torch.inference_mode():
+            views = [self.model_instance.transform(self.np.asarray(image.convert('RGB'))) for image in images]
+            return self.decode(self.model_instance, views, self.crop_timeout, self.max_tokens)
+
 
 class PaddleReader:
     model = "PP-FormulaNet_plus-L"
@@ -130,6 +143,8 @@ def review_page(image, page, files, katex):
         ai = row.get("ai_review", {})
         if ai.get("latex"):
             options.append({**ai, "model": f'AI reread ({ai["model"]})'})
+        for candidate in row.get('crop_retry', {}).get('candidates', []):
+            options.append({**candidate, 'model': f'{row["model"]} ({candidate["method"]})'})
     if not options:
         raise ValueError("There are no complete formula readings to review")
     renderings = render_mathml((row["latex"] for row in options), katex)
@@ -240,6 +255,9 @@ def main():
     read.add_argument("--box", type=int, nargs=4, metavar=("LEFT", "TOP", "RIGHT", "BOTTOM"))
     read.add_argument("--json", action="store_true", help="Return the LaTeX, model and source rectangle")
     read.add_argument("--ai-context", type=Path, help="Text with surrounding prose and equations for AI review")
+    read.add_argument('--retry-detail', action='store_true', help='Reread the PDF crop at twice the render DPI')
+    read.add_argument('--compare-reading', type=Path, action='append', default=[],
+                      help='Offer another saved reading of the same crop to the AI selector')
     for command in (read, layout):
         command.add_argument("--ai-endpoint", help="Opt in to a vision chat endpoint for a contextual second reading")
         command.add_argument("--ai-model", help="Vision model served by --ai-endpoint")
@@ -261,6 +279,10 @@ def main():
                 parser.error("Use --ai-endpoint and --ai-model together")
             if args.command == "read" and args.ai_context and not args.ai_endpoint:
                 parser.error("--ai-context requires an AI endpoint and model")
+            if args.command == 'read' and args.compare_reading and not args.ai_endpoint:
+                parser.error('--compare-reading requires an AI endpoint and model')
+            if args.command == 'read' and args.retry_detail and args.input.suffix.lower() != '.pdf':
+                parser.error('--retry-detail needs the source PDF')
             if args.command == "layout" and args.ai_endpoint and not args.transcribe:
                 parser.error("AI formula review with layout requires --transcribe")
             if args.ai_endpoint:
@@ -276,6 +298,7 @@ def main():
                 box = tuple(args.box) if args.box else (0, 0, *image.size)
                 x, y, right, bottom = box
                 crop = formula_crop(image, box)
+                ai_crop = crop
                 reader = reader_for(args)
                 result = {"model": reader.model, "page": args.page,
                           "box": [x, y, right - x, bottom - y],
@@ -283,15 +306,36 @@ def main():
                 try:
                     result["latex"] = read_formula(reader, crop)
                 except (RuntimeError, ValueError, OSError) as error:
-                    if not assistant:
+                    if not assistant and not args.retry_detail:
                         raise
                     result["error"] = str(error) or type(error).__name__
+                candidates = [result.get('latex', '')]
+                if args.retry_detail:
+                    from formula_crop_retry import retry_readings
+                    from reread_formula_symbols import detail_box
+                    detail = page_image(args.input, args.page, args.dpi * 2)
+                    high_box = detail_box(box, image.size, detail.size)
+                    ai_crop = formula_crop(detail, high_box)
+                    retry = retry_readings(reader, ai_crop)
+                    retry['detail_box'] = high_box
+                    result['crop_retry'] = retry
+                    candidates.extend(reading['latex'] for reading in retry['candidates'])
+                for path in args.compare_reading:
+                    other = json.loads(path.read_text())
+                    if any(other.get(key) != result[key] for key in ('page', 'box', 'crop_sha256')):
+                        raise ValueError('Compare only saved readings of the same formula crop')
+                    if other.get('latex'):
+                        candidates.append(other['latex'])
                 if assistant:
                     context = ""
                     if args.ai_context:
                         with args.ai_context.open(encoding="utf-8") as stream:
                             context = stream.read(2000)
-                    result["ai_review"] = assistant.reread(png(crop), result.get("latex", ""), context)
+                    candidates = list(dict.fromkeys(text.strip() for text in candidates if text.strip()))
+                    if len(candidates) > 1:
+                        result['ai_review'] = assistant.choose(png(ai_crop), candidates, context)
+                    else:
+                        result['ai_review'] = assistant.reread(png(ai_crop), result.get('latex', ''), context)
             else:
                 from service.layout_server import MODEL_ID, OnnxLayout
                 if not args.layout_model:
@@ -314,7 +358,7 @@ def main():
                                                                   page_context(ordered, index, by_id))
                 result = {"model": MODEL_ID, "page": args.page, "width": image.width,
                           "height": image.height, "box_format": "xywh", "blocks": blocks}
-        if args.command == "read" and not args.json and not assistant:
+        if args.command == "read" and not args.json and not assistant and not args.retry_detail:
             print(result["latex"])
         else:
             print(json.dumps(result, ensure_ascii=False, indent=2))

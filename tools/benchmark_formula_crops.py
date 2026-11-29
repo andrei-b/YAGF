@@ -29,6 +29,13 @@ def categories(latex):
     return result or ["other"]
 
 
+def source_book(rule):
+    if rule.get('book'):
+        return rule['book']
+    parts = urlparse(rule.get('url', '')).path.strip('/').split('/')
+    return parts[1] if len(parts) >= 2 and parts[0] == 'details' else ''
+
+
 def load_crops(directories, heldout_book):
     samples, paths = {}, {}
     for directory in directories:
@@ -41,11 +48,7 @@ def load_crops(directories, heldout_book):
                     or rule["type"] != "math" or not rule["math"].strip()):
                 raise ValueError(f"Invalid or duplicate crop rule {key!r}")
             image = directory / "images" / f"{key}.png"
-            book = rule.get("book")
-            if not book:
-                parts = urlparse(rule.get("url", "")).path.strip("/").split("/")
-                if len(parts) >= 2 and parts[0] == "details":
-                    book = parts[1]
+            book = source_book(rule)
             if not book:
                 raise ValueError(f"Crop {key} needs a source book or an Internet Archive details URL")
             with image.open("rb") as stream:
@@ -54,8 +57,8 @@ def load_crops(directories, heldout_book):
                             "reference": rule["math"], "image_sha256": checksum,
                             "categories": categories(rule["math"])}
             paths[key] = image
-    if {case["split"] for case in samples.values()} != {"heldout", "development"}:
-        raise ValueError("Supply at least one other book alongside --heldout-book")
+    if not any(case['split'] == 'heldout' for case in samples.values()):
+        raise ValueError('Supply verified crops from the named held-out book')
     heldout_hashes = {case["image_sha256"] for case in samples.values() if case["split"] == "heldout"}
     if any(case["image_sha256"] in heldout_hashes for case in samples.values()
            if case["split"] == "development"):
@@ -117,11 +120,32 @@ def strip_terminal_punctuation(latex):
     return re.sub(r"(\\right\s*\.)\s*$|(?<!\\)[.,;]\s*$", r"\1", latex).rstrip()
 
 
+def script_scores(keys, samples, predictions, parsed):
+    from benchmark_formula_symbols import edits
+    totals = {kind: {'reference': 0, 'edits': 0} for kind in ('sub', 'sup')}
+    covered = 0
+    for key in keys:
+        reference = parsed.get(samples[key]['reference'])
+        if reference is None:
+            continue
+        covered += 1
+        prediction = parsed.get(predictions[key].get('latex', ''))
+        for kind in totals:
+            wanted = [script[1:] for script in reference['scripts'] if script[0] == kind]
+            actual = [script[1:] for script in prediction['scripts'] if script[0] == kind] if prediction else []
+            totals[kind]['reference'] += len(wanted)
+            totals[kind]['edits'] += edits(wanted, actual)
+    return {'formulas': covered, 'subscripts': totals['sub'], 'superscripts': totals['sup']}
+
+
 def score(args):
     runs = [json.loads(path.read_text()) for path in args.predictions]
     names = [run.get("label", run["engine"]) for run in runs]
     if len(set(names)) != len(names):
         raise ValueError("Give each prediction run a distinct label")
+    baseline = args.baseline or names[0]
+    if baseline not in names:
+        raise ValueError('Baseline must be one of the prediction run labels')
     samples = runs[0]["samples"]
     heldout = runs[0]["heldout_book"]
     if any(run["samples"] != samples or run["heldout_book"] != heldout or
@@ -165,11 +189,28 @@ def score(args):
                 renderer.compare_rendered_equations(prediction, reference))
     if not outcomes:
         raise ValueError("No reference formula rendered successfully")
+    parsed = None
+    if args.katex:
+        from benchmark_formula_symbols import parse_formulas
+        formulas = [sample['reference'] for sample in samples.values()]
+        formulas.extend(row.get('latex', '') for run in runs for row in run['predictions'].values())
+        parsed = parse_formulas(formulas, args.katex)
     summary = {}
     for name, run in zip(names, runs, strict=True):
         passes = {key: results[name] for key, results in outcomes.items()}
         summary[name] = {group: measures(keys, passes, run["predictions"]) for group, keys in groups.items()}
-    write_json(args.output, {"heldout_book": heldout,
+        for group, keys in groups.items():
+            metrics = summary[name][group]
+            metrics['fixes'] = sum(passes[key] and not outcomes[key][baseline] for key in keys)
+            metrics['regressions'] = sum(not passes[key] and outcomes[key][baseline] for key in keys)
+            if run.get('study'):
+                reviews = [run['predictions'][key].get('ai_review', {}) for key in keys]
+                metrics['ai_decisions'] = sum('candidate' in review for review in reviews)
+                metrics['ai_abstentions'] = sum(review.get('status') == 'unresolved' for review in reviews)
+                metrics['ai_errors'] = sum('error' in review for review in reviews)
+            if parsed is not None:
+                metrics['scripts'] = script_scores(keys, samples, run['predictions'], parsed)
+    write_json(args.output, {"heldout_book": heldout, 'baseline': baseline,
                             "ignore_terminal_punctuation": args.ignore_terminal_punctuation, "summary": summary,
                             "outcomes": outcomes, "unrenderable_references": excluded})
     for name in names:
@@ -192,6 +233,8 @@ def main():
     scorer.add_argument("predictions", type=Path, nargs="+")
     scorer.add_argument("--renderer", required=True, type=Path, help="Archived olmOCR KaTeX render.py")
     scorer.add_argument("--chrome", type=Path)
+    scorer.add_argument('--baseline', help='Label to use when counting fixes and regressions (default: first run)')
+    scorer.add_argument('--katex', type=Path, help='KaTeX bundle for subscript and superscript edit counts')
     scorer.add_argument("--render-workers", type=int, default=2)
     scorer.add_argument("--ignore-terminal-punctuation", action="store_true",
                         help="Diagnostic score after ignoring one final comma, period or semicolon")
