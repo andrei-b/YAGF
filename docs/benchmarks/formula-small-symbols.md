@@ -122,10 +122,34 @@ Runtime. A run with reviewed examples can omit `--agreement`. Use
 Each report stores the first LaTeX, the detected glyph crops and their boxes,
 the temporary-image reread attempts, and the accepted LaTeX. `glyph_latex`
 is a shape-based proposal for review when the glyph bank supports a change.
-An automatic change requires the main reader to produce the proposed symbol
-and the tool to verify that the original attachment is preserved. The
-experimental pass handles isolated, single-character scripts in flat formulas.
-Touching glyphs, fractions, nested scripts and uncertain placement are deferred.
+An automatic change requires a strong glyph match and OCR corroboration. The
+second reader can corroborate the symbol on the original scan when both readers
+align it to the same ink, base, and script position. The main reader can also
+corroborate it on a reconstructed image. The experimental pass handles
+isolated, single-character scripts in flat formulas. Touching glyphs, fractions,
+nested scripts and uncertain placement are deferred.
+
+### Learned stroke restoration and context
+
+Add `--restore-strokes` to fit a small local model on the book's collected
+glyphs. Its training views simulate reduced resolution, fading, blur, and
+broken strokes. It restores observed ink inside the source glyph box and reruns
+the selected engine on the full formula. The report records each reconstruction
+attempt and its training crop count. A page's own examples are excluded.
+
+`--rank-context` ranks close visual candidates using nearby first-pass
+formulas. Add optional `context` text to a page or formula entry, or use
+`--context-language eng` to collect adjacent prose locally with Tesseract.
+To have a configured vision model rank the same candidates, pass
+`--ai-endpoint` with `--ai-model`. The configured service receives the source
+formula crop and the nearby text and formulas. Context results appear as
+review suggestions. The report records the source of each automatic edit.
+
+```sh
+"$YAGF_UNIMERNET_PYTHON" tools/formula_tool.py book book.json book-reread.json \
+  --katex "$KATEX" --agreement paddle-first.json \
+  --restore-strokes --rank-context --context-language eng
+```
 
 ### Scanned-book check
 
@@ -142,7 +166,7 @@ from the bank.
 | Glyph suggestions using subscripts only | 7 | 1 |
 | Glyph suggestions using superscripts only | 10 | 1 |
 | Glyph suggestions using both roles | 7 | 1 |
-| Engine-confirmed reread | 10 | 1 |
+| Original exemplar-image reread | 10 | 1 |
 
 The glyph bank suggested the correct `x` under all three bases on page 204.
 UniMERNet kept misreading the reconstructed glyphs and no automatic change was
@@ -154,3 +178,19 @@ In a separate shape-only check at the scan's larger
 render size, with all subscript `2` exemplars withheld, the two superscript
 `2` specimens supported one of three eligible subscript `2` queries. This
 shows a transfer in shape matching and leaves the end-to-end benefit open.
+
+### Second-reader and learned-restoration results
+
+On the same 14 evaluation crops, the slot-level agreement pass reduced
+subscript edits from **10 to 8**. The glyph bank and Paddle both identified
+`x` for the subscripts on `f` and `ϕ` on page 204. The third proposed `x`
+remained a review suggestion because Paddle read its base as `ϕ` and UniMERNet
+read it as `ψ`. Superscript edits stayed at one. No correct readings changed,
+and the corrected formula still had unrelated first-pass OCR errors.
+
+The learned stroke model used 17 training glyphs from the two example pages.
+In a separate simulated degradation check on 12 held-out scan glyphs and
+48 views, mean absolute ink error fell from 0.205 to 0.155 on a 0–1 scale.
+The real formula reread supplied no additional verified corrections. Local
+context ranked the options for four ambiguous glyphs and left all four
+unresolved because the nearby notation or prose did not distinguish them.

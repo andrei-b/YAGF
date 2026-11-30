@@ -49,6 +49,18 @@ class Example:
         return descriptor(self.ink)
 
 
+@dataclass
+class GlyphEvidence:
+    label: str
+    score: float
+    support: float
+    margin: float
+    example: Example
+
+    def strong(self):
+        return self.score >= .90 and self.support >= .88 and self.margin >= .04
+
+
 def binary(image):
     gray = np.asarray(image.convert("L"))
     return cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY_INV | cv2.THRESH_OTSU)[1]
@@ -217,10 +229,10 @@ class GlyphBank:
             self.examples[label][role] = [example for row in zip_longest(*pages.values())
                                           for example in row if example is not None]
 
-    def match(self, region, page, roles):
+    def rank(self, region, page, roles):
         query = descriptor(region.ink)
         if query is None:
-            return None
+            return []
         padded = np.pad(query, 2)
         scores = {}
         for label, by_role in self.examples.items():
@@ -246,14 +258,22 @@ class GlyphBank:
                 scores[label] = sorted(values, key=lambda value: -value[0])
         order = sorted(scores, key=lambda label: -scores[label][0][0])
         if len(order) < 2:
-            return None
-        label, rival = order[:2]
-        support = scores[label]
-        score = support[0][0]
-        margin = score - scores[rival][0][0]
-        if len(support) < 2 or score < .90 or support[1][0] < .88 or margin < .04:
-            return None
-        return label, score, margin, support[0][1]
+            return []
+        evidence = []
+        for index, label in enumerate(order):
+            support = scores[label]
+            score, example = support[0]
+            rival = scores[order[0 if index else 1]][0][0]
+            evidence.append(GlyphEvidence(label, score, support[1][0] if len(support) > 1 else 0,
+                                          score-rival, example))
+        return evidence
+
+    def match(self, region, page, roles):
+        evidence = self.rank(region, page, roles)
+        if evidence and evidence[0].strong():
+            candidate = evidence[0]
+            return candidate.label, candidate.score, candidate.margin, candidate.example
+        return None
 
 
 def restore_glyph(image, result, region, example):
@@ -326,12 +346,31 @@ def at_path(root, path):
     return root
 
 
+def corroborated_slots(first, second, aligned, regions):
+    """Compare the readers only where they align with the same ink and base."""
+    other = {region.box: (path, label) for path, (region, label) in align(second, regions).items()}
+    agreed = {}
+    for path, (region, _) in aligned.items():
+        if region.box not in other:
+            continue
+        other_path, label = other[region.box]
+        if signature(at_path(first, path[:-1] + (0,))) == signature(at_path(second, other_path[:-1] + (0,))):
+            agreed[path] = label
+    return agreed
+
+
 def replace_atoms(latex, original, changes, expected, katex):
     result = latex
     for start, end, value in sorted(changes, reverse=True):
         result = result[:start] + value + result[end:]
     confirmed = confirmed_paths(original, roots([result], katex)[result], expected)
     return (result, confirmed) if confirmed else (latex, set())
+
+
+def patch_labels(latex, original, expected, katex):
+    spans = script_spans(latex, slots(original))
+    changes = [(*spans[path], "{" + label + "}") for path, (_, label) in expected.items() if path in spans]
+    return replace_atoms(latex, original, changes, expected, katex) if changes else (latex, set())
 
 
 def localized_reading(latex, original, retry, alternative, expected, katex):
@@ -366,20 +405,64 @@ def read_or_error(reader, image):
         return "", str(error) or type(error).__name__
 
 
-def review_case(case, original, aligned, bank, roles, reader, katex, *, normalize=False):
+def try_reconstruction(case, original, enlarged, matches, reader, katex, paint, method, attempts):
+    # Try a joint reconstruction once, then try the strongest glyphs individually if needed.
+    strongest = sorted(matches, key=lambda row: -row[0])[:4]
+    groups = [strongest] if len(strongest) > 1 else []
+    groups.extend([match] for match in strongest)
+    image, latex = case["image"], case["latex"]
+    for group in groups:
+        rebuilt = enlarged.copy()
+        applied = [item for _, region, example, item in group if paint(image, rebuilt, region, example)]
+        if not applied:
+            continue
+        digest = hashlib.sha256(rebuilt.tobytes()).digest()
+        if digest not in case["reread_cache"]:
+            case["reread_cache"][digest] = read_or_error(reader, rebuilt)
+        alternative, error = case["reread_cache"][digest]
+        attempt = {"method": method, "slots": [item["slot"] for item in applied], "latex": alternative}
+        attempts.append(attempt)
+        if error:
+            attempt["error"] = error
+            continue
+        parsed = roots([alternative], katex)[alternative]
+        expected = {item["slot"]: (item["role"], item["label"]) for item in applied}
+        confirmed = confirmed_paths(original, parsed, expected)
+        if not confirmed:
+            alternative, confirmed = localized_reading(latex, original, alternative, parsed, expected, katex)
+        if confirmed:
+            return alternative, confirmed
+    return latex, set()
+
+
+def review_case(case, original, aligned, bank, roles, reader, katex, *, normalize=False,
+                restore_for=None, context=None):
     image, latex = case["image"], case["latex"]
     output = {"latex": latex, "suggestions": []}
     matches = []
+    close = {}
     for path, (region, old) in aligned.items():
-        match = bank.match(region, case["page"], roles)
-        if not match or match[0] == old or case["agreed"].get(path) == old:
+        if case["agreed"].get(path) == old:
             continue
-        label, score, margin, example = match
-        item = {"role": region.role, "slot": path, "box": region.box, "before": old, "label": label,
-                "similarity": round(score, 4), "margin": round(margin, 4),
+        ranked = bank.rank(region, case["page"], roles)
+        if not ranked:
+            continue
+        best = ranked[0]
+        if context is not None:
+            comparable = [candidate for candidate in ranked
+                          if candidate.score >= .88 and candidate.support >= .86 and best.score-candidate.score <= .04]
+            if len(comparable) > 1:
+                close[path] = comparable[:4]
+        if best.label == old or not best.strong():
+            continue
+        example = best.example
+        item = {"role": region.role, "slot": path, "box": region.box, "before": old, "label": best.label,
+                "similarity": round(best.score, 4), "margin": round(best.margin, 4),
                 "example_role": example.role, "example_page": example.page, "example_box": example.box}
-        matches.append((margin, region, example, item))
+        matches.append((best.margin, region, example, item))
         output["suggestions"].append(item)
+    if close:
+        output["context_rankings"] = context(case, original, aligned, close, katex)
     if not matches and not (normalize and aligned):
         return output
     enlarged = image.resize((image.width*SCALE, image.height*SCALE), Image.Resampling.BICUBIC)
@@ -390,44 +473,45 @@ def review_case(case, original, aligned, bank, roles, reader, katex, *, normaliz
             output["normalization_error"] = error
     if not matches:
         return output
-    spans = script_spans(latex, slots(original))
-    changes = [(*spans[item["slot"]], "{" + item["label"] + "}") for _, _, _, item in matches
-               if item["slot"] in spans]
     expected = {item["slot"]: (item["role"], item["label"]) for _, _, _, item in matches}
-    if changes:
-        alternative, supported = replace_atoms(latex, original, changes, expected, katex)
-        if supported:
-            output["glyph_latex"] = alternative
-    # Try a joint reconstruction once, then try the strongest glyphs individually if needed.
-    strongest = sorted(matches, key=lambda row: -row[0])[:4]
-    attempts = [strongest] if len(strongest) > 1 else []
-    attempts.extend([match] for match in strongest)
+    alternative, supported = patch_labels(latex, original, expected, katex)
+    if supported:
+        output["glyph_latex"] = alternative
+    corroborated = {path: value for path, value in expected.items() if case["agreed"].get(path) == value[1]}
+    agreement_latex, agreement = patch_labels(latex, original, corroborated, katex)
+    if agreement:
+        output["agreement_latex"] = agreement_latex
     output["attempts"] = []
-    for group in attempts:
-        rebuilt = enlarged.copy()
-        applied = [item for _, region, example, item in group if restore_glyph(image, rebuilt, region, example)]
-        if not applied:
-            continue
-        digest = hashlib.sha256(rebuilt.tobytes()).digest()
-        if digest not in case["reread_cache"]:
-            case["reread_cache"][digest] = read_or_error(reader, rebuilt)
-        alternative, error = case["reread_cache"][digest]
-        attempt = {"slots": [item["slot"] for item in applied], "latex": alternative}
-        output["attempts"].append(attempt)
-        if error:
-            attempt["error"] = error
-            continue
-        parsed = roots([alternative], katex)[alternative]
-        expected = {item["slot"]: (item["role"], item["label"]) for item in applied}
-        confirmed = confirmed_paths(original, parsed, expected)
-        if not confirmed:
-            alternative, confirmed = localized_reading(latex, original, alternative, parsed, expected, katex)
-        if confirmed:
-            for item in applied:
-                if item["slot"] in confirmed:
-                    item["confirmed"] = True
-            output["latex"] = alternative
-            break
+    template_latex, template = try_reconstruction(case, original, enlarged, matches, reader, katex,
+                                                  restore_glyph, "exemplar", output["attempts"])
+    if template:
+        output["template_latex"] = template_latex
+    restored = set()
+    restorer = restore_for(case["page"]) if restore_for else None
+    if restorer is not None:
+        def paint(image, canvas, region, _example):
+            return restorer.paint(image, canvas, region, SCALE)
+        stroke_latex, restored = try_reconstruction(case, original, enlarged, matches, reader, katex,
+                                                   paint, "learned strokes", output["attempts"])
+        if restored:
+            output["stroke_latex"] = stroke_latex
+    accepted = agreement | template | restored
+    if not accepted:
+        return output
+    if accepted == template:
+        output["latex"] = template_latex
+    elif accepted == agreement:
+        output["latex"] = agreement_latex
+    elif accepted == restored:
+        output["latex"] = stroke_latex
+    else:
+        output["latex"], accepted = patch_labels(latex, original, {path: expected[path] for path in accepted}, katex)
+    for item in output["suggestions"]:
+        path = item["slot"]
+        if path in accepted:
+            item["confirmed"] = True
+            item["evidence"] = [method for method, paths in (("second reader", agreement), ("exemplar", template),
+                                                             ("learned strokes", restored)) if path in paths]
     return output
 
 
@@ -467,6 +551,9 @@ def collect_book(args, reader, book):
             raise ValueError(f"Duplicate rendered page {key}")
         image_digests.add(digest)
         pages[key] = {"source": str(source), "page": page, "dpi": dpi, "split": split}
+        page_context = row.get("context", "")
+        if not isinstance(page_context, str):
+            raise ValueError(f"Page context on {key} must be text")
         for glyph in row.get("glyphs", []):
             label, role, box = glyph["label"], glyph["role"], tuple(glyph["box"])
             if split == "test" or role not in ROLES or len(label) != 1 or not label.isalnum():
@@ -488,6 +575,9 @@ def collect_book(args, reader, book):
         for formula in formulas:
             name, box = formula["id"], tuple(formula["box"])
             verified = formula.get("verified", "")
+            context = formula.get("context", "")
+            if not isinstance(context, str):
+                raise ValueError(f"Formula context for {name} must be text")
             if name in cases or (split == "test" and verified):
                 raise ValueError(f"Duplicate formula ID or test-page training label: {name}")
             crop = formula_crop(image, box)
@@ -499,9 +589,10 @@ def collect_book(args, reader, book):
                 latex, error = read_or_error(reader, crop)
             other = saved_formula(args.agreement, name, key, box, digest)
             second = other["first_latex"] if other else ""
-            cases[name] = {"page": key, "box": box, "crop_sha256": digest, "image": crop,
+            cases[name] = {"id": name, "page": key, "box": box, "crop_sha256": digest, "image": crop,
                            "latex": latex, "first_error": error, "second": second, "verified": verified,
-                           "regions": script_regions(crop)}
+                           "regions": script_regions(crop),
+                           "context": [value.strip()[:600] for value in (context, page_context) if value.strip()]}
         print(f"{reader.model} first pass, page {len(pages)}/{len(book['pages'])} ({len(formulas)} formulas)",
               file=sys.stderr)
     return pages, cases, examples
@@ -542,18 +633,37 @@ def run_book(args, reader):
         case["agreed"] = {}
         if args.first_pass_only:
             continue
-        if first is not None and second is not None and signature(first) == signature(second):
-            for path, (_, label) in case["aligned"].items():
-                case["agreed"][path] = label
+        case["agreed"] = corroborated_slots(first, second, case["aligned"], case["regions"])
         if split == "test":
             continue
         reviewed = align(verified, case["regions"])
-        candidates = (reviewed or {path: case["aligned"][path] for path in case["agreed"]})
+        same_formula = first is not None and second is not None and signature(first) == signature(second)
+        candidates = reviewed or (case["aligned"] if same_formula else {})
         for region, label in candidates.values():
             if label.isalnum() and min(region.ink.shape) >= 4:
                 examples.append(Example(page, region.role, label, page_box(region.box, case["box"]), region.ink,
                                         "reviewed formula" if reviewed else "reader agreement"))
     bank = GlyphBank(examples)
+    models = {}
+    example_pages = {example.page for example in bank.accepted}
+    if args.restore_strokes:
+        from book_stroke_restore import StrokeRestorer
+
+        def restore_for(page):
+            exclude = page if page in example_pages else None
+            if exclude not in models:
+                models[exclude] = StrokeRestorer.fit(ex for ex in bank.accepted if ex.page != exclude)
+            return models[exclude]
+    else:
+        restore_for = None
+    context_ranker = None
+    if args.rank_context or args.context_language or args.ai_endpoint:
+        from book_script_context import BookContext
+        assistant = None
+        if args.ai_endpoint:
+            from formula_context import FormulaAssistant
+            assistant = FormulaAssistant(args.ai_endpoint, args.ai_model)
+        context_ranker = BookContext(pages, cases, parsed, language=args.context_language, assistant=assistant).rank
     if not args.first_pass_only:
         print(f"Book glyph bank contains {len(bank.accepted)} labeled crops", file=sys.stderr)
     output = {"book": book["book"], "model": reader.model, "pages": pages, "formulas": {},
@@ -573,12 +683,18 @@ def run_book(args, reader):
             root = parsed[case["latex"]]
             case["reread_cache"] = {}
             result = review_case(case, root, aligned, bank, ROLES, reader,
-                                 args.katex, normalize=args.compare_glyph_sources)
+                                 args.katex, normalize=args.compare_glyph_sources,
+                                 restore_for=restore_for, context=context_ranker)
             row.update(result)
+            if "context_prose_error" in case:
+                row["context_prose_error"] = case["context_prose_error"]
             if args.compare_glyph_sources:
                 row["by_source"] = {role: review_case(case, root, aligned, bank, (role,), reader, args.katex)
                                     for role in ROLES}
         output["formulas"][name] = row
+    if args.restore_strokes:
+        output["stroke_training"] = [{"excluded_page": page, "training_crops": model.training_crops if model else 0}
+                                     for page, model in models.items()]
     args.output.parent.mkdir(parents=True, exist_ok=True)
     with NamedTemporaryFile(mode="w", encoding="utf-8", dir=args.output.parent, delete=False) as stream:
         temporary = Path(stream.name)

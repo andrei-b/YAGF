@@ -258,8 +258,15 @@ def main():
     book.add_argument("--katex", type=Path, required=True, help="Local KaTeX JavaScript bundle")
     book.add_argument("--layout-model", type=Path, default=os.getenv("YAGF_LAYOUT_MODEL"))
     book.add_argument("--threshold", type=float, default=.5)
-    book.add_argument("--agreement", type=Path, help="First-pass report from a different engine")
+    book.add_argument("--agreement", type=Path,
+                      help="Use a different engine's first pass to corroborate small symbols on the original scan")
     book.add_argument("--first-pass", type=Path, help="Reuse this engine's first-pass report")
+    book.add_argument("--restore-strokes", action="store_true",
+                      help="Fit a local glyph restoration model and try its reconstructed image")
+    book.add_argument("--rank-context", action="store_true", help="Rank close visual matches using nearby notation")
+    book.add_argument("--context-language", help="Also OCR nearby prose locally with this Tesseract language")
+    book.add_argument("--ai-endpoint", help="Opt in to sending close alternatives and the source crop for AI ranking")
+    book.add_argument("--ai-model", help="Vision model served by --ai-endpoint")
     modes = book.add_mutually_exclusive_group()
     modes.add_argument("--first-pass-only", action="store_true", help="Save first-pass readings and glyph crops")
     modes.add_argument("--compare-glyph-sources", action="store_true",
@@ -284,6 +291,11 @@ def main():
     if args.command == "book":
         if min(args.threads, args.crop_timeout, args.max_tokens) <= 0 or not 0 <= args.threshold <= 1:
             parser.error("Book reader limits must be positive and the layout threshold must be between 0 and 1")
+        if bool(args.ai_endpoint) != bool(args.ai_model and args.ai_model.strip()):
+            parser.error("Use --ai-endpoint and --ai-model together")
+        if args.first_pass_only and (args.restore_strokes or args.rank_context or args.context_language
+                                     or args.ai_endpoint):
+            parser.error("Stroke restoration and contextual ranking are available on the second pass")
         try:
             from book_script_reread import run_book
 
