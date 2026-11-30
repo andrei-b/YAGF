@@ -497,6 +497,41 @@ private slots:
         }
     }
 
+    void overlappingLineRetriesKeepDistinctPageWordIds()
+    {
+        const auto raw = reading({word(1,1,{8,12,25,10},"Chapter")},{180,74});
+        const QRect missed(62,34,32,12);
+        const QVector<core::ImageRegion> blocks{
+            {"left",{0,0,120,70},{},false,"text"},
+            {"right",{40,0,135,70},{},false,"text"}};
+        class CropEngine : public processing::IOcrEngine {
+        public:
+            QString id() const override { return "retry-fixture"; }
+            processing::EngineCapabilities capabilities() const override { return {}; }
+            std::expected<core::RecognitionResult, processing::OcrError> recognizeResult(
+                const QImage &crop, const processing::OcrOptions &settings, std::stop_token) override {
+                QVector<core::OcrWord> words;
+                if (settings.singleTextLine)
+                    words.append(word(1,1,crop.rect().adjusted(8,8,-8,-8),"Recovered"));
+                return processing::recognitionFromPage(reading(words,crop.size()));
+            }
+        } engine;
+        const auto result = processing::recognizeSmartBlocks(scan(raw,missed), {.language="rus"}, blocks,
+            false, {}, true, &raw, nullptr, &engine);
+        QVERIFY2(result, qPrintable(result ? QString() : result.error().message));
+        QCOMPARE(result->words.size(), 2);
+        const auto &chapter = result->words[0], &recovered = result->words[1];
+        QCOMPARE(chapter.text, "Chapter");
+        QCOMPARE(recovered.text, "Recovered");
+        QCOMPARE(chapter.id, raw.words[0].id);
+        QVERIFY(!recovered.id.isEmpty());
+        QVERIFY(recovered.id != chapter.id);
+        QCOMPARE(recovered.bounds, missed);
+        QCOMPARE(recovered.sourceWordIds, QStringList{recovered.id});
+        QCOMPARE(result->imageRegions[0].shape(), blocks[0].shape());
+        QCOMPARE(result->imageRegions[1].shape(), blocks[1].shape());
+    }
+
     void overlappingLinesUseRawParagraphs()
     {
         const auto raw = reading({word(1, 1, {100, 10, 80, 14}, "Заголовок"),
