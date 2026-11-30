@@ -895,7 +895,11 @@ MainWindow::MainWindow()
     layoutAction = pageToolsMenu->addAction(tr("Edit layout…"), this, &MainWindow::editLayout);
     createRegionAction = pageToolsMenu->addAction(tr("Create region from selection"), this,
                                              &MainWindow::createRegionFromSelection);
-    remainingAction = recognitionToolsMenu->addAction(tr("Recognize remaining pages"), this, [this] { runBatchOcr(true); });
+    remainingAction = recognitionToolsMenu->addAction(tr("Continue recognition"), this, [this] { runBatchOcr(true); });
+    remainingAction->setObjectName(QStringLiteral("continueRecognitionAction"));
+    remainingAction->setIcon(recognizeActionIcon(true));
+    remainingAction->setToolTip(tr("Recognize pages that still need full-page OCR, in page order."));
+    remainingAction->setEnabled(false);
     batchAction = recognitionToolsMenu->addAction(tr("Recognize all pages"), this, [this] { runBatchOcr(false); });
     batchAction->setObjectName(QStringLiteral("recognizeAllAction"));
     batchAction->setIcon(recognizeActionIcon(true));
@@ -968,6 +972,7 @@ MainWindow::MainWindow()
     auto *recognitionMenu = new QMenu(ocrButton);
     recognitionMenu->setObjectName("recognitionMenu");
     recognitionMenu->addAction(recognizeAction);
+    recognitionMenu->addAction(remainingAction);
     recognitionMenu->addAction(batchAction);
     recognitionMenu->addSeparator();
     recognitionMenu->addAction(ocrReadingsAction);
@@ -1689,12 +1694,14 @@ MainWindow::MainWindow()
         document.language = newPage.language;
         document.totalPages = pageCount;
         if (region.isEmpty()) {
+            newPage.fullPageRecognized = true;
             if (!document.useRawOcrOutput || newPage.engineId!="tesseract") core::setFormulaOutput(newPage,document.unicodeFormulas);
             core::normalizeBlockFontSizes(newPage);
             undoStack.push(new ReplacePageCommand(document, currentPage, std::move(newPage), tr("Recognize page")));
         } else {
             OcrPage merged;
             if (oldPage) merged = *oldPage;
+            merged.fullPageRecognized = oldPage && oldPage->hasFullPageRecognition();
             for (const auto &detected : newPage.imageRegions) {
                 auto target = std::ranges::find(merged.imageRegions, detected.id, &ImageRegion::id);
                 if (target != merged.imageRegions.end() && target->content.isEmpty())
@@ -1809,6 +1816,7 @@ MainWindow::MainWindow()
         const QString language = page.language;
         const QString engineId = page.engineId;
         core::normalizeBlockFontSizes(page);
+        page.fullPageRecognized = true;
         undoStack.push(new ReplacePageCommand(document, number, std::move(page), tr("Recognize page")));
         ++recognizedThisRun;
         document.engine = engineId;
@@ -1993,8 +2001,10 @@ void MainWindow::updatePageControls()
         pageList->setEnabled(available);
     }
     if (batchAction) batchAction->setEnabled(available && !imagePath.isEmpty());
-    if (remainingAction) remainingAction->setEnabled(available && !imagePath.isEmpty() &&
-        pageCount > 1);
+    if (remainingAction) remainingAction->setEnabled(available && !imagePath.isEmpty() && pageCount > 0 &&
+        std::ranges::count_if(document.pages, [this](const OcrPage &page) {
+            return page.number <= pageCount && page.hasFullPageRecognition();
+        }) < pageCount);
     if (documentContextAction) documentContextAction->setEnabled(available && !originalPath.isEmpty());
     if (nextSpecialistAction) nextSpecialistAction->setEnabled(available && !imagePath.isEmpty() &&
         document.page(currentPage) && !document.page(currentPage)->words.isEmpty());
@@ -3298,23 +3308,25 @@ void MainWindow::runBatchOcr(bool remainingOnly)
     if (hasCorrections && QMessageBox::question(this, tr("Recognize all pages again"),
         tr("Matching corrections will be kept, but unmatched words may be replaced. Continue?"))
         != QMessageBox::Yes) return;
-    if (pageCount == 1 && !processing::isPagedSource(originalPath)) {
-        status->setText(tr("Recognizing the whole page…"));
-        updateRecognitionProgress(0, 1);
-        processor.recognize(imagePath, languageEdit->text().trimmed(), currentPage);
-        return;
-    }
+    QHash<int, const OcrPage *> savedPages;
+    for (const auto &page : document.pages) savedPages.insert(page.number, &page);
     QVector<BatchPageOptions> options;
     options.reserve(pageCount);
     for (int number = 1; number <= pageCount; ++number) {
-        const OcrPage *page = document.page(number);
-        if (remainingOnly && page && (!page->engineId.isEmpty() || !page->words.isEmpty())) continue;
+        const auto *page = savedPages.value(number);
+        if (remainingOnly && page && page->hasFullPageRecognition()) continue;
         options.append({.number = number,
                         .language = languageEdit->text().trimmed(),
                         .preprocessing = page ? page->preprocessing : core::PreprocessSettings{}});
     }
     if (options.isEmpty()) {
         status->setText(tr("All pages have already been recognized."));
+        return;
+    }
+    if (pageCount == 1 && !processing::isPagedSource(originalPath)) {
+        status->setText(tr("Recognizing the whole page…"));
+        updateRecognitionProgress(0, 1);
+        processor.recognize(imagePath, languageEdit->text().trimmed(), currentPage);
         return;
     }
     processor.recognizePages(options);

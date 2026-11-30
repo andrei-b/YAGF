@@ -230,6 +230,11 @@ QVector<int> OcrPage::specialistSpan(int start) const
     return indices;
 }
 
+bool OcrPage::hasFullPageRecognition() const
+{
+    return fullPageRecognized.value_or(!engineId.isEmpty() || !words.isEmpty());
+}
+
 void OcrPage::rebuildHierarchy()
 {
     QHash<QString, OcrRegion> previousRegions;
@@ -510,6 +515,8 @@ QJsonObject OcrDocument::toJson(bool includeRestoredPixels) const
                                      {"regions", regionItems}, {"image_regions", imageRegionItems},
                                      {"words", wordItems},
                                      {"reading_order", readingOrder}};
+        if (page.fullPageRecognized.has_value())
+            item.insert(QStringLiteral("full_page_recognized"), *page.fullPageRecognized);
         if (!page.ocrReadings.isEmpty()) item.insert("ocr_readings",ocrReadingsJson(page.ocrReadings,&coordinateFrames));
         if(page.coordinates.isDefined())item["coordinates"]=page.coordinates.toJson();
         if(!page.sourceGeometry.isEmpty())item["source_geometry"]=geometryAnchorsJson(page.sourceGeometry);
@@ -665,6 +672,11 @@ bool OcrDocument::fromJson(const QJsonObject &json, OcrDocument *result, QString
             return fail(QStringLiteral("Invalid or duplicate page."));
         page.id = object.value(QStringLiteral("id")).toString();
         if (page.id.isEmpty()) page.id = pageId(page.number);
+        if (object.contains(QStringLiteral("full_page_recognized"))) {
+            const auto recognized = object.value(QStringLiteral("full_page_recognized"));
+            if (!recognized.isBool()) return fail(QStringLiteral("Invalid full-page recognition status."));
+            page.fullPageRecognized = recognized.toBool();
+        }
         page.sourceWidth = page.width;
         page.sourceHeight = page.height;
         if (object.contains(QStringLiteral("source_width")) &&
