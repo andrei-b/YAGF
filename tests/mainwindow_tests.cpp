@@ -640,6 +640,111 @@ static void testIntelligenceCropReview(const QTemporaryDir &directory, const QSt
     assert(saved.page(1)->words.first().text == "2" && saved.page(1)->ocrReadings.size() == 1);
 }
 
+static void testContinueRecognition(const QTemporaryDir &directory)
+{
+    using namespace yagf;
+    const QByteArray oldPath = qgetenv("PATH");
+    const QString binDir = directory.filePath("resume-bin");
+    assert(QDir().mkpath(binDir));
+    QFile script(binDir + "/tesseract");
+    assert(script.open(QIODevice::WriteOnly));
+    script.write("#!/bin/sh\n"
+                 "printf 'level\\tpage_num\\tblock_num\\tpar_num\\tline_num\\tword_num\\tleft\\ttop\\twidth\\theight\\tconf\\ttext\\n'"
+                 "\n"
+                 "printf '5\\t1\\t1\\t1\\t1\\t1\\t20\\t20\\t60\\t14\\t95\\tResumed\\n'\n");
+    script.close();
+    assert(script.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner));
+    qputenv("PATH", QFile::encodeName(binDir) + ':' + oldPath);
+
+    QImage scan(200, 100, QImage::Format_RGB32);
+    scan.fill(Qt::white);
+    core::OcrDocument book;
+    book.sourcePath = directory.filePath("resume-page.png");
+    assert(scan.save(book.sourcePath));
+    book.totalPages = 5;
+    book.useRawOcrOutput = true;
+    book.pageSources.fill({book.sourcePath, 1}, book.totalPages);
+    const auto page = [](int number) {
+        core::OcrPage result;
+        result.number = number;
+        result.width = result.sourceWidth = 200;
+        result.height = result.sourceHeight = 100;
+        return result;
+    };
+    auto legacy = page(1);
+    legacy.words = {{1,1,1,1,{20,20,60,14},"Keep","Keep",95}};
+    legacy.words[0].reviewed = true;
+    book.replacePage(legacy);
+    auto partial = page(3);
+    partial.engineId = "tesseract";
+    partial.fullPageRecognized = false;
+    partial.words = {{3,1,1,1,{20,20,60,14},"Partial","Partial",95}};
+    book.replacePage(partial);
+    auto layout = page(4);
+    layout.imageRegions = {{"layout",{0,0,180,90}}};
+    book.replacePage(layout);
+    auto blank = page(5);
+    blank.fullPageRecognized = true;
+    book.replacePage(blank);
+    QString error;
+    const QString path = directory.filePath("resume.yagf.json");
+    assert(core::ProjectFile::save(path, book, &error));
+    const auto wait = [](auto condition) {
+        QElapsedTimer timer;
+        timer.start();
+        while (!condition() && timer.elapsed() < 10000) QTest::qWait(10);
+        assert(condition());
+    };
+    core::OcrDocument saved;
+    {
+        ui::MainWindow window;
+        window.show();
+        window.loadProject(path);
+        auto *resume = window.findChild<QAction *>("continueRecognitionAction");
+        auto *menu = window.findChild<QMenu *>("recognitionMenu");
+        assert(resume && menu && menu->actions().contains(resume));
+        wait([&] { return resume->isEnabled(); });
+        resume->trigger();
+        auto *progress = window.findChild<QProgressDialog *>("recognitionProgressDialog");
+        assert(progress && progress->maximum() == 3);
+        auto *interrupt = progress->findChild<QPushButton *>();
+        assert(interrupt);
+        QObject::connect(progress->findChild<QProgressBar *>(), &QProgressBar::valueChanged, &window,
+            [interrupt](int value) {
+                if (value == 1) QTimer::singleShot(0, interrupt, &QPushButton::click);
+            });
+        wait([&] {
+            return resume->isEnabled() && core::ProjectFile::load(path, &saved, &error) &&
+                   saved.page(2) && saved.page(2)->fullPageRecognized == true;
+        });
+        assert(saved.page(3)->fullPageRecognized == false && saved.page(3)->words[0].text == "Partial");
+        assert(!saved.page(4)->hasFullPageRecognition());
+    }
+    {
+        ui::MainWindow window;
+        window.show();
+        window.loadProject(path);
+        auto *resume = window.findChild<QAction *>("continueRecognitionAction");
+        auto *recognizeAll = window.findChild<QAction *>("recognizeAllAction");
+        wait([&] { return resume->isEnabled(); });
+        resume->trigger();
+        auto *progress = window.findChild<QProgressDialog *>("recognitionProgressDialog");
+        assert(progress && progress->maximum() == 2);
+        wait([&] { return recognizeAll->isEnabled(); });
+        assert(!resume->isEnabled());
+        for (auto *action : window.findChildren<QAction *>())
+            if (action->text() == "Save project") action->trigger();
+        assert(core::ProjectFile::load(path, &saved, &error));
+        assert(saved.page(1)->words[0].text == "Keep" && saved.page(1)->words[0].reviewed);
+        assert(saved.page(5)->words.isEmpty() && saved.page(5)->fullPageRecognized == true);
+        for (int page = 2; page <= 4; ++page) {
+            assert(saved.page(page)->fullPageRecognized == true);
+            assert(saved.page(page)->words[0].text == "Resumed");
+        }
+    }
+    qputenv("PATH", oldPath);
+}
+
 int main(int argc, char **argv)
 {
     QApplication app(argc, argv);
@@ -649,6 +754,11 @@ int main(int argc, char **argv)
     QSettings::setPath(QSettings::NativeFormat, QSettings::UserScope, directory.path());
     QSettings::setDefaultFormat(QSettings::IniFormat);
     QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, directory.path());
+    if (app.arguments().contains("--resume-recognition-only")) {
+        testContinueRecognition(directory);
+        return 0;
+    }
+    if (app.arguments().size() == 1) testContinueRecognition(directory);
     testInlineScriptEditor(directory, app.arguments());
     if (app.arguments().contains("--subscript-scan") || app.arguments().contains("--superscript-scan")) return 0;
     {

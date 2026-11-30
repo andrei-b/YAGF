@@ -8,6 +8,7 @@
 #include "recognitionhistory.h"
 #include "layouttraining.h"
 
+#include <optional>
 #include <span>
 #include <QJsonArray>
 #include <QJsonObject>
@@ -147,6 +148,8 @@ struct OcrPage {
     QVector<ReviewedRelation> reviewedRelations;
     CoordinatePipeline coordinates;
     QHash<QString, GeometryAnchor> sourceGeometry;
+    std::optional<bool> fullPageRecognized; // Absent in older projects.
+    [[nodiscard]] bool hasFullPageRecognition() const;
     [[nodiscard]] QVector<int> specialistSpan(int start) const;
     void rebuildHierarchy();
     bool moveRegion(int index, int direction);
