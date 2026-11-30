@@ -60,6 +60,7 @@ add_library(yagf_core STATIC
     src/core/regiongeometry.cpp src/core/regiongeometry.h
     src/core/symbolmatcher.cpp src/core/symbolmatcher.h
     src/core/correctionmemory.cpp src/core/correctionmemory.h
+    src/core/atomicfile.cpp src/core/atomicfile.h
     src/core/projectfile.cpp src/core/projectfile.h
     src/core/sessionrecovery.cpp src/core/sessionrecovery.h
     src/core/wordeditor.cpp src/core/wordeditor.h)
