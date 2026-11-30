@@ -344,7 +344,16 @@ private:
     bool dirty = false;
     bool externalDirty = false;
     // Crash-recovery copy of changes that are not in a project file yet.
-    std::unique_ptr<core::SessionRecovery> recovery;
+    struct RecoveryWrite {
+        bool saved = false;
+        QString error;
+    };
+    std::shared_ptr<core::SessionRecovery> recovery;
+    std::weak_ptr<core::SessionRecovery> recoveryInFlight;
+    QFutureWatcher<RecoveryWrite> recoveryWriter;
+    QString recoveredSnapshot;
+    bool recoveryWriteActive = false;
+    bool recoveryWritePending = false;
     QTimer *recoveryTimer = nullptr;
     QUndoStack undoStack;
     bool editorPending = false;

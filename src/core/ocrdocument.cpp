@@ -456,89 +456,113 @@ void OcrDocument::materializePageSources()
     for (int number = 1; number <= totalPages; ++number) pageSources.append({sourcePath, number});
 }
 
-QJsonObject OcrDocument::toJson(bool includeRestoredPixels) const
+bool OcrPage::sharesSavedStateWith(const OcrPage &other) const
+{
+    // Use copy-on-write identity for collections so a checkpoint does not scan unchanged OCR data.
+    return id == other.id && number == other.number && width == other.width && height == other.height &&
+           sourceWidth == other.sourceWidth && sourceHeight == other.sourceHeight &&
+           preprocessing == other.preprocessing && engineId == other.engineId && language == other.language &&
+           renderDpi == other.renderDpi && fullPageRecognized == other.fullPageRecognized &&
+           words.isSharedWith(other.words) && regions.isSharedWith(other.regions) &&
+           imageRegions.isSharedWith(other.imageRegions) && deletedWords.isSharedWith(other.deletedWords) &&
+           pendingCorrections.isSharedWith(other.pendingCorrections) &&
+           ocrReadings.isSharedWith(other.ocrReadings) && recognitionEvidence.isSharedWith(other.recognitionEvidence) &&
+           recognitionHistory.runs.isSharedWith(other.recognitionHistory.runs) &&
+           recognitionHistory.decisions.isSharedWith(other.recognitionHistory.decisions) &&
+           layoutTraining.splitId == other.layoutTraining.splitId && layoutTraining.scope == other.layoutTraining.scope &&
+           layoutTraining.examples.isSharedWith(other.layoutTraining.examples) &&
+           coordinates == other.coordinates && sourceGeometry.isSharedWith(other.sourceGeometry);
+}
+
+QJsonObject OcrDocument::pageToJson(const OcrPage &page, bool includeRestoredPixels)
+{
+    CoordinateFrames coordinateFrames;
+    QJsonArray wordItems, regionItems, imageRegionItems, readingOrder, deletedItems, pendingItems;
+    for (const auto &word : page.deletedWords) deletedItems.append(wordJson(word));
+    for (const auto &word : page.pendingCorrections) pendingItems.append(wordJson(word));
+    for (const OcrWord &word : page.words) {
+        wordItems.append(wordJson(word));
+        readingOrder.append(word.id);
+    }
+    for (const OcrRegion &region : page.regions) {
+        QJsonArray paragraphItems;
+        for (const OcrParagraph &paragraph : region.paragraphs) {
+            QJsonArray lineItems;
+            for (const OcrLine &line : paragraph.lines) {
+                QJsonArray ids;
+                for (const QString &id : line.wordIds) ids.append(id);
+                lineItems.append(QJsonObject{{"id", line.id}, {"box", boxJson(line.bounds)}, {"word_ids", ids}});
+            }
+            paragraphItems.append(QJsonObject{{"id", paragraph.id}, {"box", boxJson(paragraph.bounds)},
+                                              {"lines", lineItems}});
+        }
+        QJsonObject item{{"id", region.id}, {"type", region.type}, {"box", boxJson(region.bounds)},
+                         {"paragraphs", paragraphItems}};
+        if (!region.tableLayout.isEmpty()) item.insert("table_layout", region.tableLayout);
+        regionItems.append(item);
+    }
+    for (const ImageRegion &region : page.imageRegions) {
+        QJsonObject item{{"id", region.id}, {"box", boxJson(region.bounds)},
+            {"language", region.language}, {"not_text", region.notText}, {"content", region.content}, {"auto_detected", region.autoDetected}};
+        if (!region.detectedLabel.isEmpty()) item.insert("detected_label", region.detectedLabel);
+        if (!region.parts.isEmpty()) {
+            QJsonArray parts;
+            for (QRect part : region.parts) parts.append(boxJson(part));
+            item["parts"] = parts;
+        }
+        if (region.detectionScore >= 0) item.insert("detection_score", region.detectionScore);
+        imageRegionItems.append(item);
+    }
+    QJsonObject item{{"id", page.id}, {"number", page.number},
+                                 {"width", page.width}, {"height", page.height},
+                                 {"source_width", page.sourceWidth > 0 ? page.sourceWidth : page.width},
+                                 {"source_height", page.sourceHeight > 0 ? page.sourceHeight : page.height},
+                                 {"render_dpi", page.renderDpi},
+                                 {"deleted_words", deletedItems}, {"pending_corrections", pendingItems},
+                                 {"preprocessing", QJsonObject{
+                                     {"deskew_degrees", page.preprocessing.deskewDegrees},
+                                     {"auto_contrast", page.preprocessing.autoContrast},
+                                     {"denoise", page.preprocessing.denoise},
+                                     {"quarter_turns", page.preprocessing.quarterTurns},
+                                     {"adaptive_binarization", page.preprocessing.adaptiveBinarization},
+                                     {"ink_threshold", page.preprocessing.inkThreshold},
+                                     {"bend_percent", page.preprocessing.bendPercent}, {"level_shadows", page.preprocessing.levelShadows}}},
+                                 {"engine", page.engineId}, {"language", page.language},
+                                 {"regions", regionItems}, {"image_regions", imageRegionItems},
+                                 {"words", wordItems},
+                                 {"reading_order", readingOrder}};
+    if (page.fullPageRecognized.has_value())
+        item.insert(QStringLiteral("full_page_recognized"), *page.fullPageRecognized);
+    if (!page.ocrReadings.isEmpty()) item.insert("ocr_readings",ocrReadingsJson(page.ocrReadings,&coordinateFrames));
+    if(page.coordinates.isDefined())item["coordinates"]=page.coordinates.toJson();
+    if(!page.sourceGeometry.isEmpty())item["source_geometry"]=geometryAnchorsJson(page.sourceGeometry);
+    auto preprocessing=item["preprocessing"].toObject();
+    if(page.preprocessing.restorationGeometry.isDefined())preprocessing["restoration_geometry"]=page.preprocessing.restorationGeometry.toJson();
+    if(!page.preprocessing.perspective.isIdentity()) {
+        const auto &m=page.preprocessing.perspective;
+        preprocessing["perspective"]=QJsonArray{m.m11(),m.m12(),m.m13(),m.m21(),m.m22(),m.m23(),m.m31(),m.m32(),m.m33()};
+    }
+    item["preprocessing"]=preprocessing;
+    if (!page.recognitionEvidence.isEmpty()) {
+        QJsonArray evidence;
+        for (const auto &result : page.recognitionEvidence) evidence.append(coordinateFrames.encode(result));
+        item.insert("recognition_evidence", evidence);
+    }
+    if (!page.layoutTraining.splitId.isEmpty() || !page.layoutTraining.examples.isEmpty())
+        item["layout_training"] = layoutTrainingJson(page.layoutTraining);
+    if (!page.recognitionHistory.runs.isEmpty()) item["recognition_history"]=recognitionHistoryJson(page.recognitionHistory,&coordinateFrames);
+    const auto frames=coordinateFrames.toJson();if(!frames.isEmpty())item["recognition_frames"]=frames;
+    if (includeRestoredPixels && !page.preprocessing.restoredPng.isEmpty())
+        item.insert("restored_page_png", QString::fromLatin1(page.preprocessing.restoredPng.toBase64()));
+    return item;
+}
+
+QJsonObject OcrDocument::toJson(bool includeRestoredPixels, bool includePages) const
 {
     QJsonArray pageItems;
-    for (const OcrPage &page : pages) {
-        CoordinateFrames coordinateFrames;
-        QJsonArray wordItems, regionItems, imageRegionItems, readingOrder, deletedItems, pendingItems;
-        for (const auto &word : page.deletedWords) deletedItems.append(wordJson(word));
-        for (const auto &word : page.pendingCorrections) pendingItems.append(wordJson(word));
-        for (const OcrWord &word : page.words) {
-            wordItems.append(wordJson(word));
-            readingOrder.append(word.id);
-        }
-        for (const OcrRegion &region : page.regions) {
-            QJsonArray paragraphItems;
-            for (const OcrParagraph &paragraph : region.paragraphs) {
-                QJsonArray lineItems;
-                for (const OcrLine &line : paragraph.lines) {
-                    QJsonArray ids;
-                    for (const QString &id : line.wordIds) ids.append(id);
-                    lineItems.append(QJsonObject{{"id", line.id}, {"box", boxJson(line.bounds)}, {"word_ids", ids}});
-                }
-                paragraphItems.append(QJsonObject{{"id", paragraph.id}, {"box", boxJson(paragraph.bounds)},
-                                                  {"lines", lineItems}});
-            }
-            QJsonObject item{{"id", region.id}, {"type", region.type}, {"box", boxJson(region.bounds)},
-                             {"paragraphs", paragraphItems}};
-            if (!region.tableLayout.isEmpty()) item.insert("table_layout", region.tableLayout);
-            regionItems.append(item);
-        }
-        for (const ImageRegion &region : page.imageRegions) {
-            QJsonObject item{{"id", region.id}, {"box", boxJson(region.bounds)},
-                {"language", region.language}, {"not_text", region.notText}, {"content", region.content}, {"auto_detected", region.autoDetected}};
-            if (!region.detectedLabel.isEmpty()) item.insert("detected_label", region.detectedLabel);
-            if (!region.parts.isEmpty()) {
-                QJsonArray parts;
-                for (QRect part : region.parts) parts.append(boxJson(part));
-                item["parts"] = parts;
-            }
-            if (region.detectionScore >= 0) item.insert("detection_score", region.detectionScore);
-            imageRegionItems.append(item);
-        }
-        QJsonObject item{{"id", page.id}, {"number", page.number},
-                                     {"width", page.width}, {"height", page.height},
-                                     {"source_width", page.sourceWidth > 0 ? page.sourceWidth : page.width},
-                                     {"source_height", page.sourceHeight > 0 ? page.sourceHeight : page.height},
-                                     {"render_dpi", page.renderDpi},
-                                     {"deleted_words", deletedItems}, {"pending_corrections", pendingItems},
-                                     {"preprocessing", QJsonObject{
-                                         {"deskew_degrees", page.preprocessing.deskewDegrees},
-                                         {"auto_contrast", page.preprocessing.autoContrast},
-                                         {"denoise", page.preprocessing.denoise},
-                                         {"quarter_turns", page.preprocessing.quarterTurns},
-                                         {"adaptive_binarization", page.preprocessing.adaptiveBinarization},
-                                         {"ink_threshold", page.preprocessing.inkThreshold},
-                                         {"bend_percent", page.preprocessing.bendPercent}, {"level_shadows", page.preprocessing.levelShadows}}},
-                                     {"engine", page.engineId}, {"language", page.language},
-                                     {"regions", regionItems}, {"image_regions", imageRegionItems},
-                                     {"words", wordItems},
-                                     {"reading_order", readingOrder}};
-        if (page.fullPageRecognized.has_value())
-            item.insert(QStringLiteral("full_page_recognized"), *page.fullPageRecognized);
-        if (!page.ocrReadings.isEmpty()) item.insert("ocr_readings",ocrReadingsJson(page.ocrReadings,&coordinateFrames));
-        if(page.coordinates.isDefined())item["coordinates"]=page.coordinates.toJson();
-        if(!page.sourceGeometry.isEmpty())item["source_geometry"]=geometryAnchorsJson(page.sourceGeometry);
-        auto preprocessing=item["preprocessing"].toObject();
-        if(page.preprocessing.restorationGeometry.isDefined())preprocessing["restoration_geometry"]=page.preprocessing.restorationGeometry.toJson();
-        if(!page.preprocessing.perspective.isIdentity()) {
-            const auto &m=page.preprocessing.perspective;
-            preprocessing["perspective"]=QJsonArray{m.m11(),m.m12(),m.m13(),m.m21(),m.m22(),m.m23(),m.m31(),m.m32(),m.m33()};
-        }
-        item["preprocessing"]=preprocessing;
-        if (!page.recognitionEvidence.isEmpty()) {
-            QJsonArray evidence;
-            for (const auto &result : page.recognitionEvidence) evidence.append(coordinateFrames.encode(result));
-            item.insert("recognition_evidence", evidence);
-        }
-        if (!page.layoutTraining.splitId.isEmpty() || !page.layoutTraining.examples.isEmpty())
-            item["layout_training"] = layoutTrainingJson(page.layoutTraining);
-        if (!page.recognitionHistory.runs.isEmpty()) item["recognition_history"]=recognitionHistoryJson(page.recognitionHistory,&coordinateFrames);
-        const auto frames=coordinateFrames.toJson();if(!frames.isEmpty())item["recognition_frames"]=frames;
-        if (includeRestoredPixels && !page.preprocessing.restoredPng.isEmpty())
-            item.insert("restored_page_png", QString::fromLatin1(page.preprocessing.restoredPng.toBase64()));
-        pageItems.append(item);
+    if (includePages) {
+        for (const OcrPage &page : pages)
+            pageItems.append(pageToJson(page, includeRestoredPixels));
     }
     QJsonArray sources;
     for (const auto &source : pageSources)

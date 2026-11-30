@@ -112,6 +112,7 @@
 #include <QCursor>
 #include <QEventLoop>
 #include <QVBoxLayout>
+#include <QThreadPool>
 #include <QtConcurrentRun>
 #include <QUuid>
 #include <QUrl>
@@ -152,6 +153,17 @@ void setFixedProgressText(QProgressDialog *dialog, const QString &text)
     }
     label->setToolTip(text);
     dialog->setLabelText(label->fontMetrics().elidedText(text, Qt::ElideRight, label->width()));
+}
+
+QThreadPool &projectRecoveryPool()
+{
+    static auto *pool = [] {
+        auto *worker = new QThreadPool(qApp);
+        worker->setObjectName(QStringLiteral("projectRecoveryWorkers"));
+        worker->setMaxThreadCount(1);
+        return worker;
+    }();
+    return *pool;
 }
 
 void addToolbarSeparator(QToolBar *toolbar)
@@ -1529,6 +1541,20 @@ MainWindow::MainWindow()
     recoveryTimer->setSingleShot(true);
     recoveryTimer->setInterval(1500);
     connect(recoveryTimer, &QTimer::timeout, this, &MainWindow::writeRecoverySnapshot);
+    connect(&recoveryWriter, &QFutureWatcher<RecoveryWrite>::finished, this, [this] {
+        const auto result = recoveryWriter.result();
+        if (recovery && recoveryInFlight.lock() == recovery) {
+            if (result.saved) {
+                if (!recoveredSnapshot.isEmpty())
+                    core::SessionRecovery::removeSnapshot(std::exchange(recoveredSnapshot, {}));
+            } else {
+                statusBar()->showMessage(tr("Could not write the recovery copy: %1").arg(result.error), 15000);
+            }
+        }
+        recoveryInFlight.reset();
+        recoveryWriteActive = false;
+        if (std::exchange(recoveryWritePending, false)) scheduleRecoverySnapshot();
+    });
     connect(&processor, &DocumentProcessor::recognitionStage, this,
         [this](int page,const QString &stage,int complete,int total) {
             if (!processor.isRecognizing()) return;
@@ -1832,6 +1858,7 @@ MainWindow::MainWindow()
         recognitionInterrupted = false;
         status->setText(tr("Batch OCR complete"));
         refreshRenderedPageIfNeeded();
+        writeRecoverySnapshot();
     });
     connect(this, &MainWindow::exportProgress, this, [this](qsizetype completed, qsizetype total) {
         if (exportBusy) status->setText(tr("Export: %1 of %2 pages").arg(completed).arg(total));
@@ -2314,10 +2341,9 @@ bool MainWindow::recoverUnsavedProject()
     const bool reattach = !snapshot->originalProject.isEmpty() && original.exists() &&
                           original.lastModified() <= QFileInfo(snapshot->path).lastModified();
     if (!loadProjectFile(snapshot->path, true, reattach ? snapshot->originalProject : QString())) return false;
-    // Take the restored work over into this session's own recovery copy before
-    // dropping the old one, so a second crash cannot lose it.
+    // Keep the old copy until the new session's background write succeeds.
+    recoveredSnapshot = snapshot->path;
     writeRecoverySnapshot();
-    if (recovery && QFileInfo::exists(recovery->snapshotPath())) core::SessionRecovery::removeSnapshot(snapshot->path);
     if (reattach)
         statusBar()->showMessage(tr("Restored unsaved changes to %1 from a session that ended unexpectedly. "
                                     "Save to keep them.").arg(original.fileName()), 30000);
@@ -2592,8 +2618,11 @@ void MainWindow::scheduleRecoverySnapshot()
 {
     // Keep a recovery copy whenever there are changes not yet in a project file.
     if (dirty && !document.pages.isEmpty() && !document.sourcePath.isEmpty()) {
-        // Do not restart a pending write, so a stream of changes still gets saved.
-        if (recoveryTimer && !recoveryTimer->isActive()) recoveryTimer->start();
+        if (recoveryWriteActive) {
+            recoveryWritePending = true;
+        } else if (recoveryTimer && !recoveryTimer->isActive()) {
+            recoveryTimer->start();
+        }
     } else {
         discardRecoverySnapshot();
     }
@@ -2603,16 +2632,32 @@ void MainWindow::writeRecoverySnapshot()
 {
     if (recoveryTimer) recoveryTimer->stop();
     if (!dirty || document.pages.isEmpty() || document.sourcePath.isEmpty()) return;
-    if (!recovery) recovery = std::make_unique<core::SessionRecovery>();
-    QString error;
-    if (!recovery->save(document, projectPath, &error))
-        statusBar()->showMessage(tr("Could not write the recovery copy: %1").arg(error), 15000);
+    if (recoveryWriteActive) {
+        recoveryWritePending = true;
+        return;
+    }
+    if (!recovery) recovery = std::make_shared<core::SessionRecovery>();
+    recoveryInFlight = recovery;
+    recoveryWriteActive = true;
+    OcrDocument snapshot = document;
+    // Give the worker its own page objects while sharing their copy-on-write data.
+    snapshot.pages.detach();
+    recoveryWriter.setFuture(QtConcurrent::run(&projectRecoveryPool(),
+        [session = recovery, snapshot = std::move(snapshot), path = projectPath] {
+            RecoveryWrite result;
+            result.saved = session->save(snapshot, path, &result.error);
+            return result;
+        }));
 }
 
 void MainWindow::discardRecoverySnapshot()
 {
     if (recoveryTimer) recoveryTimer->stop();
-    if (recovery) recovery->discard();
+    recoveryWritePending = false;
+    // An in-flight job holds its own reference until its atomic write is finished.
+    recovery.reset();
+    if (!recoveredSnapshot.isEmpty())
+        core::SessionRecovery::removeSnapshot(std::exchange(recoveredSnapshot, {}));
 }
 
 void MainWindow::finishInterruptedRecognition()
@@ -2623,12 +2668,12 @@ void MainWindow::finishInterruptedRecognition()
     }
     status->setText(tr("Recognition interrupted: %1 of %2 pages recognized.")
                         .arg(recognizedThisRun).arg(recognitionTotal));
-    // Secure the finished pages at once, whatever happens with the save below.
-    writeRecoverySnapshot();
     if (!projectPath.isEmpty()) {
-        saveProject();
-    } else if (!saveProjectAs()) {
-        statusBar()->showMessage(tr("The recognized pages are kept in a recovery copy until you save the project."), 30000);
+        if (!saveProject()) writeRecoverySnapshot();
+    } else {
+        writeRecoverySnapshot();
+        if (!saveProjectAs())
+            statusBar()->showMessage(tr("The recognized pages are kept in a recovery copy until you save the project."), 30000);
     }
 }
 

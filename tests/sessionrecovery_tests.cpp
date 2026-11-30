@@ -5,6 +5,7 @@
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QJsonDocument>
 #include <QSysInfo>
 #include <QTemporaryDir>
 
@@ -32,6 +33,56 @@ OcrDocument sampleDocument()
     }
     return document;
 }
+
+QJsonArray pageFiles(const QString &checkpoint)
+{
+    QFile file(checkpoint);
+    assert(file.open(QIODevice::ReadOnly));
+    return QJsonDocument::fromJson(file.readAll()).object().value("page_files").toArray();
+}
+
+void testIncrementalCheckpoint(const QString &root)
+{
+    SessionRecovery recovery(root);
+    const auto checkpoint = recovery.snapshotPath();
+    const QDir pages(checkpoint + ".pages");
+    auto book = sampleDocument();
+    QString error;
+    assert(recovery.save(book, {}, &error));
+    const auto initial = pageFiles(checkpoint);
+    assert(initial.size() == 2);
+
+    book.page(2)->words[0].text = QStringLiteral("Edited");
+    assert(recovery.save(book, {}, &error));
+    const auto updated = pageFiles(checkpoint);
+    assert(updated.size() == 2 && updated[0] == initial[0] && updated[1] != initial[1]);
+    assert(pages.entryList({"*.json"}, QDir::Files).size() == 2);
+
+    book.context.description = QStringLiteral("A book");
+    assert(recovery.save(book, {}, &error));
+    assert(pageFiles(checkpoint) == updated);
+
+    auto invalid = book;
+    invalid.page(1)->language = QStringLiteral("eng");
+    invalid.page(2)->recognitionHistory.runs.append(RecognitionRun{});
+    assert(!recovery.save(invalid, {}, &error));
+    assert(pageFiles(checkpoint) == updated);
+    assert(pages.entryList({"*.json"}, QDir::Files).size() == 2);
+    OcrDocument restored;
+    assert(ProjectFile::load(checkpoint, &restored, &error));
+    assert(restored.context.description == book.context.description);
+    assert(restored.page(1)->language.isEmpty());
+    assert(restored.page(2)->words.first().text == QStringLiteral("Edited"));
+
+    book.removePage(2);
+    assert(recovery.save(book, {}, &error));
+    assert(pageFiles(checkpoint) == QJsonArray{updated[0]});
+    assert(pages.entryList({"*.json"}, QDir::Files).size() == 1);
+    assert(ProjectFile::load(checkpoint, &restored, &error));
+    assert(restored.pages.size() == 1 && !restored.page(2));
+    recovery.discard();
+    assert(!pages.exists() && !QFileInfo::exists(checkpoint));
+}
 }
 
 int main(int argc, char **argv)
@@ -41,6 +92,8 @@ int main(int argc, char **argv)
     assert(directory.isValid());
     const QString root = directory.filePath(QStringLiteral("recovery"));
     QString error;
+
+    testIncrementalCheckpoint(root);
 
     // Nothing is written until the first save, and a live session's copy is never offered.
     {
@@ -90,17 +143,23 @@ int main(int argc, char **argv)
         assert(!QFileInfo::exists(QString(leftSnapshot).replace(QStringLiteral(".yagf.json"), QStringLiteral(".origin"))));
         assert(live.save(sampleDocument(), savedProject, &error));
         // Simulate a crash: the copy and its origin stay, the lock goes with the process.
-        QFile::copy(leftSnapshot, leftSnapshot + QStringLiteral(".keep"));
-        QFile::copy(QString(leftSnapshot).replace(QStringLiteral(".yagf.json"), QStringLiteral(".origin")),
-                    leftSnapshot + QStringLiteral(".origin.keep"));
+        assert(QFile::rename(leftSnapshot, leftSnapshot + QStringLiteral(".keep")));
+        assert(QDir().rename(leftSnapshot + ".pages", leftSnapshot + ".pages.keep"));
+        assert(QFile::rename(QString(leftSnapshot).replace(QStringLiteral(".yagf.json"), QStringLiteral(".origin")),
+                             leftSnapshot + QStringLiteral(".origin.keep")));
     }
-    QFile::rename(leftSnapshot + QStringLiteral(".keep"), leftSnapshot);
-    QFile::rename(leftSnapshot + QStringLiteral(".origin.keep"),
-                  QString(leftSnapshot).replace(QStringLiteral(".yagf.json"), QStringLiteral(".origin")));
+    assert(QFile::rename(leftSnapshot + QStringLiteral(".keep"), leftSnapshot));
+    assert(QDir().rename(leftSnapshot + ".pages.keep", leftSnapshot + ".pages"));
+    assert(QFile::rename(leftSnapshot + QStringLiteral(".origin.keep"),
+                         QString(leftSnapshot).replace(QStringLiteral(".yagf.json"), QStringLiteral(".origin"))));
     const auto savedOrphan = SessionRecovery::orphanedSnapshot(root);
     assert(savedOrphan && savedOrphan->path == QFileInfo(leftSnapshot).absoluteFilePath());
     assert(savedOrphan->originalProject == QFileInfo(savedProject).absoluteFilePath());
+    OcrDocument restored;
+    assert(ProjectFile::load(savedOrphan->path, &restored, &error));
+    assert(restored.page(2)->words.first().text == QStringLiteral("page2"));
     SessionRecovery::removeSnapshot(savedOrphan->path);
+    assert(!QDir(leftSnapshot + ".pages").exists());
     assert(QDir(root).entryList(QDir::Files).isEmpty());
 
     // A copy whose lock file disappeared is also orphaned; empty copies are dropped.

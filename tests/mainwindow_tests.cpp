@@ -7,6 +7,7 @@
 #include "latexdocumentexporter.h"
 #include "docxexporter.h"
 #include "projectfile.h"
+#include "sessionrecovery.h"
 #include "verificationcontroller.h"
 #include "correctionretention.h"
 #include "imageprocessor.h"
@@ -54,12 +55,14 @@
 #include <QRubberBand>
 #include <QSignalSpy>
 #include <QScrollBar>
+#include <QSemaphore>
 #include <QPlainTextEdit>
 #include <QSettings>
 #include <QStandardPaths>
 #include <QTemporaryDir>
 #include <QTextEdit>
 #include <QThread>
+#include <QThreadPool>
 #include <QTimer>
 #include <QToolBar>
 #include <QToolButton>
@@ -706,6 +709,81 @@ static void testContinueRecognition(const QTemporaryDir &directory)
     qputenv("PATH", oldPath);
 }
 
+static void testBackgroundRecovery(const QTemporaryDir &directory)
+{
+    using namespace yagf;
+    core::OcrDocument book;
+    book.sourcePath = directory.filePath("recovery-page.png");
+    QImage scan(200, 100, QImage::Format_RGB32);
+    scan.fill(Qt::white);
+    assert(scan.save(book.sourcePath));
+    core::OcrPage page;
+    page.width = page.sourceWidth = scan.width();
+    page.height = page.sourceHeight = scan.height();
+    page.words = {{1,1,1,1,{20,20,60,14},"Before","Before",95}};
+    book.replacePage(page);
+    const QString path = directory.filePath("background-recovery.yagf.json");
+    QString error;
+    assert(core::ProjectFile::save(path, book, &error));
+    ui::MainWindow window;
+    window.show();
+    window.loadProject(path);
+    auto *words = window.findChild<QListWidget *>("recognizedWords");
+    auto *editor = window.findChild<QTextEdit *>("recognizedTextEditor");
+    auto *apply = window.findChild<QPushButton *>("applyButton");
+    for (int i = 0; i < 500 && !words->count(); ++i) QTest::qWait(10);
+    assert(words->count() == 1 && editor && apply);
+    words->setCurrentRow(0);
+
+    editor->setPlainText("First");
+    assert(apply->isEnabled());
+    apply->click();
+    const QDir recoveryDir(core::SessionRecovery::defaultDirectory());
+    QStringList entries;
+    for (int i = 0; i < 500 && entries.isEmpty(); ++i) {
+        QTest::qWait(10);
+        entries = recoveryDir.entryList({"*.yagf.json"}, QDir::Files);
+    }
+    assert(entries.size() == 1);
+    const auto checkpoint = recoveryDir.filePath(entries.first());
+    auto *pool = qApp->findChild<QThreadPool *>("projectRecoveryWorkers");
+    assert(pool);
+    QSemaphore started, release;
+    pool->start([&] { started.release(); release.acquire(); });
+    assert(started.tryAcquire(1, 2000));
+    editor->setPlainText("Second");
+    assert(apply->isEnabled());
+    apply->click();
+    QTest::qWait(1750);
+    // The timer fired while the worker was occupied, and the GUI could still edit.
+    core::OcrDocument previous;
+    assert(core::ProjectFile::load(checkpoint, &previous, &error));
+    assert(previous.page(1)->words[0].text == "First");
+    editor->setPlainText("Latest");
+    assert(apply->isEnabled());
+    apply->click();
+    release.release();
+
+    bool latestSaved = false;
+    for (int i = 0; i < 500 && !latestSaved; ++i) {
+        QTest::qWait(10);
+        const auto entries = recoveryDir.entryList({"*.yagf.json"}, QDir::Files);
+        if (entries.isEmpty()) continue;
+        assert(entries.size() == 1);
+        core::OcrDocument snapshot;
+        if (core::ProjectFile::load(recoveryDir.filePath(entries.first()), &snapshot, &error)) {
+            const auto *savedPage = snapshot.page(1);
+            latestSaved = savedPage && !savedPage->words.isEmpty() && savedPage->words[0].text == "Latest";
+        }
+    }
+    assert(latestSaved);
+    for (auto *action : window.findChildren<QAction *>())
+        if (action->text() == "Save project") action->trigger();
+    for (int i = 0; i < 500 && !recoveryDir.entryList({"*.yagf.json"}, QDir::Files).isEmpty(); ++i)
+        QTest::qWait(10);
+    assert(recoveryDir.entryList({"*.yagf.json"}, QDir::Files).isEmpty());
+}
+
 int main(int argc, char **argv)
 {
     QApplication app(argc, argv);
@@ -716,11 +794,18 @@ int main(int argc, char **argv)
     QSettings::setPath(QSettings::NativeFormat, QSettings::UserScope, directory.path());
     QSettings::setDefaultFormat(QSettings::IniFormat);
     QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, directory.path());
+    if (app.arguments().contains("--background-recovery-only")) {
+        testBackgroundRecovery(directory);
+        return 0;
+    }
     if (app.arguments().contains("--resume-recognition-only")) {
         testContinueRecognition(directory);
         return 0;
     }
-    if (app.arguments().size() == 1) testContinueRecognition(directory);
+    if (app.arguments().size() == 1) {
+        testBackgroundRecovery(directory);
+        testContinueRecognition(directory);
+    }
     {
         processing::OcrService text; text.provider="tesseract";text.label="Local Russian text";text.language="rus";
         processing::OcrService formulas;formulas.provider="paddleocr-vl";formulas.label="Jetson formulas";

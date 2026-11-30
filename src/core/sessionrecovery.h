@@ -4,6 +4,7 @@
 
 #include <QLockFile>
 #include <QString>
+#include <expected>
 #include <memory>
 #include <optional>
 
@@ -11,9 +12,9 @@ namespace yagf::core {
 
 // Crash-recovery copy of a project with unsaved changes.
 //
-// Each running session writes its copy as <id>.yagf.json and holds <id>.lock
-// next to it for as long as it runs. When the project already has a file, its
-// path is kept in <id>.origin so the restored work can be saved back to it.
+// Each session atomically publishes <id>.yagf.json, which references immutable
+// page files in a companion directory, and holds <id>.lock for its lifetime.
+// A saved project keeps its original path in <id>.origin for restoration.
 // A copy whose lock is no longer held was left by a session that ended without
 // cleaning up (crash, kill, power loss), and the next session can restore it.
 // A session that ends normally removes its copy.
@@ -34,6 +35,7 @@ public:
     // Newest copy left by a session that is no longer running.
     static std::optional<Snapshot> orphanedSnapshot(const QString &directory = defaultDirectory());
     static void removeSnapshot(const QString &snapshot);
+    static std::expected<QJsonObject, QString> readCheckpoint(const QString &snapshot, const QJsonObject &manifest);
 
     QString snapshotPath() const;
     bool save(const OcrDocument &document, const QString &originalProject, QString *error);
@@ -42,9 +44,16 @@ public:
 private:
     bool ensureLocked(QString *error);
 
+    struct SavedPage {
+        qsizetype index;
+        QString fileId;
+    };
     QString directory;
     QString id;
     std::unique_ptr<QLockFile> lock;
+    QVector<OcrPage> savedPageData;
+    QHash<int, SavedPage> savedPages;
+    QString savedOrigin;
 };
 
 } // namespace yagf::core

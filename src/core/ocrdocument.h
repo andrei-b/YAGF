@@ -140,6 +140,7 @@ struct OcrPage {
     QHash<QString, GeometryAnchor> sourceGeometry;
     std::optional<bool> fullPageRecognized; // Absent in older projects.
     [[nodiscard]] bool hasFullPageRecognition() const;
+    [[nodiscard]] bool sharesSavedStateWith(const OcrPage &other) const;
     [[nodiscard]] QVector<int> specialistSpan(int start) const;
     void rebuildHierarchy();
     bool moveRegion(int index, int direction);
@@ -180,7 +181,8 @@ public:
     [[nodiscard]] qsizetype wordCount() const;
     [[nodiscard]] QString plainText() const;
     [[nodiscard]] QString layoutHtml() const;
-    [[nodiscard]] QJsonObject toJson(bool includeRestoredPixels = true) const;
+    [[nodiscard]] static QJsonObject pageToJson(const OcrPage &page, bool includeRestoredPixels = true);
+    [[nodiscard]] QJsonObject toJson(bool includeRestoredPixels = true, bool includePages = true) const;
 };
 
 } // namespace yagf::core

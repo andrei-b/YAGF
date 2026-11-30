@@ -1,5 +1,7 @@
 #include "projectfile.h"
+#include "atomicfile.h"
 #include "coordinateframes.h"
+#include "sessionrecovery.h"
 
 #include <QFile>
 #include <QCryptographicHash>
@@ -8,14 +10,6 @@
 #include <QJsonDocument>
 #include <QRegularExpression>
 #include <QSaveFile>
-#include <QUuid>
-
-#include <cerrno>
-#include <cstring>
-#include <cstdio>
-#include <fcntl.h>
-#include <sys/stat.h>
-#include <unistd.h>
 
 namespace yagf::core {
 
@@ -49,16 +43,6 @@ QString projectTarget(const QString &path)
     return canonical.isEmpty() ? info.symLinkTarget() : canonical;
 }
 
-// Persist the rename itself. The data is already safe at this point, so a
-// failure here is not reported as a failed save.
-void syncDirectory(const QString &file)
-{
-    const QByteArray directory = QFile::encodeName(QFileInfo(file).absolutePath());
-    const int fd = ::open(directory.constData(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    if (fd < 0) return;
-    ::fsync(fd);
-    ::close(fd);
-}
 }
 
 bool ProjectFile::save(const QString &path, const OcrDocument &document, QString *error)
@@ -68,22 +52,6 @@ bool ProjectFile::save(const QString &path, const OcrDocument &document, QString
         if(!valid) { if(error)*error=valid.error(); return false; }
     }
     const QString target = projectTarget(path);
-    const QByteArray targetName = QFile::encodeName(target);
-    struct stat existing {};
-    const bool replacing = ::stat(targetName.constData(), &existing) == 0;
-    const QString temporaryPath = target + QLatin1Char('.') +
-        QUuid::createUuid().toString(QUuid::WithoutBraces) + QStringLiteral(".tmp");
-    QFile file(temporaryPath);
-    if (!file.open(QIODevice::WriteOnly | QIODevice::NewOnly)) {
-        if (error) *error = file.errorString();
-        return false;
-    }
-    if (replacing && ::fchmod(file.handle(), existing.st_mode & 07777) != 0) {
-        if (error) *error = QString::fromLocal8Bit(std::strerror(errno));
-        file.close();
-        QFile::remove(temporaryPath);
-        return false;
-    }
     OcrDocument stored = document;
     const auto relativePath = [&](QString &source) {
         if (!QDir::isAbsolutePath(source)) return;
@@ -97,26 +65,13 @@ bool ProjectFile::save(const QString &path, const OcrDocument &document, QString
     for(const auto &page:documentJson["pages"].toArray()) {
         CoordinateFrames frames;
         if(auto valid=frames.load(page.toObject()["recognition_frames"].toObject());!valid) {
-            if(error)*error=valid.error();file.close();QFile::remove(temporaryPath);return false;
+            return fail(error, valid.error());
         }
     }
     const QJsonObject project{{"project_version", 2}, {"document", documentJson}};
     const QByteArray bytes = QJsonDocument(project).toJson(QJsonDocument::Indented);
-    if (file.write(bytes) != bytes.size() || !file.flush() || ::fsync(file.handle()) != 0) {
-        if (error) *error = file.error() == QFileDevice::NoError
-            ? QString::fromLocal8Bit(std::strerror(errno)) : file.errorString();
-        file.close();
-        QFile::remove(temporaryPath);
-        return false;
-    }
-    const QByteArray temporaryName = QFile::encodeName(temporaryPath);
-    file.close();
-    if (::rename(temporaryName.constData(), targetName.constData()) != 0) {
-        if (error) *error = QString::fromLocal8Bit(std::strerror(errno));
-        QFile::remove(temporaryPath);
-        return false;
-    }
-    syncDirectory(target);
+    if (!writeAtomicFile(target, bytes, error)) return false;
+    syncDirectory(QFileInfo(target).absoluteDir());
     return true;
 }
 
@@ -134,15 +89,19 @@ bool ProjectFile::load(const QString &path, OcrDocument *document, QString *erro
         return false;
     }
     const QJsonObject root = json.object();
-    if (!root.value(QStringLiteral("project_version")).isDouble() ||
-        (root.value(QStringLiteral("project_version")).toInt() != 1 &&
-         root.value(QStringLiteral("project_version")).toInt() != 2) ||
-        !root.value(QStringLiteral("document")).isObject()) {
-        if (error) *error = QStringLiteral("Unsupported project version or missing document.");
-        return false;
+    QJsonObject contents;
+    if (root.contains("recovery_checkpoint_version")) {
+        auto checkpoint = SessionRecovery::readCheckpoint(projectTarget(path), root);
+        if (!checkpoint) return fail(error, checkpoint.error());
+        contents = std::move(*checkpoint);
+    } else {
+        const int version = root.value("project_version").toInt();
+        if ((version != 1 && version != 2) || !root.value("document").isObject())
+            return fail(error, QStringLiteral("Unsupported project version or missing document."));
+        contents = root.value("document").toObject();
     }
     OcrDocument parsed;
-    if (!OcrDocument::fromJson(root.value(QStringLiteral("document")).toObject(), &parsed, error))
+    if (!OcrDocument::fromJson(contents, &parsed, error))
         return false;
     const auto absolutePath = [&](QString &source) {
         if (QDir::isRelativePath(source))
