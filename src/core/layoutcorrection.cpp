@@ -25,6 +25,8 @@ QJsonArray layoutAnnotations(const QVector<ImageRegion> &regions)
     for (const auto &region : regions) {
         QJsonObject row{{"box", box(region.bounds)}, {"content", region.content},
                         {"not_text", region.notText}};
+        if (const auto role = region.layoutRole(); !role.isEmpty())
+            row["layout_role"] = role;
         if (!region.parts.isEmpty()) {
             QJsonArray pieces;
             for (QRect rect : region.shape()) pieces.append(box(rect));
@@ -127,6 +129,8 @@ bool validAnnotations(const QJsonValue &value, QRect image)
         const auto o = entry.toObject();
         auto bounds = readBox(o["box"]);
         if (!bounds || bounds->isEmpty() || !image.contains(*bounds) || !o["content"].isString() || !o["not_text"].isBool()) return false;
+        if (o.contains("layout_role") && (!o["layout_role"].isString() || !layoutRoles().contains(o["layout_role"].toString())))
+            return false;
         if (o.contains("parts") && !o["parts"].isArray()) return false;
         for (const auto &part : o["parts"].toArray()) {
             const auto r = readBox(part);

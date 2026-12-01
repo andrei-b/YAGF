@@ -34,6 +34,11 @@ constexpr int LocalLanguageRole = Qt::UserRole + 1;
 const QString addLanguageKey = QStringLiteral("add-local-language");
 const QString removeLanguageKey = QStringLiteral("remove-local-language");
 
+bool hasPageAreaService(const OcrService &service)
+{
+    return (service.provider=="layout" || service.provider=="granite-docling") && service.supportsPageLayout();
+}
+
 QString modelLabel(const OcrService &s) {
     return s.model.isEmpty() || s.label.contains(s.model,Qt::CaseInsensitive) ? s.label : s.label+" — "+s.model;
 }
@@ -329,7 +334,7 @@ OcrServicesDialog::OcrServicesDialog(QVector<OcrService> services,OcrService act
     useLayout=new QPushButton(tr("Use for layout"),this); useLayout->setObjectName("useLayoutService");
     // The page-area dialog currently speaks yagf-layout/1. A layout task on an
     // OCR endpoint describes evidence; it does not change the wire protocol.
-    connect(useLayout,&QPushButton::clicked,this,[this] {const int row=table->currentRow();if (row>=0 && entries[row].provider=="layout" && entries[row].supportsPageLayout()) {layoutEndpoint->setText(entries[row].url.toString());layoutAuth=entries[row].token;}});
+    connect(useLayout,&QPushButton::clicked,this,[this] {const int row=table->currentRow();if (row>=0 && hasPageAreaService(entries[row])) {layoutEndpoint->setText(entries[row].url.toString());layoutAuth=entries[row].token;}});
     tools->addWidget(add); tools->addWidget(remove); tools->addStretch(); tools->addWidget(useLayout); tools->addWidget(useFormula); tools->addWidget(usePrimary); serviceLayout->addLayout(tools);
     auto *auth=new QHBoxLayout; auth->addWidget(new QLabel(tr("Service token"),this)); token=new QLineEdit(this); token->setObjectName("ocrServiceToken"); token->setEchoMode(QLineEdit::Password); token->setPlaceholderText(tr("Optional bearer token; kept only in memory")); auth->addWidget(token,1); serviceLayout->addLayout(auth);
     summary=new QLabel(this); summary->setTextFormat(Qt::PlainText); summary->setWordWrap(true);
@@ -494,7 +499,7 @@ void OcrServicesDialog::refresh() {
     comparisonWarning->setVisible(enabled>3);
     status->setVisible(enabled<=3);
     table->setEnabled(!busy); hosts->setEnabled(!busy); scan->setEnabled(!busy); stopButton->setVisible(busy); add->setEnabled(!busy && entries.size()<64);
-    remove->setEnabled(!busy && selected && !localOcrProvider(entries[row].provider)); usePrimary->setEnabled(!busy && selected && entries[row].supportsText()); useFormula->setEnabled(!busy && selected && entries[row].supportsFormulas()); formulaEngine->setEnabled(!busy); textEngine->setEnabled(!busy); textLanguage->setEnabled(!busy); layoutEndpoint->setEnabled(!busy); layoutThreshold->setEnabled(!busy); automaticLayout->setEnabled(!busy); useLayout->setEnabled(!busy && selected && entries[row].provider=="layout" && entries[row].supportsPageLayout()); token->setEnabled(!busy && selected && !localOcrProvider(entries[row].provider)); saveButton->setEnabled(!busy && enabled<=3);
+    remove->setEnabled(!busy && selected && !localOcrProvider(entries[row].provider)); usePrimary->setEnabled(!busy && selected && entries[row].supportsText()); useFormula->setEnabled(!busy && selected && entries[row].supportsFormulas()); formulaEngine->setEnabled(!busy); textEngine->setEnabled(!busy); textLanguage->setEnabled(!busy); layoutEndpoint->setEnabled(!busy); layoutThreshold->setEnabled(!busy); automaticLayout->setEnabled(!busy); useLayout->setEnabled(!busy && selected && hasPageAreaService(entries[row])); token->setEnabled(!busy && selected && !localOcrProvider(entries[row].provider)); saveButton->setEnabled(!busy && enabled<=3);
 }
 void OcrServicesDialog::discover() {
     if (busy) return; busy=true; stop=std::stop_source{}; const auto cancellation=stop.get_token();

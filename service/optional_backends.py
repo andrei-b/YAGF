@@ -156,6 +156,7 @@ class ChatBackend:
         spec = model_spec(identifier)
         self.engine_id = spec['provider']
         self.profile = spec['profile']
+        self.granite = spec['provider'] == 'granite-docling'
         self.model = model or self.profile['model']
         self.profile['model'] = self.model
         self.tasks = tuple('ocr' if task == 'text' else task for task in self.profile['tasks'])
@@ -167,15 +168,22 @@ class ChatBackend:
     def recognize_evidence(self, png, width, height, language, task, page_number):
         if language != 'auto' or task not in self.tasks:
             raise ValueError('Unsupported model language or task')
-        prompt = ('' if task == 'formula' else 'grounding') if self.lighton else {
-            'ocr': 'Text Recognition:', 'formula': 'Formula Recognition:', 'table': 'Table Recognition:'}[task]
+        if self.lighton:
+            prompt = '' if task == 'formula' else 'grounding'
+        elif self.granite:
+            from granite_docling import PROMPTS
+            prompt = PROMPTS[task]
+        else:
+            prompt = {'ocr': 'Text Recognition:', 'formula': 'Formula Recognition:', 'table': 'Table Recognition:'}[task]
         content = [dict(type='image_url', image_url=dict(url='data:image/png;base64,' + base64.b64encode(png).decode()))]
         if prompt:
             content.append(dict(type='text', text=prompt))
-        payload = dict(model=self.model, messages=[dict(role='user', content=content)], max_tokens=8192,
-                       temperature=0.2 if self.lighton else 0)
+        payload = dict(model=self.model, messages=[dict(role='user', content=content)],
+                       max_tokens=8192, temperature=0.2 if self.lighton else 0)
         if self.lighton:
             payload['chat_template_kwargs'] = {'enable_thinking': False}
+        if self.granite:
+            payload.update(skip_special_tokens=False, max_tokens=4096 if task == 'formula' else 16384)
         headers = {'Content-Type': 'application/json'}
         if self.token:
             headers['Authorization'] = 'Bearer ' + self.token
@@ -201,6 +209,9 @@ class ChatBackend:
             raise ValueError('Empty or invalid model output')
         if self.lighton:
             return lighton_result(self, text, width, height, task, page_number)
+        if self.granite:
+            from granite_docling import recognition
+            return recognition(self, text, width, height, task, page_number)
         result = evidence(self, width, height, task, page_number)
         result['markdown'] = text if task == 'ocr' else ''
         if task != 'ocr':

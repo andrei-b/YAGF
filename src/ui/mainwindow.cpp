@@ -23,6 +23,7 @@
 #include "layoutdialog.h"
 #include "layoutcorrection.h"
 #include "aipagelayoutdialog.h"
+#include "layoutrolelabels.h"
 #include "aipageicons.h"
 #include "nativetrainingdialog.h"
 #include "ocrreadings.h"
@@ -243,6 +244,14 @@ QString contentLabel(const QString &content)
     return QObject::tr("Use page engine");
 }
 
+void markBlockEdited(ImageRegion &region)
+{
+    if (region.roleOverride.isEmpty()) region.roleOverride = region.layoutRole();
+    region.autoDetected = false;
+    region.detectedLabel.clear();
+    region.detectionScore = -1;
+}
+
 bool overlapsBox(const QRect &box, const QRect &selection)
 {
     if (selection.contains(box.center())) return true;
@@ -290,6 +299,7 @@ std::expected<OcrPage, QString> previousInRecognitionFrame(OcrPage page, const O
 void carryCorrections(OcrPage &fresh, const OcrPage *oldPage, bool estimateFormatting, bool keepLayout)
 {
     if (!oldPage) return;
+    const auto applyRoles = qScopeGuard([&fresh] { fresh.applyLayoutRoles(fresh.imageRegions); });
     auto detectedBlocks = std::move(fresh.imageRegions);
     core::retainCorrections(fresh, *oldPage, estimateFormatting);
     if (!detectedBlocks.isEmpty() || fresh.engineId == "local-mixed") {
@@ -2944,7 +2954,7 @@ void MainWindow::runOcr()
     if (const OcrPage *page = document.page(currentPage); page && !selectedRegionIds.isEmpty()) {
         QVector<ImageRegion> targets;
         for (const auto &region : page->imageRegions)
-            if (selectedRegionIds.contains(region.id) && (!region.notText || region.detectedLabel == "table")) targets.append(region);
+            if (selectedRegionIds.contains(region.id) && (!region.notText || region.layoutRole() == "table")) targets.append(region);
         if (targets.isEmpty()) {
             status->setText(tr("The selected regions are marked Not a text."));
             return;
@@ -2958,7 +2968,7 @@ void MainWindow::runOcr()
             tr("Some selected regions contain corrected text. New OCR may replace unmatched corrections. Continue?"))
             != QMessageBox::Yes) return;
         if (targets.size() > 1 && processor.engineId() == "tesseract" &&
-            std::ranges::all_of(targets, [](const auto &r) { return !r.content.isEmpty() && r.detectedLabel != "table"; })) {
+            std::ranges::all_of(targets, [](const auto &r) { return !r.content.isEmpty() && r.layoutRole() != "table"; })) {
             status->setText(tr("Recognizing selected blocks…"));
             processor.recognizeTypedRegions(imagePath, languageEdit->text(), currentPage, targets);
             return;
@@ -2985,7 +2995,7 @@ void MainWindow::runNextImageRegion()
     status->setText(tr("Recognizing region %1 of %2…")
                     .arg(nextQueuedImageRegion + 1).arg(queuedImageRegions.size()));
     const auto &region = queuedImageRegions.at(nextQueuedImageRegion);
-    if (region.detectedLabel == "table") recognizeTable(region, false);
+    if (region.layoutRole() == "table") recognizeTable(region, false);
     else processor.recognizeRegion(imagePath, blockLanguage(region), currentPage, region.bounds, {}, region.id);
 }
 
@@ -3536,13 +3546,17 @@ void MainWindow::showDocument()
         box->setData(2, region.notText);
         box->setZValue(4);
         box->setAcceptedMouseButtons(Qt::NoButton);
-        box->setToolTip(tr("Region %1 · %2").arg(i + 1)
-            .arg(region.content == "picture" ? tr("Picture") : region.notText ? tr("Not a text") : contentLabel(region.content)));
+        const auto role = region.layoutRole();
+        const auto label = !role.isEmpty() ? layoutRoleLabel(role) :
+            region.content == "picture" ? tr("Picture") : region.notText ? tr("Not a text") : contentLabel(region.content);
+        box->setToolTip(tr("Region %1 · %2").arg(i + 1).arg(label));
         imageRegionBoxes.append(box);
         QString language = region.content == "picture" ? tr("Picture") : region.notText ? tr("Not a text") :
             region.language.isEmpty() ? tr("Page language") : region.language;
         if (!region.notText && !region.content.isEmpty())
             language = contentLabel(region.content) + QStringLiteral(" · ") + language;
+        if (!role.isEmpty())
+            language = layoutRoleLabel(role) + QStringLiteral(" · ") + language;
         auto *item = new QListWidgetItem(QIcon(QPixmap::fromImage(region.crop(regionPreview)
             .scaled(regionList->iconSize(), Qt::KeepAspectRatio, Qt::SmoothTransformation))),
             tr("Block %1 · %2\n%3 × %4 px").arg(i + 1).arg(language)
@@ -3550,7 +3564,7 @@ void MainWindow::showDocument()
         item->setData(Qt::UserRole, region.id);
         item->setSizeHint(regionList->gridSize());
         item->setTextAlignment(Qt::AlignHCenter);
-        item->setToolTip(tr("Block %1 · %2\nRight-click to change its content type or language.")
+        item->setToolTip(tr("Block %1 · %2\nRight-click to change its role, content type or language.")
             .arg(i + 1).arg(language));
         if (!region.detectedLabel.isEmpty()) {
             const auto detail = region.detectionScore < 0 ? tr("\nDetected: %1").arg(region.detectedLabel)
@@ -3753,9 +3767,7 @@ void MainWindow::moveImageRegion(int index, const QRectF &bounds)
         if (i != index && view->pageInk().shapeConflicts(moved.shape(), page->imageRegions[i].shape())) { showDocument(); return; }
     OcrPage edited = *page;
     edited.imageRegions[index] = std::move(moved);
-    edited.imageRegions[index].autoDetected = false;
-    edited.imageRegions[index].detectedLabel.clear();
-    edited.imageRegions[index].detectionScore = -1;
+    markBlockEdited(edited.imageRegions[index]);
     selectedImageRegion = index;
     commitBlockEdit(std::move(edited), tr("Move image region"));
 }
@@ -3924,6 +3936,7 @@ void MainWindow::classifyPageAreas()
     OcrPage page = std::move(prepared->page);
     page.language = languageEdit->text();
     page.imageRegions = dialog.regions();
+    page.applyLayoutRoles(page.imageRegions);
     core::beginLayoutSplit(page);
     if (!captureLayoutEdit(page, prepared->image, dialog.proposedRegions(), page.imageRegions, "ai-page")) return;
     core::mergeRecognitionHistory(page.recognitionHistory,history);historyStored=true;
@@ -4005,6 +4018,7 @@ void MainWindow::splitSelectedBlockWithAi()
         if(region.language.isEmpty())region.language=original.language;
         edited.imageRegions.insert(index+i,region);
     }
+    edited.applyLayoutRoles(edited.imageRegions);
     // Applying a subdivision corrects the original coarse block. A change in
     // the review dialog also supplies a distinct example of the AI proposal.
     const bool correctingPreviousSplit = original.autoDetected || !original.detectedLabel.isEmpty() ||
@@ -4037,9 +4051,7 @@ void MainWindow::setBlockLanguage(int index, const QString &language, bool notTe
     OcrPage edited = *document.page(currentPage);
     auto &region = edited.imageRegions[index];
     if (region.language == language && region.notText == notText) return;
-    region.autoDetected = false;
-    region.detectedLabel.clear();
-    region.detectionScore = -1;
+    markBlockEdited(region);
     if (!notText && region.content == "picture") region.content = "text";
     region.language = language;
     region.notText = notText;
@@ -4082,7 +4094,7 @@ void MainWindow::showBlockContextMenu(int index, const QPoint &globalPosition)
     menu.setObjectName(QStringLiteral("blockContextMenu"));
     auto *recognize = menu.addAction(recognizeActionIcon(), tr("Recognize block"));
     recognize->setIconVisibleInMenu(true);
-    recognize->setEnabled(!region.notText || region.detectedLabel == "table");
+    recognize->setEnabled(!region.notText || region.layoutRole() == "table");
     connect(recognize, &QAction::triggered, this, &MainWindow::runOcr);
     auto *languages = menu.addMenu(tr("Select block language"));
     auto *mark = menu.addAction(tr("Mark as inline formula…"), this,
@@ -4130,13 +4142,37 @@ void MainWindow::showBlockContextMenu(int index, const QPoint &globalPosition)
         action->setChecked(region.content == kind && (kind == "picture" || !region.notText));
         connect(action, &QAction::triggered, this, [this, index, kind] {
             OcrPage changed = *document.page(currentPage);
-            changed.imageRegions[index].autoDetected = false;
-            changed.imageRegions[index].content = kind;
-            changed.imageRegions[index].notText = kind == "picture";
-            changed.imageRegions[index].detectedLabel.clear();
-            changed.imageRegions[index].detectionScore = -1;
+            auto &block = changed.imageRegions[index];
+            markBlockEdited(block);
+            block.content = kind;
+            block.notText = kind == "picture";
+            if (kind == "picture" || kind == "math") block.roleOverride.clear();
             commitBlockEdit(std::move(changed), tr("Set block content"));
         });
+    }
+    if (!region.notText && region.content != "picture" && region.content != "math") {
+        auto *roles = menu.addMenu(tr("Block role"));
+        roles->setObjectName("blockRoleMenu");
+        auto available = core::layoutRoles();
+        available.prepend(QString());
+        for (const auto &role : available) {
+            auto *action = roles->addAction(layoutRoleLabel(role));
+            action->setData(role);
+            action->setCheckable(true);
+            action->setChecked(region.roleOverride == role);
+            connect(action, &QAction::triggered, this, [this, index, role] {
+                auto edited = *document.page(currentPage);
+                auto &block = edited.imageRegions[index];
+                if (block.roleOverride == role) return;
+                block.roleOverride = role;
+                block.autoDetected = false;
+                auto reviewed = block;
+                reviewed.roleOverride = block.layoutRole();
+                if (reviewed.roleOverride.isEmpty()) reviewed.roleOverride = "text";
+                edited.applyLayoutRoles({reviewed});
+                commitBlockEdit(std::move(edited), tr("Set block role"));
+            });
+        }
     }
     menu.addAction(aiSplitBlockAction);
     menu.addAction(refineFormulaAction);

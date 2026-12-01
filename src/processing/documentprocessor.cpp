@@ -769,6 +769,7 @@ void DocumentProcessor::startOcrImage(const QString &path, const QImage &image,
                 auto fontBlocks = blocks;
                 for (auto &block : fontBlocks) block.bounds.translate(-result.offset);
                 core::normalizeBlockFontSizes(page, fontBlocks, !region.isEmpty(), token);
+                page.applyLayoutRoles(smart ? page.imageRegions : fontBlocks);
             }
             if (result.outcome && !tableService && !splitOnly && !comparisonEngines.empty()) {
                 if (options.progress) options.progress(QStringLiteral("Waiting for companion OCR results"),0,comparisonEngines.size());

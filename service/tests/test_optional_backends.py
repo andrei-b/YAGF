@@ -15,6 +15,7 @@ from http.server import ThreadingHTTPServer
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import optional_backends as adapters
+import granite_docling as granite
 from server import PaddleOcrBackend, handler_for
 
 
@@ -27,7 +28,7 @@ def modules(name, **values):
 class OptionalOcrTests(unittest.TestCase):
     def test_catalog_is_opt_in_and_cli_loads_no_inference_dependencies(self):
         catalog = adapters.model_catalog()
-        self.assertEqual(len(catalog), 7)
+        self.assertEqual(len(catalog), 9)
         self.assertEqual(len({e['id'] for e in catalog}), len(catalog))
         self.assertEqual(adapters.model_spec('doctr-formulanet')['profile']['tasks'], ['formula'])
         self.assertEqual(adapters.model_spec('pp-ocrv6-small')['profile']['tasks'], ['text'])
@@ -131,6 +132,86 @@ class OptionalOcrTests(unittest.TestCase):
         self.assertEqual(len(json.loads(send.call_args.args[0].data)['messages'][0]['content']), 1)
         self.assertEqual(result['formulas'][0]['latex'], 'x^2')
         self.assertNotIn('box', result['formulas'][0])
+
+    def test_granite_preserves_layout_and_prose_ownership(self):
+        backend = adapters.ChatBackend('granite-docling-v2-500m', 'http://127.0.0.1:8082')
+        locations = lambda *values: ''.join(f'<location value="{n}"/>' for n in values)
+        raw = ('<doclang><text>' + locations(0, 0, 512, 300) + 'Let <formula>' +
+               locations(64, 32, 96, 64) + 'x_n</formula> be real, with x<superscript>2</superscript>.'
+               '</text><formula>' + locations(64, 320, 384, 480) +
+               r'\frac{a}{b}</formula></doclang>')
+        opener = SimpleNamespace(open=lambda *_a, **_k: self.response(raw))
+        with patch('optional_backends.urllib.request.build_opener', return_value=opener), patch.object(opener, 'open', wraps=opener.open) as send:
+            result = backend.recognize_evidence(b'png', 200, 100, 'auto', 'ocr', 1)
+        payload = json.loads(send.call_args.args[0].data)
+        self.assertEqual(payload['model'], 'ibm-granite/granite-docling-v2-500m')
+        self.assertEqual(payload['messages'][0]['content'][1]['text'], '<doclang> [<ocr>, <formula>, <layout>]')
+        self.assertFalse(payload['skip_special_tokens'])
+        self.assertIn(r'\(x_n\)', result['markdown'])
+        self.assertIn(r'Let \(x_n\) be real', result['text'][0]['text'])
+        self.assertIn('<sup>2</sup>', result['markdown'])
+        self.assertEqual(result['structured_output']['doclang'], raw)
+        self.assertEqual(result['formulas'][0]['parent_id'], result['text'][0]['id'])
+        self.assertEqual(result['formulas'][0]['box'], [25, 6, 13, 7])
+        self.assertFalse(result['formulas'][0]['display'])
+        self.assertTrue(result['formulas'][1]['display'])
+        self.assertEqual([area['label'] for area in granite.layout_areas(result)],
+                         ['text', 'inline_formula', 'display_formula'])
+        self.assertTrue(all(area['score'] is None for area in granite.layout_areas(result)))
+        result['formulas'][0].pop('box')
+        self.assertEqual(granite.layout_areas(result)[0]['type'], 'mixed')
+
+    def test_granite_formula_crop_requires_a_unique_reading_and_keeps_unlocated_evidence(self):
+        backend = adapters.ChatBackend('granite-docling-v2-2b', 'http://127.0.0.1:8082')
+        raw = r'<doclang><formula>\alpha_{n} &lt; 1</formula></doclang>'
+        opener = SimpleNamespace(open=lambda *_a, **_k: self.response(raw))
+        with patch('optional_backends.urllib.request.build_opener', return_value=opener), patch.object(opener, 'open', wraps=opener.open) as send:
+            result = backend.recognize_evidence(b'png', 100, 50, 'auto', 'formula', 2)
+        self.assertEqual(json.loads(send.call_args.args[0].data)['messages'][0]['content'][1]['text'],
+                         '<doclang> [<formula>]')
+        self.assertEqual(result['formulas'][0]['latex'], r'\alpha_{n} < 1')
+        self.assertNotIn('box', result['formulas'][0])
+        for invalid in ('<doclang>','<doclang></doclang>', '<doclang><page_break/></doclang>',
+                        '<doclang><formula>a</formula><formula>b</formula></doclang>',
+                        '<doclang><formula><location value="900"/>x</formula></doclang>',
+                        '<!DOCTYPE doclang [<!ENTITY x "x">]><doclang><formula>&x;</formula></doclang>'):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                granite.recognition(backend, invalid, 100, 50, 'formula', 2)
+
+    def test_granite_layout_includes_only_separately_located_nested_captions(self):
+        backend = adapters.ChatBackend('granite-docling-v2-500m', 'http://127.0.0.1:8082')
+        location = lambda *values: ''.join(f'<location value="{n}"/>' for n in values)
+        raw = ('<doclang><picture>' + location(11, 12, 400, 200) +
+               '<caption>' + location(11, 210, 400, 240) + 'Figure 1</caption>'
+               '<caption>Unlocated caption</caption></picture></doclang>')
+        result = granite.recognition(backend, raw, 512, 512, 'layout', 1)
+        self.assertEqual([(a['label'], a['box']) for a in granite.layout_areas(result)],
+                         [('image', [11, 12, 389, 188]), ('caption', [11, 210, 389, 30])])
+        self.assertEqual(granite.recognition(backend, raw, 512, 512, 'ocr', 1)['text'], [])
+
+    def test_granite_worker_serves_layout_on_the_same_endpoint(self):
+        backend = adapters.ChatBackend('granite-docling-v2-500m', 'http://127.0.0.1:8082')
+        server = ThreadingHTTPServer(('127.0.0.1', 0), handler_for(backend, 'test-token'))
+        self.addCleanup(server.server_close)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.shutdown)
+        png = b'\x89PNG\r\n\x1a\n' + struct.pack('>I', 13) + b'IHDR' + struct.pack('>II', 20, 10)
+        raw = ('<doclang><formula><location value="0"/><location value="0"/>'
+               '<location value="256"/><location value="256"/>x^2</formula></doclang>')
+        connection = http.client.HTTPConnection('127.0.0.1', server.server_port, timeout=5)
+        self.addCleanup(connection.close)
+        body = json.dumps(dict(protocol='yagf-layout/1', image_png=base64.b64encode(png).decode(), threshold=.5))
+        headers = {'Content-Type': 'application/json', 'Authorization': 'Bearer test-token'}
+        # Patch the upstream result, leaving the actual local socket and layout protocol in use.
+        with patch.object(backend, 'recognize_evidence', return_value=granite.recognition(backend, raw, 20, 10, 'layout', 1)) as read:
+            connection.request('POST', '/v1/layout', body, headers)
+            response = connection.getresponse()
+            self.assertEqual(response.status, 200)
+            result = json.loads(response.read())
+        self.assertEqual(read.call_args.args[-2:], ('layout', 1))
+        self.assertEqual(result['areas'][0]['box'], [0, 0, 10, 5])
+        self.assertIsNone(result['areas'][0]['score'])
 
     def test_doctr_formula_predictor_is_distinct_from_paddle_formulanet(self):
         calls = []

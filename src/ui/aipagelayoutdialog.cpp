@@ -1,4 +1,5 @@
 #include "aipagelayoutdialog.h"
+#include "layoutrolelabels.h"
 #include "regionoutline.h"
 #include "formulagrowth.h"
 #include "recognitionrecorder.h"
@@ -136,8 +137,16 @@ AiPageLayoutDialog::AiPageLayoutDialog(QImage source,QVector<core::ImageRegion> 
     token=new QLineEdit(std::move(bearerToken),this); token->setEchoMode(QLineEdit::Password); token->setPlaceholderText(tr("Optional; kept only for this session"));
     connect(endpoint,&QLineEdit::textEdited,token,&QLineEdit::clear);
     replaceAutomatic=new QCheckBox(tr("Replace automatically detected blocks; keep manual blocks"),this); replaceAutomatic->setChecked(true);
-    if(blockScope)replaceAutomatic->hide();
     form->addRow(tr("Layout service:"),endpoint); form->addRow(tr("Bearer token:"),token); form->addRow(replaceAutomatic);
+    separateInlineFormulas=new QCheckBox(tr("Separate inline formulas"),this);
+    separateInlineFormulas->setObjectName("layoutSeparateInlineFormulas");
+    separateInlineFormulas->setChecked(settings.value("layout/separateInlineFormulas",true).toBool());
+    separateInlineFormulas->setToolTip(tr("Create a separate formula block when the detected expression can be split from the surrounding text."));
+    form->addRow(separateInlineFormulas);
+    if (blockScope) {
+        replaceAutomatic->hide();
+        separateInlineFormulas->hide();
+    }
     optionsPanel->hide(); layout->addWidget(optionsPanel);
     connect(optionsButton,&QToolButton::toggled,this,[this,optionsPanel](bool visible){optionsPanel->setVisible(visible); optionsButton->setArrowType(visible ? Qt::UpArrow : Qt::DownArrow);});
     auto *splitter=new QSplitter(this); splitter->setChildrenCollapsible(false);
@@ -178,6 +187,10 @@ AiPageLayoutDialog::AiPageLayoutDialog(QImage source,QVector<core::ImageRegion> 
     applyButton->setStyleSheet(QStringLiteral("QPushButton {background: #216ec1; color: white; border: 1px solid #216ec1; padding: 8px 18px; font-weight: 700;} QPushButton:hover {background: #145fae;} QPushButton:disabled {background: #e7edf4; color: #a1acba; border-color: #e1e6ed;}"));
     connect(buttons,&QDialogButtonBox::rejected,this,&AiPageLayoutDialog::reject); connect(applyButton,&QPushButton::clicked,this,&QDialog::accept); connect(analyzeButton,&QPushButton::clicked,this,&AiPageLayoutDialog::analyze);
     connect(replaceAutomatic,&QCheckBox::toggled,this,&AiPageLayoutDialog::populate);
+    connect(separateInlineFormulas,&QCheckBox::toggled,this,[this](bool separate){
+        QSettings("YAGF","YAGF Revival").setValue("layout/separateInlineFormulas",separate);
+        if (hasAnalysis) filterAreas();
+    });
     connect(threshold,&QSlider::valueChanged,this,[this](int score){
         thresholdValue->setText(tr("%1%").arg(score));
         QSettings("YAGF","YAGF Revival").setValue("layout/threshold",score/100.);
@@ -252,7 +265,7 @@ void AiPageLayoutDialog::analyze()
     // after local filtering, so rejected inline formulas cannot alter prose.
     processing::PageLayoutOptions options{QUrl(endpoint->text().trimmed()),token->text(),.1};
     QSettings settings("YAGF","YAGF Revival"); settings.setValue("layout/url",options.url.toString()); settings.setValue("layout/threshold",threshold->value()/100.);
-    stop=std::stop_source{}; busy=true; areas.clear();allAreas.clear();typeOverrides.clear();selectionOverrides.clear();hasAnalysis=false; populate();
+    stop=std::stop_source{}; busy=true; areas.clear();allAreas.clear();typeOverrides.clear();roleOverrides.clear();selectionOverrides.clear();hasAnalysis=false; populate();
     analyzeButton->setEnabled(false); endpoint->setEnabled(false); token->setEnabled(false); replaceAutomatic->setEnabled(false);
     progress->show(); message->setText(blockScope?tr("Finding finer areas within the selected block…"):tr("Finding text, pictures and formulas on the current page…"));
     watcher.setFuture(QtConcurrent::run([source=image,gray=blockScope ? ink.grayscale() : QImage{},options,context=historyContext,path=historySourcePath,token=stop.get_token()] {
@@ -279,11 +292,16 @@ void AiPageLayoutDialog::analyze()
 void AiPageLayoutDialog::filterAreas()
 {
     areas.clear();
-    for(const auto &area:allAreas)if(area.score+1e-9>=threshold->value()/100.)areas.append(area);
+    for (const auto &area : allAreas)
+        if (area.score < 0 || area.score+1e-9>=threshold->value()/100.) areas.append(area);
     if (blockScope) processing::subdivideInlineAreas(areas,ink.grayscale(),localInlineHints);
-    else processing::consolidateInlineAreas(areas, ink.grayscale());
+    else processing::consolidateInlineAreas(areas, ink.grayscale(), separateInlineFormulas->isChecked()
+        ? processing::InlineFormulaHandling::Separate : processing::InlineFormulaHandling::Mixed);
     processing::refinePageAreaShapes(areas, ink.grayscale());
-    for(auto &area:areas)if(typeOverrides.contains(area.id))area.type=typeOverrides.value(area.id);
+    for (auto &area : areas) {
+        if (typeOverrides.contains(area.id)) area.type=typeOverrides.value(area.id);
+        area.roleOverride=roleOverrides.value(area.id);
+    }
     populate();
     message->setText(allAreas.isEmpty()?tr("No areas returned by the model. Use Analyze again to retry."):
         areas.isEmpty()?tr("No areas at this score. Lower the slider to show more cached results."):
@@ -310,6 +328,8 @@ void AiPageLayoutDialog::populate()
         auto *thumb=thumbnail(image,region,card); row->addWidget(thumb); auto *details=new QVBoxLayout;
         auto *title=new QLabel(region.autoDetected ? tr("Existing block") : tr("Manual block"),card); title->setObjectName("layoutPanelTitle"); details->addWidget(title);
         auto *type=new QLabel(region.notText && region.content!="picture" ? tr("Excluded from OCR") : typeLabel(region.content),card); details->addWidget(type);
+        if (const auto role = region.layoutRole(); !role.isEmpty())
+            details->addWidget(new QLabel(layoutRoleLabel(role),card));
         auto *state=new QLabel(kept ? tr("Kept on the page") : tr("Will be replaced after Apply"),card); state->setWordWrap(true); state->setObjectName("layoutSubtitle"); details->addWidget(state); details->addStretch(); row->addLayout(details,1);
         miniatures->setItemWidget(item,card); connect(thumb,&QToolButton::clicked,this,[this,item]{miniatures->setCurrentItem(item); focusBlock(item);});
     }
@@ -317,16 +337,31 @@ void AiPageLayoutDialog::populate()
         if (areas[i].detectedType.isEmpty()) areas[i].detectedType=areas[i].type;
         auto *item=new QListWidgetItem(miniatures); item->setFlags(Qt::ItemIsEnabled|Qt::ItemIsSelectable|Qt::ItemIsUserCheckable); item->setData(Qt::UserRole,i);
         item->setCheckState(selectionOverrides.value(areas[i].id,true) ? Qt::Checked : Qt::Unchecked);
-        item->setSizeHint(QSize(380,158)); areaItems.append(item);
+        item->setSizeHint(QSize(380,190)); areaItems.append(item);
         auto *card=new QFrame(miniatures); card->setObjectName("layoutBlockCard"); auto *row=new QHBoxLayout(card); row->setContentsMargins(10,10,10,10); row->setSpacing(12);
         auto *thumb=thumbnail(image,areas[i].block(),card); row->addWidget(thumb);
         auto *details=new QVBoxLayout; details->setSpacing(5); auto *use=new QCheckBox(tr("Block %1").arg(i+1),card); use->setObjectName(QString("layoutUseArea%1").arg(i)); details->addWidget(use);
         auto *type=new AreaTypeCombo(card); type->setObjectName(QString("layoutType%1").arg(i)); type->addItem(tr("Text"),"text"); type->addItem(tr("Picture"),"picture"); type->addItem(tr("Formula"),"math"); type->addItem(tr("Text + formulas"),"mixed"); type->setCurrentIndex(type->findData(areas[i].type)); details->addWidget(type);
+        auto *role=new AreaTypeCombo(card);
+        role->setObjectName(QString("layoutRole%1").arg(i));
+        role->setAccessibleName(tr("Block role"));
+        role->addItem(layoutRoleLabel({}),QString());
+        for (const auto &value : core::layoutRoles())
+            role->addItem(layoutRoleLabel(value),value);
+        role->setCurrentIndex(role->findData(areas[i].roleOverride));
+        details->addWidget(role);
         auto *score=new QLabel(card); score->setObjectName("layoutBlockScore"); score->setTextFormat(Qt::PlainText); score->setWordWrap(true); details->addWidget(score);
         auto *alternative=new QToolButton(card); alternative->setObjectName("layoutAlternative"); alternative->setSizePolicy(QSizePolicy::Preferred,QSizePolicy::Fixed); details->addWidget(alternative); details->addStretch(); row->addLayout(details,1);
-        cards.append({card,use,type,score,alternative}); miniatures->setItemWidget(item,card);
+        cards.append({card,use,type,role,score,alternative}); miniatures->setItemWidget(item,card);
         connect(use,&QCheckBox::clicked,this,[this,item](bool checked){miniatures->setCurrentItem(item); item->setCheckState(checked ? Qt::Checked : Qt::Unchecked);});
         connect(type,&QComboBox::currentIndexChanged,this,[this,i,type,item]{if(updating)return;areas[i].type=type->currentData().toString();typeOverrides[areas[i].id]=areas[i].type; miniatures->setCurrentItem(item); updateSelection();});
+        connect(role,&QComboBox::currentIndexChanged,this,[this,i,role,item]{
+            if (updating) return;
+            areas[i].roleOverride=role->currentData().toString();
+            roleOverrides[areas[i].id]=areas[i].roleOverride;
+            miniatures->setCurrentItem(item);
+            updateSelection();
+        });
         connect(alternative,&QToolButton::clicked,this,[this,i,alternative]{cards[i].type->setCurrentIndex(cards[i].type->findData(alternative->property("alternativeType").toString()));});
         connect(thumb,&QToolButton::clicked,this,[this,item]{miniatures->setCurrentItem(item); focusBlock(item);});
         auto *box=new AreaOutline(areas[i].block(),[this,item]{miniatures->setCurrentItem(item); miniatures->scrollToItem(item); focusBlock(item);}); scene->addItem(box); box->setZValue(2); boxes.append(box);
@@ -337,9 +372,24 @@ void AiPageLayoutDialog::populate()
 void AiPageLayoutDialog::updateCard(int index)
 {
     const auto &area=areas[index]; const auto &card=cards[index];
+    auto detectedBlock=area.block();
+    detectedBlock.roleOverride.clear();
+    const auto automaticRole=detectedBlock.layoutRole();
+    card.role->setItemText(0, automaticRole.isEmpty() ? layoutRoleLabel({})
+        : tr("Automatic · %1").arg(layoutRoleLabel(automaticRole)));
+    card.role->setEnabled(area.type=="text" || area.type=="mixed");
     QVector<processing::PageAreaAlternative> candidates{{area.label,area.detectedType,area.score}}; candidates+=area.alternatives;
     const auto chosen=std::ranges::find(candidates,area.type,&processing::PageAreaAlternative::type);
-    const QString caption=chosen==candidates.end() ? tr("Manual type · model: %1").arg(typeLabel(area.detectedType)) : area.score < 0 ? tr("Split from surrounding text") : tr("Model score %1% · %2").arg(chosen->score*100,0,'f',1).arg(QString(chosen->label).replace('_',' '));
+    const QString label = QString(area.label).replace('_', ' ');
+    QString caption;
+    if (chosen==candidates.end())
+        caption=tr("Manual type · model: %1").arg(typeLabel(area.detectedType));
+    else if (area.label=="text_fragment" || area.label=="inline_formula_geometry")
+        caption=tr("Split from surrounding text");
+    else if (area.score<0)
+        caption=tr("%1 · model score unavailable").arg(label);
+    else
+        caption=tr("Model score %1% · %2").arg(chosen->score*100,0,'f',1).arg(QString(chosen->label).replace('_',' '));
     card.score->setText(caption); card.score->setToolTip(caption);
     const auto other=std::ranges::find_if(candidates,[&](const auto &candidate){return candidate.type!=area.type;});
     const bool hasAlternative=!area.alternatives.isEmpty() && other!=candidates.end();

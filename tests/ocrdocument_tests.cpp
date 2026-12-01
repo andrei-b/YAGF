@@ -43,6 +43,16 @@ int main()
     assert(doc.layoutHtml().contains(QStringLiteral("earth")));
     assert(doc.layoutHtml().contains(QStringLiteral("font-weight:bold")));
     assert(doc.layoutHtml().contains(QStringLiteral("data-word-id")));
+    auto semantic = *doc.page(1);
+    ImageRegion titleArea{"title-area", QRect(0, 10, 100, 50), {}, false, "text", true, "doc_title"};
+    ImageRegion footerArea{"footer-area", titleArea.bounds, {}, false, "text", true, "page_footer"};
+    semantic.applyLayoutRoles({titleArea, footerArea});
+    assert(semantic.regions.first().type == "text");
+    semantic.applyLayoutRoles({titleArea});
+    assert(semantic.regions.first().type == "title");
+    footerArea.roleOverride = "footnote";
+    semantic.applyLayoutRoles({footerArea, titleArea});
+    assert(semantic.regions.first().type == "footnote");
     const QJsonArray words = doc.toJson().value(QStringLiteral("pages")).toArray().at(0).toObject().value(QStringLiteral("words")).toArray();
     assert(words.at(1).toObject().value(QStringLiteral("text")) == QStringLiteral("earth"));
     assert(words.at(1).toObject().value(QStringLiteral("original_text")) == QStringLiteral("world"));

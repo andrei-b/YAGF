@@ -164,7 +164,7 @@ ExportResult LatexDocumentExporter::write(const core::OcrDocument &document,cons
                 // never terminate an environment and become executable TeX.
                 out<<"{\\ttfamily\\obeylines\n"<<prose(source)<<"\n}\n";
             } else {
-                const bool heading=region.type=="heading" || region.type=="sectionheader";
+                const bool heading=region.type=="title" || region.type=="heading" || region.type=="sectionheader";
                 QStringList paragraphs;
                 for (const auto &paragraph:region.paragraphs) {
                     QStringList lines;

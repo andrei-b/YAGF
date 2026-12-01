@@ -513,7 +513,7 @@ def benchmark_details(backend):
     """Describe measured resources without treating a remote VL bridge as the GPU host."""
     remote = isinstance(backend, PaddleVlBackend) or getattr(backend, 'remote_inference', False)
     packages = {"paddleocr": "paddleocr", "doctr": "python-doctr", "rapidocr": "rapidocr",
-                "surya": "surya-ocr", "kraken": "kraken"}
+                "surya": "surya-ocr", "kraken": "kraken", "granite-docling": "transformers"}
     version = "unreported"
     if not remote:
         try:
@@ -538,6 +538,7 @@ def benchmark_details(backend):
 def handler_for(backend, token=""):
     provenance = benchmark_details(backend)
     tasks = list(getattr(backend, "tasks", ("ocr",)))
+    serves_granite_layout = backend.engine_id == 'granite-docling' and 'layout' in tasks
     profile = dict(model=provenance.get("model", backend.engine_id),
                    tasks=["text" if task == "ocr" else task for task in tasks],
                    geometry=getattr(backend, "geometry", "unknown"), formats=["json"],
@@ -570,7 +571,9 @@ def handler_for(backend, token=""):
                 self.send_json(404, {"error": "Unknown endpoint"})
 
         def do_POST(self):
-            if self.path != "/v1/recognize":
+            layout = serves_granite_layout and self.path == '/v1/layout'
+            protocol = 'yagf-layout/1' if layout else PROTOCOL
+            if not layout and self.path != "/v1/recognize":
                 self.send_json(404, {"error": "Unknown endpoint"})
                 return
             authorization = self.headers.get("Authorization", "")
@@ -586,9 +589,9 @@ def handler_for(backend, token=""):
                 request = json.loads(self.rfile.read(length))
                 if not isinstance(request, dict):
                     raise ValueError("JSON object is required")
-                if request.get("protocol") != PROTOCOL:
+                if request.get("protocol") != protocol:
                     raise ValueError("Incompatible OCR protocol")
-                page_number = request.get("page_number")
+                page_number = 1 if layout else request.get("page_number")
                 if type(page_number) is not int or not 1 <= page_number <= 100000:
                     raise ValueError("Invalid page number")
                 encoded = request.get("image_png")
@@ -607,7 +610,7 @@ def handler_for(backend, token=""):
                 language = request.get("language") or backend.language
                 if not isinstance(language, str) or len(language) > 64:
                     raise ValueError("Invalid language")
-                task = request.get("task", "ocr")
+                task = 'layout' if layout else request.get("task", "ocr")
                 if task not in tasks:
                     raise ValueError("This service does not support the requested recognition task")
                 queued = time.perf_counter()
@@ -623,6 +626,12 @@ def handler_for(backend, token=""):
                     if resource is not None:
                         peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
                         details["peak_rss_bytes"] = peak if platform.system() == "Darwin" else peak*1024
+                if layout:
+                    from granite_docling import layout_areas
+                    self.send_json(200, {"protocol": protocol, "width": width, "height": height,
+                                         "model": profile["model"], "areas": layout_areas(output["recognition"]),
+                                         "elapsed_ms": details["inference_ms"]})
+                    return
                 self.send_json(200, {"protocol": PROTOCOL, "engine_id": backend.engine_id,
                                      "width": width, "height": height,
                                      "language": language, **output, "run_details": details})
@@ -638,7 +647,9 @@ def handler_for(backend, token=""):
 
 
 def main():
-    optional_engines = ('pp-ocrv6-small', 'pp-ocrv6-medium', 'glm-ocr', 'lightonocr', 'mineru', 'chandra', 'doctr-formulanet')
+    granite_engines = ('granite-docling-v2-500m', 'granite-docling-v2-2b')
+    optional_engines = ('pp-ocrv6-small', 'pp-ocrv6-medium', 'glm-ocr', 'lightonocr', 'mineru', 'chandra',
+                        'doctr-formulanet') + granite_engines
     parser = argparse.ArgumentParser(description="YAGF OCR inference service")
     parser.add_argument("--engine", choices=("paddleocr", "paddleocr-vl", "pp-formulanet", "doctr", "rapidocr", "surya", "kraken") + optional_engines,
                         default="paddleocr")
@@ -647,9 +658,8 @@ def main():
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--device", help="Inference device: gpu or cpu; defaults vary by engine")
     parser.add_argument("--language", help="PaddleOCR language code; other engines use auto")
-    parser.add_argument("--model", help="Kraken model file or installed PP-FormulaNet_plus-L model directory")
-    parser.add_argument("--vl-endpoint", default="http://127.0.0.1:8082/v1/chat/completions",
-                        help="Upstream vision server chat endpoint for the selected bridge")
+    parser.add_argument("--model", help="Local model file or directory for Kraken, PP-FormulaNet or Granite Docling V2")
+    parser.add_argument("--vl-endpoint", help="Upstream vision server chat endpoint for the selected bridge")
     parser.add_argument("--vl-model", help="Upstream vision server model name; defaults to the selected adapter's model")
     args = parser.parse_args()
     if args.list_models:
@@ -661,10 +671,13 @@ def main():
         parser.error("YAGF_OCR_TOKEN is required when binding to a network address")
     if args.engine != "paddleocr" and args.language not in (None, "auto"):
         parser.error(f"{args.engine} uses its model vocabulary; set --language auto")
+    if args.engine in granite_engines and bool(args.model) == bool(args.vl_endpoint):
+        parser.error('Granite Docling requires either --model PATH or --vl-endpoint URL')
+    args.vl_endpoint = args.vl_endpoint or "http://127.0.0.1:8082/v1/chat/completions"
     if args.engine in ("kraken", "pp-formulanet") and not args.model:
         parser.error(f"{args.engine} requires --model PATH")
-    if args.engine not in ("kraken", "pp-formulanet") and args.model:
-        parser.error("--model is only used with Kraken or PP-FormulaNet")
+    if args.engine not in ("kraken", "pp-formulanet") + granite_engines and args.model:
+        parser.error("--model is only used with Kraken, PP-FormulaNet or Granite Docling V2")
     device = args.device or ("cpu" if args.engine in ("rapidocr", "pp-formulanet", "doctr-formulanet", "pp-ocrv6-small", "pp-ocrv6-medium") else
                              "auto" if args.engine == "kraken" else "gpu")
     if args.engine == "rapidocr" and device != "cpu":
@@ -673,9 +686,20 @@ def main():
         backend = PaddleOcrBackend(device, args.language or "en")
     elif args.engine in ('pp-ocrv6-small', 'pp-ocrv6-medium'):
         backend = PaddleOcrBackend(device, 'auto', args.engine.rsplit('-', 1)[1])
-    elif args.engine in ('glm-ocr', 'lightonocr'):
+    elif args.engine in granite_engines and args.model:
+        from granite_docling import TransformersBackend
+        try:
+            if device not in ('cpu', 'gpu', 'cuda'):
+                raise ValueError('Granite Docling uses --device cpu or gpu')
+            backend = TransformersBackend(args.engine, args.model, device)
+        except (ValueError, ImportError, OSError) as exc:
+            parser.error(str(exc))
+    elif args.engine in ('glm-ocr', 'lightonocr') + granite_engines:
         from optional_backends import ChatBackend
-        backend = ChatBackend(args.engine, args.vl_endpoint, args.vl_model)
+        try:
+            backend = ChatBackend(args.engine, args.vl_endpoint, args.vl_model)
+        except ValueError as exc:
+            parser.error(str(exc))
     elif args.engine == 'mineru':
         from optional_backends import MinerUBackend
         backend = MinerUBackend(args.vl_endpoint, args.vl_model)

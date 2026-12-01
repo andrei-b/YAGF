@@ -235,6 +235,61 @@ bool OcrPage::hasFullPageRecognition() const
     return fullPageRecognized.value_or(!engineId.isEmpty() || !words.isEmpty());
 }
 
+const QStringList &layoutRoles()
+{
+    static const QStringList roles{"text", "title", "heading", "caption", "header", "footer", "footnote",
+                                   "list_item", "code", "abstract", "reference", "table"};
+    return roles;
+}
+
+QString ImageRegion::layoutRole() const
+{
+    if (notText && detectedLabel != "table") return {};
+    if (content == "math" || content == "picture") return {};
+    if (!roleOverride.isEmpty()) return roleOverride;
+    const auto label = detectedLabel.trimmed().toLower().replace('-', '_');
+    if (label == "doc_title") return "title";
+    if (label == "paragraph_title" || label == "sectionheader" || label == "section_header") return "heading";
+    if (label == "figure_title" || label == "table_caption" || label == "figure_caption") return "caption";
+    if (label == "page_header") return "header";
+    if (label == "page_footer") return "footer";
+    if (label == "vision_footnote") return "footnote";
+    if (label == "algorithm") return "code";
+    if (label == "reference_content") return "reference";
+    return label != "text" && layoutRoles().contains(label) ? label : QString();
+}
+
+void OcrPage::applyLayoutRoles(const QVector<ImageRegion> &blocks)
+{
+    struct LabeledArea { QRect bounds; QRegion shape; QString role; bool reviewed; };
+    QVector<LabeledArea> labeled;
+    for (const auto &block : blocks) {
+        const auto role = block.layoutRole();
+        if (!role.isEmpty() && role != "table") // Structured table OCR supplies its own type and cells.
+            labeled.append({block.bounds, block.shape(), role, !block.roleOverride.isEmpty()});
+    }
+    if (labeled.isEmpty()) return;
+
+    for (auto &region : regions) {
+        if (region.bounds.isEmpty() || region.paragraphs.isEmpty() ||
+            region.type == "table" || (!layoutRoles().contains(region.type) && region.type != "sectionheader"))
+            continue;
+        const LabeledArea *owner = nullptr;
+        bool ambiguous = false;
+        const QRegion text(region.bounds);
+        for (const auto &block : labeled) {
+            if (!block.bounds.contains(region.bounds) || !(text - block.shape).isEmpty()) continue;
+            if (!owner || (block.reviewed && !owner->reviewed)) {
+                owner = &block;
+                ambiguous = false;
+            } else if (block.reviewed == owner->reviewed && block.role != owner->role) {
+                ambiguous = true;
+            }
+        }
+        if (owner && !ambiguous && (region.type == "text" || owner->reviewed)) region.type = owner->role;
+    }
+}
+
 void OcrPage::rebuildHierarchy()
 {
     QHash<QString, OcrRegion> previousRegions;
@@ -511,6 +566,7 @@ QJsonObject OcrDocument::pageToJson(const OcrPage &page, bool includeRestoredPix
             item["parts"] = parts;
         }
         if (region.detectionScore >= 0) item.insert("detection_score", region.detectionScore);
+        if (!region.roleOverride.isEmpty()) item.insert("layout_role", region.roleOverride);
         imageRegionItems.append(item);
     }
     QJsonObject item{{"id", page.id}, {"number", page.number},
@@ -847,10 +903,14 @@ bool OcrDocument::fromJson(const QJsonObject &json, OcrDocument *result, QString
                     return fail(QStringLiteral("Invalid image region content."));
                 region.detectedLabel = item.value("detected_label").toString();
                 region.detectionScore = item.value("detection_score").toDouble(-1);
+                region.roleOverride = item.value("layout_role").toString();
                 if ((item.contains("detected_label") && (!item.value("detected_label").isString() || region.detectedLabel.size() > 64)) ||
                     (item.contains("detection_score") && (!item.value("detection_score").isDouble() ||
                      !std::isfinite(region.detectionScore) || region.detectionScore < 0 || region.detectionScore > 1)))
                     return fail(QStringLiteral("Invalid layout detection metadata."));
+                if (item.contains("layout_role") && (!item.value("layout_role").isString() ||
+                    !layoutRoles().contains(region.roleOverride)))
+                    return fail(QStringLiteral("Invalid block layout role."));
                 region.language = item.value("language").toString();
                 region.notText = item.value("not_text").toBool();
                 if (region.content == "picture") region.notText = true;

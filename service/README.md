@@ -219,6 +219,34 @@ ssh -L 8765:127.0.0.1:8765 user@jetson-host
 
 Forward the matching service port for other providers. Test a service with `curl http://127.0.0.1:8765/v1/health`; the response identifies its engine. For direct network binding, set `YAGF_OCR_TOKEN` before starting the service and enter that token in YAGF. Use HTTPS through a trusted reverse proxy when sending documents or tokens across an untrusted network; the built-in server speaks plain HTTP.
 
+## Granite Docling V2
+
+The optional companion worker reads formula crops and returns document layout
+from [IBM's DocLang models](https://huggingface.co/ibm-granite/granite-docling-v2-2b).
+Use `granite-docling-v2-500m` or `granite-docling-v2-2b` with an existing
+OpenAI-compatible server that preserves DocLang special tokens.
+
+```sh
+python3 service/server.py --engine granite-docling-v2-500m \
+  --vl-endpoint http://127.0.0.1:8000 --port 8875
+```
+
+For direct inference, use a local checkpoint directory and an environment with
+PyTorch, torchvision, Pillow and a Granite-capable Transformers release
+(IBM documents Transformers 5.23 or newer).
+
+```sh
+python3 service/server.py --engine granite-docling-v2-2b \
+  --model /path/to/checkpoint --device gpu --port 8876
+```
+
+In YAGF, add the worker URL under **Models & services**. Use **Use for formulas**
+for formula crops, **Use for layout** for page areas, or enable the worker as a
+companion OCR engine. A worker serves both routes at the same URL. Use loopback
+with SSH forwarding for a remote worker. The layout response includes an inline
+formula box when the model supplies one. Otherwise, YAGF can keep its paragraph
+as a Text + formulas block. Granite leaves the model score empty.
+
 ## Protocol
 
 `POST /v1/recognize` takes `application/json` with `protocol: "yagf-ocr/1"`, `image_png` as base64, `language`, and `page_number`. The response carries the same protocol, `engine_id`, image `width` and `height`, and `language`. PaddleOCR, RapidOCR, and Surya responses contain `lines`; docTR and Kraken responses contain `words`. Each item has `text`, `confidence` from 0 to 1, and a pixel box `[x, y, width, height]`. Structured providers add one-based `block` and `line` numbers; Surya also adds `type` and may report unknown confidence as `null`. Tables use tab-separated cells and newline-separated rows in `text`. The optional `table_layout` array records `header`, `rowspan`, and `colspan` for each cell. The Qt client validates provider, schema, dimensions, confidence, bounds, and reading order before accepting a page. Requests are capped at 44 MiB encoded and 32 MiB PNG; responses are capped at 8 MiB. `GET /v1/health` reports readiness.
@@ -254,8 +282,8 @@ The **Minimum model score** slider is always visible below the image, with a
 score range once. Moving the slider filters those cached results immediately in
 both the page preview and block list, without another upload or inference request.
 Lowering it restores hidden proposals; type edits and inclusion choices survive
-filtering. Inline formulas are regrouped with text only when they pass the current
-score. **Analyze again** replaces the cache with a fresh model result.
+filtering. Inline formula detections influence the paragraph only when they pass
+the current score. **Analyze again** replaces the cache with a fresh model result.
 
 When the same model query has a second strong class of a different block type,
 its card offers **Also likely**, with the model score. Click it to switch types;
@@ -272,8 +300,10 @@ offers no strong alternative. Older workers without alternatives still work.
 Manual blocks are always preserved. By default the new selection replaces only
 automatic blocks; uncheck that option to keep all existing blocks. Proposals that
 overlap preserved blocks cannot be selected. Selecting an overlapping proposal
-unchecks the conflicting AI proposal. Inline formulas inside a detected paragraph
-make the paragraph a mixed block. Applying is undoable and leaves existing OCR
+unchecks the conflicting AI proposal. **Separate inline formulas** is enabled by
+default. Clearly separated inline expressions get their own formula block in the
+first review. If the boundary is ambiguous, the paragraph stays mixed. Applying
+is undoable and leaves existing OCR
 text untouched; recognize the page again to refresh its text using the new areas.
 
 The dedicated worker uses the official Apache-2.0

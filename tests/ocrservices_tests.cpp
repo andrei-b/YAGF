@@ -233,7 +233,7 @@ private slots:
     }
     void optionalModelTemplatesAreCompleteAndNeverEnableServices() {
         QSettings settings("YAGF","YAGF Revival");const auto keys=settings.allKeys();
-        const auto models=processing::optionalOcrModels();QCOMPARE(models.size(),7);
+        const auto models=processing::optionalOcrModels();QCOMPARE(models.size(),9);
         QSet<QString> names;
         for(auto service:models) {
             QVERIFY(service.profile.has_value());QVERIFY(!service.ready);QVERIFY(!service.enabled);QVERIFY(service.url.isEmpty());
@@ -245,6 +245,8 @@ private slots:
         }
         const auto &formula=models.last();QCOMPARE(formula.provider,"doctr");QCOMPARE(formula.model,"formulanet");
         QVERIFY(formula.supportsFormulas());QVERIFY(!formula.supportsText());
+        const auto granite=std::ranges::find_if(models,[](const auto &entry){return entry.model=="ibm-granite/granite-docling-v2-500m";});
+        QVERIFY(granite!=models.end());QVERIFY(granite->supportsText());QVERIFY(granite->supportsFormulas());QVERIFY(granite->supportsPageLayout());
         QCOMPARE(settings.allKeys(),keys);
     }
     void optionalPresetIsAddedOnlyAfterConfirmationAndKeepsActiveChoices() {
@@ -258,8 +260,9 @@ private slots:
                 auto *modal=qobject_cast<QDialog *>(QApplication::activeModalWidget());
                 if(!modal)return;
                 auto *preset=modal->findChild<QComboBox *>("optionalOcrModelPreset");
-                if(preset && preset->count()==8) {
-                    preset->setCurrentIndex(7);
+                const auto presetIndex=preset?preset->findText("docTR FormulaNet"):-1;
+                if(presetIndex>0) {
+                    preset->setCurrentIndex(presetIndex);
                     inspected=modal->findChild<QLineEdit *>("optionalOcrModelName")->text()=="formulanet";
                 }
                 if(accept && inspected)modal->findChild<QDialogButtonBox *>()->button(QDialogButtonBox::Ok)->click();
@@ -272,6 +275,31 @@ private slots:
         }
         QCOMPARE(dialog.services().last().profile->tasks,QStringList{"formula"});
         QVERIFY(!dialog.services().last().enabled);QCOMPARE(settings.allKeys(),keys);
+    }
+    void graniteWorkerCanBeSelectedForFormulasAndLayout() {
+        const auto templates = processing::optionalOcrModels();
+        const auto selected = std::ranges::find_if(templates, [](const auto &service) {
+            return service.model=="ibm-granite/granite-docling-v2-500m";
+        });
+        QVERIFY(selected!=templates.end());
+        auto granite = *selected;
+        granite.url = QUrl("http://127.0.0.1:18875");
+        granite.ready = true;
+        processing::OcrService primary;
+        primary.provider = "tesseract";
+        ui::OcrServicesDialog dialog({granite}, primary);
+        auto *table = dialog.findChild<QTableWidget *>("ocrServicesTable");
+        const auto names = table->findItems(granite.label, Qt::MatchExactly);
+        QCOMPARE(names.size(), 1);
+        table->setCurrentCell(names.first()->row(), 1);
+        auto *useFormula = dialog.findChild<QPushButton *>("useFormulaOcrService");
+        auto *useLayout = dialog.findChild<QPushButton *>("useLayoutService");
+        QVERIFY(useFormula->isEnabled());
+        QVERIFY(useLayout->isEnabled());
+        useLayout->click();
+        useFormula->click();
+        QCOMPARE(dialog.pageLayoutUrl(), granite.url.toString());
+        QCOMPARE(dialog.formulaService().key(), granite.key());
     }
     void modelProfilesValidateAndKeepUnknownCapabilitiesUnknown() {
         QJsonObject json{{"model","document-model"},{"tasks",QJsonArray{"ocr","layout","table","formula"}},

@@ -43,10 +43,8 @@ LayoutDialog::LayoutDialog(core::OcrPage sourcePage, const QImage &image, QWidge
     auto *form = new QFormLayout();
     typeCombo = new QComboBox(this);
     typeCombo->setEditable(true);
-    typeCombo->addItems({QStringLiteral("text"), QStringLiteral("heading"),
-                         QStringLiteral("column"), QStringLiteral("table"),
-                         QStringLiteral("figure"), QStringLiteral("caption"), QStringLiteral("equation"),
-                         QStringLiteral("image"), QStringLiteral("footnote")});
+    typeCombo->addItems(core::layoutRoles());
+    typeCombo->addItems({"column", "figure", "equation", "image"});
     form->addRow(tr("Type"), typeCombo);
     xSpin = new QSpinBox(this);
     ySpin = new QSpinBox(this);

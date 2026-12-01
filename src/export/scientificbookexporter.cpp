@@ -136,8 +136,12 @@ ExportResult ScientificBookExporter::write(const core::OcrDocument &document, co
                 writeTable(out, text, region.tableLayout, css);
             } else {
                 QString tag = "p";
-                if (region.type == "heading" || region.type == "sectionheader") tag = "h2";
-                if (region.type == "equation" || region.type == "formula" || region.type == "code") tag = "pre";
+                if (region.type == "title") tag = "h1";
+                else if (region.type == "heading" || region.type == "sectionheader") tag = "h2";
+                else if (region.type == "header") tag = "header";
+                else if (region.type == "footer") tag = "footer";
+                else if (region.type == "footnote") tag = "aside";
+                else if (region.type == "equation" || region.type == "formula" || region.type == "code") tag = "pre";
                 out << '<' << tag << " class=\"" << region.type.toHtmlEscaped() << "\">"
                     << regionText(region, styledWords) << "</" << tag << ">\n";
             }

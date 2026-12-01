@@ -92,11 +92,15 @@ struct ImageRegion {
     QString detectedLabel; // Original layout-model category, retained for inspection.
     double detectionScore = -1;
     QVector<QRect> parts; // Relative to bounds.topLeft(). Empty denotes the whole rectangle.
+    QString roleOverride; // Empty follows the recognized label.
+    [[nodiscard]] QString layoutRole() const;
     QRegion shape() const;
     void setShape(const QRegion &pixels);
     void resizeBounds(QRect target);
     QImage crop(const QImage &page) const;
 };
+
+[[nodiscard]] const QStringList &layoutRoles();
 
 struct OcrReadingItem {
     QRect bounds;
@@ -143,6 +147,7 @@ struct OcrPage {
     [[nodiscard]] bool sharesSavedStateWith(const OcrPage &other) const;
     [[nodiscard]] QVector<int> specialistSpan(int start) const;
     void rebuildHierarchy();
+    void applyLayoutRoles(const QVector<ImageRegion> &blocks);
     bool moveRegion(int index, int direction);
     bool extractRegion(const QVector<int> &wordIndices);
 };

@@ -41,6 +41,7 @@ private:
         QFrame *frame;
         QCheckBox *use;
         QComboBox *type;
+        QComboBox *role;
         QLabel *score;
         QToolButton *alternative;
     };
@@ -59,6 +60,7 @@ private:
     QVector<processing::PageArea> areas;
     QVector<processing::PageArea> allAreas;
     QHash<QString,QString> typeOverrides;
+    QHash<QString,QString> roleOverrides;
     QHash<QString,bool> selectionOverrides;
     QVector<QGraphicsRectItem *> boxes;
     QVector<QGraphicsRectItem *> preservedBoxes;
@@ -67,7 +69,7 @@ private:
     QLineEdit *endpoint, *token;
     QSlider *threshold;
     QLabel *thresholdValue;
-    QCheckBox *replaceAutomatic;
+    QCheckBox *replaceAutomatic, *separateInlineFormulas;
     QLabel *message, *blockCount, *emptyHint;
     QPushButton *analyzeButton, *applyButton;
     QToolButton *optionsButton;

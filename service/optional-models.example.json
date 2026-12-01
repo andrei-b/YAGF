@@ -135,6 +135,50 @@
     }
   },
   {
+    "id": "granite-docling-v2-500m",
+    "provider": "granite-docling",
+    "label": "Granite Docling V2 500M",
+    "profile": {
+      "model": "ibm-granite/granite-docling-v2-500m",
+      "tasks": [
+        "text",
+        "formula",
+        "layout"
+      ],
+      "geometry": "block",
+      "formats": [
+        "json"
+      ],
+      "languages": [
+        "auto"
+      ],
+      "max_image_pixels": 80000000,
+      "supports_batching": false
+    }
+  },
+  {
+    "id": "granite-docling-v2-2b",
+    "provider": "granite-docling",
+    "label": "Granite Docling V2 2B",
+    "profile": {
+      "model": "ibm-granite/granite-docling-v2-2b",
+      "tasks": [
+        "text",
+        "formula",
+        "layout"
+      ],
+      "geometry": "block",
+      "formats": [
+        "json"
+      ],
+      "languages": [
+        "auto"
+      ],
+      "max_image_pixels": 80000000,
+      "supports_batching": false
+    }
+  },
+  {
     "id": "doctr-formulanet",
     "provider": "doctr",
     "label": "docTR FormulaNet",
