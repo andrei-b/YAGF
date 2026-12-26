@@ -60,7 +60,7 @@ QStringList tableHeaders(const QString &text, const QJsonArray &layout, int posi
 
 std::optional<core::OcrPage> markInlineFormula(QWidget *parent, const core::OcrPage &page,
     int wordIndex, int start, int length, const QImage &image, QRect crop,
-    const processing::OcrService &service, const QString &path, bool unicode)
+    const processing::OcrService &service, const QString &path, bool unicode, QString &aiToken)
 {
     const auto &word = page.words.at(wordIndex);
     const auto original = core::formulaSourceText(word);
@@ -193,6 +193,8 @@ std::optional<core::OcrPage> markInlineFormula(QWidget *parent, const core::OcrP
     updateChoices();
     QDialogButtonBox buttons(QDialogButtonBox::Cancel);
     auto *recognize = buttons.addButton(QObject::tr("Recognize crop"), QDialogButtonBox::ActionRole);
+    auto *recognizeWithAi = buttons.addButton(QObject::tr("Read crop with AI…"), QDialogButtonBox::ActionRole);
+    recognizeWithAi->setObjectName("readInlineFormulaWithAi");
     auto *manual = buttons.addButton(QObject::tr("Enter LaTeX…"), QDialogButtonBox::ActionRole);
     layout.addWidget(&buttons);
     core::RecognitionHistory history;
@@ -230,8 +232,13 @@ std::optional<core::OcrPage> markInlineFormula(QWidget *parent, const core::OcrP
             evidenceWindow.x(),evidenceWindow.y(),evidenceWindow.width(),evidenceWindow.height()};
         return settings;
     };
-    const auto review = [&](const QString &candidate) {
-        const auto accepted = editFormulaSource(&dialog, candidate, false);
+    const auto review = [&](const QString &candidate, bool askAiFirst = false) {
+        const FormulaReread reread = [&](QWidget *owner, const QString &draft) {
+            return reviewFormulaWithAi(owner, page, wordIndex, offset, count, image, crop, draft, aiToken);
+        };
+        const auto draft = askAiFirst ? reread(&dialog, candidate) : std::optional<QString>(candidate);
+        if (!draft) return;
+        const auto accepted = editFormulaSource(&dialog, *draft, false, reread);
         if (!accepted) return;
         if ((table && (accepted->contains('\t') || accepted->contains('\n'))) ||
             !core::mathTextSpans(*accepted).isEmpty()) {
@@ -246,11 +253,15 @@ std::optional<core::OcrPage> markInlineFormula(QWidget *parent, const core::OcrP
     QObject::connect(manual, &QPushButton::clicked, &dialog, [&] {
         if (selectSpan()) { history = {}; review(initial); }
     });
+    QObject::connect(recognizeWithAi, &QPushButton::clicked, &dialog, [&] {
+        if (selectSpan()) { history = {}; review(initial, true); }
+    });
     using Reading = std::expected<core::OcrPage, processing::OcrError>;
     QFutureWatcher<Reading> watcher;
     QObject::connect(recognize, &QPushButton::clicked, &dialog, [&] {
         if (!selectSpan()) return;
         recognize->setEnabled(false);
+        recognizeWithAi->setEnabled(false);
         widen.setEnabled(false);
         manual->setEnabled(false);
         passage.setEnabled(false);
@@ -278,6 +289,7 @@ std::optional<core::OcrPage> markInlineFormula(QWidget *parent, const core::OcrP
     });
     QObject::connect(&watcher, &QFutureWatcherBase::finished, &dialog, [&] {
         recognize->setEnabled(true);
+        recognizeWithAi->setEnabled(true);
         widen.setEnabled(true);
         manual->setEnabled(true);
         passage.setEnabled(true);

@@ -11,6 +11,7 @@
 #include "verificationcontroller.h"
 #include "correctionretention.h"
 #include "imageprocessor.h"
+#include "tesseractengine.h"
 #include "symbolfixture.h"
 #include "symbolrulesdialog.h"
 #include "formulatext.h"
@@ -57,6 +58,7 @@
 #include <QScrollBar>
 #include <QSemaphore>
 #include <QPlainTextEdit>
+#include <QTextBrowser>
 #include <QSettings>
 #include <QStandardPaths>
 #include <QTemporaryDir>
@@ -77,6 +79,112 @@
 #include <cassert>
 #include <functional>
 namespace processing = yagf::processing;
+
+static void testInlineScriptEditor(const QTemporaryDir &directory, const QStringList &args)
+{
+    using namespace yagf;
+    const int superscriptOption = args.indexOf("--superscript-scan");
+    const bool raisedScan = superscriptOption >= 0;
+    const int option = raisedScan ? superscriptOption : args.indexOf("--subscript-scan");
+    core::OcrDocument book;
+    core::OcrPage page;
+    if (option >= 0) {
+        // Exercise the installed experimental engine on either a lowered index or a raised exponent.
+        book.sourcePath = QFileInfo(args.at(option + 1)).absoluteFilePath();
+        processing::TesseractEngine engine;
+        const auto result = engine.recognizeResult(QImage(book.sourcePath),
+            {.language = "eng", .singleTextLine = true}, {});
+        assert(result);
+        const auto converted = processing::recognitionToPage(*result);
+        assert(converted);
+        page = *converted;
+    } else {
+        book.sourcePath = directory.filePath("subscript.png");
+        QImage scan(160, 80, QImage::Format_RGB32);
+        scan.fill(Qt::white);
+        assert(scan.save(book.sourcePath));
+        page.width = page.sourceWidth = scan.width();
+        page.height = page.sourceHeight = scan.height();
+        page.words = {{1, 1, 1, 1, {10, 15, 40, 20}, "C12,", "C12,", 90}};
+        page.words[0].scripts = {{1, 1, {0.5, 0.5, 0.25, 0.5}},
+                                 {2, 1, {0.75, 0, 0.25, 0.5}, core::ScriptPosition::Superscript}};
+        page.rebuildHierarchy();
+    }
+    const auto target = std::ranges::find_if(page.words, [option, raisedScan](const auto &word) {
+        if (raisedScan) return std::ranges::any_of(word.scripts, [](const auto &glyph) {
+            return glyph.position == core::ScriptPosition::Superscript;
+        });
+        return option >= 0 ? word.text == "C1" && word.scripts.size() == 1 :
+                             word.text == "C12," && word.scripts.size() == 2;
+    });
+    assert(target != page.words.end());
+    const int row = int(target - page.words.begin());
+    const auto expectedPosition = raisedScan ? core::ScriptPosition::Superscript : core::ScriptPosition::Subscript;
+    const auto glyph = *std::ranges::find(target->scripts, expectedPosition, &core::ScriptGlyph::position);
+    assert(glyph.start > 0 && glyph.length == 1);
+    const QRectF box = glyph.imageBox(target->bounds);
+    book.replacePage(page);
+    if (option < 0) {
+        assert(book.layoutHtml().contains("C<sub>1</sub><sup>2</sup>,"));
+        const auto tex = directory.filePath("inline-script.tex");
+        const std::atomic_bool cancelled(false);
+        const auto exported = processing::LatexDocumentExporter::write(book, tex, cancelled);
+        if (exported.status != processing::ExportResult::Status::Success) qWarning() << exported.error;
+        assert(exported.status == processing::ExportResult::Status::Success);
+        QFile source(tex);
+        assert(source.open(QIODevice::ReadOnly));
+        assert(source.readAll().contains(R"(C\textsubscript{1}\textsuperscript{2})"));
+    }
+    const auto path = option >= 0 && args.size() > option + 2 ?
+        args.at(option + 2) : directory.filePath("subscript.yagf.json");
+    QString error;
+    assert(core::ProjectFile::save(path, book, &error));
+    ui::MainWindow window;
+    window.loadProject(path);
+    window.show();
+    window.activateWindow();
+    QApplication::processEvents();
+    auto *list = window.findChild<QListWidget *>("recognizedWords");
+    auto *editor = window.findChild<QTextEdit *>("recognizedTextEditor");
+    auto *view = window.findChild<QGraphicsView *>("pagePreview");
+    auto *tabs = window.findChild<QTabWidget *>("recognizedTextTabs");
+    assert(list && editor && view && tabs);
+    list->setCurrentRow(row, QItemSelectionModel::ClearAndSelect);
+    // A one-word page starts with its only word already selected on the layout tab.
+    tabs->setCurrentIndex(1);
+    assert(editor->isVisible() && editor->toPlainText() == target->text);
+    if (option >= 0) editor->zoomIn(5);
+    QTextCursor cursor(editor->document());
+    cursor.setPosition(glyph.start);
+    assert(cursor.charFormat().verticalAlignment() == QTextCharFormat::AlignNormal);
+    const QRect left = editor->cursorRect(cursor);
+    cursor.setPosition(glyph.start + glyph.length);
+    assert(cursor.charFormat().verticalAlignment() ==
+           (raisedScan ? QTextCharFormat::AlignSuperScript : QTextCharFormat::AlignSubScript));
+    const QPoint click = (left.center() + editor->cursorRect(cursor).center()) / 2;
+    QTest::mouseClick(editor->viewport(), Qt::LeftButton, {}, click);
+    QGraphicsRectItem *marker = nullptr;
+    for (auto *item : view->scene()->items()) {
+        auto *rect = qgraphicsitem_cast<QGraphicsRectItem *>(item);
+        if (rect && rect->parentItem() && rect->isVisible() && rect->rect() == box) marker = rect;
+    }
+    if (!marker) qWarning() << "Script click" << target->text << glyph.start << glyph.length
+                            << editor->textCursor().position() << editor->hasFocus() << click << box;
+    assert(marker);
+    if (option >= 0 && args.size() > option + 3) assert(window.grab().save(args.at(option + 3)));
+    QTest::keyClick(editor, Qt::Key_Home);
+    assert(!marker->isVisible());
+    if (option < 0) {
+        cursor.setPosition(3);
+        assert(cursor.charFormat().verticalAlignment() == QTextCharFormat::AlignSuperScript);
+        editor->setTextCursor(cursor);
+        const auto raised = target->scripts.last().imageBox(target->bounds);
+        assert(std::ranges::any_of(view->scene()->items(), [&](auto *item) {
+            auto *rect = qgraphicsitem_cast<QGraphicsRectItem *>(item);
+            return rect && rect->parentItem() && rect->isVisible() && rect->rect() == raised;
+        }));
+    }
+}
 
 static void testInlineTarget(const QTemporaryDir &directory, const QString &sourcePath, bool table = false)
 {
@@ -126,6 +234,7 @@ static void testInlineTarget(const QTemporaryDir &directory, const QString &sour
             QTimer::singleShot(0, &window, [&] {
                 auto *dialog = QApplication::activeModalWidget();
                 assert(dialog && dialog->objectName()=="inlineFormulaTarget");
+                assert(dialog->findChild<QPushButton *>("readInlineFormulaWithAi"));
                 assert(dialog->findChild<QPlainTextEdit *>()->textCursor().selectedText()=="с=2");
                 if (attempt == 0) { qobject_cast<QDialog *>(dialog)->reject(); return; }
                 auto *view = dialog->findChild<QGraphicsView *>();
@@ -604,6 +713,93 @@ static void testNewProject(const QTemporaryDir &directory, const QString &source
     assert(pageNumber->minimum() == 1 && pageNumber->value() == 1);
 }
 
+static void testIntelligenceCropReview(const QTemporaryDir &directory, const QString &source)
+{
+    using namespace yagf;
+    core::OcrDocument document;
+    document.sourcePath = source;
+    document.language = "eng";
+    core::OcrPage page;
+    page.width = 200;
+    page.height = 100;
+    page.language = "eng";
+    page.words = { { 1, 1, 1, 1, { 30, 20, 24, 24 }, "2", "2", 80 } };
+    document.replacePage(page);
+    QString error;
+    const auto path = directory.filePath("intelligence.yagf.json");
+    assert(core::ProjectFile::save(path, document, &error));
+    QFile tsv(directory.filePath("intelligence.tsv"));
+    assert(tsv.open(QIODevice::WriteOnly));
+    tsv.write("level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext\n"
+              "5\t1\t1\t1\t1\t1\t8\t8\t24\t24\t92\tz\n");
+    tsv.close();
+    const auto old = qgetenv("YAGF_TEST_TSV");
+    qputenv("YAGF_TEST_TSV", QFile::encodeName(tsv.fileName()));
+    ui::MainWindow window;
+    window.loadProject(path);
+    auto *words = window.findChild<QListWidget *>("recognizedWords");
+    words->setCurrentRow(0, QItemSelectionModel::ClearAndSelect);
+    auto *inspect = window.findChild<QAction *>("documentIntelligenceAction");
+    assert(inspect && inspect->isEnabled());
+    auto *ai = window.findChild<QAction *>("aiResultAction");
+    assert(ai && ai->isEnabled());
+    QTimer::singleShot(0, &window, [] {
+        auto *dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget());
+        assert(dialog && dialog->objectName() == "aiResultReview");
+        auto *transcription = dialog->findChild<QTextBrowser *>("aiReviewPaper");
+        assert(transcription && transcription->toPlainText() == "2");
+        dialog->reject();
+    });
+    ai->trigger();
+    int phase = 0;
+    QTimer poll;
+    QObject::connect(&poll, &QTimer::timeout, &window, [&] {
+        auto *dialog = QApplication::activeModalWidget();
+        if (!dialog)
+            return;
+        assert(!qobject_cast<QMessageBox *>(dialog));
+        if (dialog->objectName() != "documentIntelligenceDialog")
+            return;
+        if (!phase) {
+            auto *request = dialog->findChild<QPushButton *>("requestIntelligenceOcr");
+            assert(request && request->isVisible());
+            ++phase;
+            request->click();
+        } else {
+            auto *list = dialog->findChild<QListWidget *>("intelligenceReadings");
+            const auto z = list->findItems("z ", Qt::MatchStartsWith);
+            assert(z.size() == 1);
+            list->setCurrentItem(z.first());
+            ++phase;
+            poll.stop();
+            dialog->findChild<QPushButton *>("useIntelligenceReading")->click();
+        }
+    });
+    poll.start(15);
+    inspect->trigger();
+    qputenv("YAGF_TEST_TSV", old);
+    assert(phase == 2);
+    QAction *save = nullptr, *undo = nullptr;
+    for (auto *action : window.findChildren<QAction *>()) {
+        if (action->shortcut() == QKeySequence::Save)
+            save = action;
+        if (action->shortcut() == QKeySequence::Undo)
+            undo = action;
+    }
+    assert(save && undo);
+    save->trigger();
+    core::OcrDocument saved;
+    assert(core::ProjectFile::load(path, &saved, &error));
+    const auto *fresh = saved.page(1);
+    assert(fresh && fresh->words.first().text == "z" && fresh->words.first().originalText == "2");
+    assert(fresh->recognitionHistory.runs.size() == 1 && fresh->recognitionHistory.decisions.size() == 1);
+    assert(fresh->recognitionHistory.decisions.first().runId == fresh->recognitionHistory.runs.first().id);
+    undo->trigger();
+    save->trigger();
+    assert(core::ProjectFile::load(path, &saved, &error));
+    assert(saved.page(1)->words.first().text == "2" && saved.page(1)->ocrReadings.size() == 1);
+}
+
 static void testContinueRecognition(const QTemporaryDir &directory)
 {
     using namespace yagf;
@@ -806,6 +1002,8 @@ int main(int argc, char **argv)
         testBackgroundRecovery(directory);
         testContinueRecognition(directory);
     }
+    testInlineScriptEditor(directory, app.arguments());
+    if (app.arguments().contains("--subscript-scan") || app.arguments().contains("--superscript-scan")) return 0;
     {
         processing::OcrService text; text.provider="tesseract";text.label="Local Russian text";text.language="rus";
         processing::OcrService formulas;formulas.provider="paddleocr-vl";formulas.label="Jetson formulas";
@@ -864,6 +1062,7 @@ int main(int argc, char **argv)
     qputenv("YAGF_TEST_TSV", QFile::encodeName(fixturePath));
     qputenv("YAGF_TEST_ARGS", QFile::encodeName(argsPath));
 
+    testIntelligenceCropReview(directory, sourcePath);
     testInlineTarget(directory, sourcePath);
     testInlineTarget(directory, sourcePath, true);
     if (app.arguments().contains("--inline-target-only")) return 0;
@@ -1917,6 +2116,19 @@ int main(int argc, char **argv)
                 auto *input = dialog->findChild<QPlainTextEdit *>("formulaSource");
                 auto *preview = dialog->findChild<QLabel *>("formulaPreview");
                 assert(input && preview && input->toPlainText() == "x = 2");
+                auto *reread = dialog->findChild<QPushButton *>("rereadFormulaWithAi");
+                assert(reread);
+                if (!save) {
+                    QTimer::singleShot(0, dialog, [] {
+                        auto *review = qobject_cast<QDialog *>(QApplication::activeModalWidget());
+                        assert(review && review->objectName() == "aiReviewDialog");
+                        auto *surroundings = review->findChild<QLabel *>("aiReviewSurroundingText");
+                        assert(surroundings && surroundings->text().contains("истинно."));
+                        review->reject();
+                    });
+                    reread->click();
+                    assert(input->toPlainText() == "x = 2");
+                }
                 if (hasPreview && !save) {
                     input->setPlainText(R"(\unknowncommand{x})");
                     QElapsedTimer wait;

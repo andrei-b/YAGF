@@ -22,6 +22,7 @@ core::RecognitionRun RecognitionRecorder::begin(const QString &engine,const QStr
     run.sourceHash=sourceHash;run.preprocessing=preprocessing;
     run.preprocessing["recognition_options"]=QJsonObject{{"language",options.language},{"page_number",options.pageNumber},
         {"task",options.task},{"formula",options.formula},{"output_format",options.outputFormat},{"single_text_line",options.singleTextLine},
+        {"refine_inline_scripts",options.refineInlineScripts},
         {"preserve_formatting",options.preserveFormatting},{"user_words",QJsonArray::fromStringList(options.userWords)},{"user_words_sha256",core::sha256(options.userWords.join('\n').toUtf8())}};
     run.preprocessingHash=core::sha256(QJsonDocument(run.preprocessing).toJson(QJsonDocument::Compact));
     run.inputSize=image.size();run.processedCrop=QRect(options.historyOffset,image.size());run.sourceToInput=options.historyCoordinates;

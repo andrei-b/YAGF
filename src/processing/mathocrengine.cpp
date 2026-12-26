@@ -144,14 +144,14 @@ std::expected<core::OcrPage, OcrError> recognizeFormulaBoxes(
     return page;
 }
 
-static bool useUniMERNet()
+bool MathOcrEngine::useUniMERNet()
 {
     return !qEnvironmentVariableIsEmpty("YAGF_UNIMERNET_PYTHON");
 }
 
 static QString localModelName()
 {
-    return useUniMERNet() ? QStringLiteral("UniMERNet") : QStringLiteral("Rapid LaTeX OCR");
+    return MathOcrEngine::useUniMERNet() ? QStringLiteral("UniMERNet") : QStringLiteral("Rapid LaTeX OCR");
 }
 
 QString MathOcrEngine::pythonPath()

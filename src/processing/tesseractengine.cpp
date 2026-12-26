@@ -1,5 +1,6 @@
 #include "tesseractengine.h"
 #include "recognitionrecorder.h"
+#include "tesseractscripts.h"
 #include <QScopeGuard>
 #include <QJsonDocument>
 #include <QDir>
@@ -18,6 +19,44 @@
 #endif
 
 namespace yagf::processing {
+
+namespace {
+enum class ScriptSupport { None, Boxes, Native };
+
+ScriptSupport scriptSupport(const QString &executable, std::stop_token stop,
+                            const std::atomic_bool *cancelled)
+{
+    static std::mutex mutex;
+    static QHash<QString, ScriptSupport> cache;
+    const QFileInfo file(executable);
+    const QString key = executable + ':' + QString::number(file.lastModified().toMSecsSinceEpoch());
+    {
+        std::lock_guard guard(mutex);
+        if (cache.contains(key)) return cache.value(key);
+    }
+    QProcess probe;
+    probe.start(executable, {"--print-parameters"});
+    QElapsedTimer timer;
+    timer.start();
+    while (!probe.waitForFinished(50) && probe.state() != QProcess::NotRunning) {
+        if (stop.stop_requested() || (cancelled && cancelled->load()) || timer.elapsed() >= 2000) {
+            probe.kill();
+            probe.waitForFinished();
+            return ScriptSupport::None;
+        }
+    }
+    auto available = ScriptSupport::None;
+    if (probe.exitStatus() == QProcess::NormalExit && probe.exitCode() == 0) {
+        const auto parameters = probe.readAllStandardOutput();
+        if (parameters.contains("lstm_reread_subscripts\t")) available = ScriptSupport::Native;
+        else if (parameters.contains("hocr_char_boxes\t")) available = ScriptSupport::Boxes;
+    }
+    std::lock_guard guard(mutex);
+    cache.insert(key, available);
+    return available;
+}
+
+} // namespace
 
 std::expected<TesseractLanguages,QString> installedTesseractLanguages()
 {
@@ -80,7 +119,8 @@ std::expected<core::OcrPage, OcrError> TesseractEngine::recognize(
     if (interrupted()) return std::unexpected(OcrError{{}, true});
     if (image.isNull() || options.pageNumber < 1)
         return std::unexpected(OcrError{QStringLiteral("Invalid OCR image or options.")});
-    if (QStandardPaths::findExecutable(QStringLiteral("tesseract")).isEmpty())
+    const auto executable = QStandardPaths::findExecutable(QStringLiteral("tesseract"));
+    if (executable.isEmpty())
         return std::unexpected(OcrError{QStringLiteral("tesseract is not installed or is not on PATH.")});
     QTemporaryDir temporary;
     if (!temporary.isValid())
@@ -101,7 +141,21 @@ std::expected<core::OcrPage, OcrError> TesseractEngine::recognize(
             return std::unexpected(OcrError{QStringLiteral("Could not prepare the book vocabulary.")});
         arguments << QStringLiteral("--user-words") << vocabulary.fileName();
     }
-    arguments << QStringLiteral("tsv");
+    const auto support = scriptSupport(executable, stop, cancelled);
+    const bool native = support == ScriptSupport::Native;
+    const bool scripts = native || (support == ScriptSupport::Boxes && options.refineInlineScripts);
+    if (interrupted()) return std::unexpected(OcrError{{}, true});
+    const QString outputBase = temporary.filePath("recognition");
+    if (scripts) {
+        arguments[1] = outputBase;
+        if (native)
+            arguments << "-c" << "lstm_detect_subscripts=1" << "-c" << "lstm_recover_subscripts=1"
+                      << "-c" << "lstm_reread_subscripts=1";
+        arguments << "-c" << "hocr_char_boxes=1"
+                  << "-c" << "tessedit_create_tsv=1" << "-c" << "tessedit_create_hocr=1";
+    } else {
+        arguments << QStringLiteral("tsv");
+    }
     QProcess process;
     const auto capture=qScopeGuard([&]{
         if(!structuredOutput.contains("tsv")) {
@@ -111,12 +165,11 @@ std::expected<core::OcrPage, OcrError> TesseractEngine::recognize(
             structuredOutput["exit_code"]=process.exitCode();
         }
     });
-    QJsonObject modelEvidence;
+    QJsonObject modelEvidence{{"inline_subscripts", scripts}};
     if(options.history) {
         // Resolve version and data location once per executable/environment.
         // Recheck traineddata fingerprints independently, using file identity.
         static std::mutex metadataMutex;static QHash<QString,QPair<QString,QString>> metadataCache;
-        const auto executable=QStandardPaths::findExecutable("tesseract");
         const auto key=executable+':'+QString::number(QFileInfo(executable).lastModified().toMSecsSinceEpoch())+':'+qEnvironmentVariable("TESSDATA_PREFIX");
         QPair<QString,QString> metadataValue;
         {
@@ -166,9 +219,9 @@ std::expected<core::OcrPage, OcrError> TesseractEngine::recognize(
         // Cancel GNU time and its recognition child together.
         process.setChildProcessModifier([]{::setsid();});
 #endif
-        QStringList measured{"-f","%M","-o",memoryFile,"--",QStandardPaths::findExecutable(QStringLiteral("tesseract"))};
+        QStringList measured{"-f","%M","-o",memoryFile,"--",executable};
         measured+=arguments;process.start(QStringLiteral("/usr/bin/time"),measured);
-    } else process.start(QStringLiteral("tesseract"), arguments);
+    } else process.start(executable, arguments);
     if (!process.waitForStarted(10'000))
         return std::unexpected(OcrError{QStringLiteral("Could not start tesseract: %1")
             .arg(process.errorString())});
@@ -186,7 +239,11 @@ std::expected<core::OcrPage, OcrError> TesseractEngine::recognize(
         }
         process.waitForFinished(100);
     }
-    const auto tsv=process.readAllStandardOutput();
+    QByteArray tsv = process.readAllStandardOutput();
+    if (scripts) {
+        QFile file(outputBase + ".tsv");
+        if (file.open(QIODevice::ReadOnly)) tsv = file.readAll();
+    }
     const auto diagnostics=process.readAllStandardError();
     structuredOutput["format"]="tesseract-tsv";structuredOutput["tsv"]=QString::fromUtf8(tsv);
     structuredOutput["stderr"]=QString::fromUtf8(diagnostics);structuredOutput["exit_code"]=process.exitCode();
@@ -201,7 +258,18 @@ std::expected<core::OcrPage, OcrError> TesseractEngine::recognize(
             if(ok && kib>0){runDetails["peak_rss_bytes"]=kib*1024;runDetails["peak_rss_scope"]="Recognition child process";}
         }
     }
-    return parseTsv(tsv, image.size(), resolved);
+    auto page = parseTsv(tsv, image.size(), resolved);
+    if (scripts && page) {
+        QFile hocr(outputBase + ".hocr");
+        if (!hocr.open(QIODevice::ReadOnly) || !applyHocrScripts(*page, hocr, options.refineInlineScripts)) {
+            structuredOutput["warnings"] = QJsonArray{QStringLiteral("Tesseract's hOCR output could not be read for script positions.")};
+        } else if (options.refineInlineScripts &&
+                   !rereadScripts(*page, image, executable, temporary.path(), environment, interrupted)) {
+            structuredOutput["warnings"] = QJsonArray{QStringLiteral("Inline script rereading failed. Kept the original characters.")};
+        }
+        if (interrupted()) return std::unexpected(OcrError{{}, true});
+    }
+    return page;
 }
 
 std::expected<core::OcrPage, OcrError> TesseractEngine::parseTsv(

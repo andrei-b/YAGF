@@ -174,6 +174,10 @@ the desktop package does not download models or enable services automatically.
 
 ### Recognition evidence and decisions
 
+When local Tesseract supplies character boxes, YAGF detects inline subscripts and superscripts and rereads the small symbols separately. It also honors positions supplied by the experimental Tesseract build. Select a recognized word and click a raised or lowered character in the editor to highlight its box on the scan. Saving the project preserves the placement. Layout HTML, scientific HTML, LaTeX, Word, and formatted PDF can render the recorded script positions.
+
+A command-line tool can reread marked subscripts with two English Tesseract models and suggest corrections for review. [Usage and results on book scans](docs/benchmarks/tesseract-subscript-rereading.md)
+
 Every recognition attempt is retained in the project: engine and model identity, reported version/hash, exact input PNG, source-file and preprocessing SHA-256 fingerprints, original coordinate mappings, full structured output, elapsed time, errors and warnings. Tesseract also records its version, traineddata fingerprints and original TSV. Remote retries retain their individual responses and crop coordinates. Shared input images and coordinate frames are stored once per page.
 
 Open **Review OCR readings → Recognition history…** to inspect a run and its crop, output, preprocessing, coordinate frames and decisions. Accepting a companion or specialist reading records an acceptance; **Reject this reading** or keeping a specialist's original text records a rejection. Review choices apply when you save the review window and support Undo/Redo.

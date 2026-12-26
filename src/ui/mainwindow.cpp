@@ -914,6 +914,12 @@ MainWindow::MainWindow()
     improveAction->setEnabled(false);
     restoreAction->setEnabled(false);
     pageToolsMenu->addSeparator();
+    aiResultAction=reviewToolsMenu->addAction(tr("AI-assisted review…"),this,[this]{reviewResultWithAi({});});
+    aiResultAction->setObjectName("aiResultAction");
+    aiResultAction->setEnabled(false);
+    intelligenceAction=pageToolsMenu->addAction(tr("Document intelligence…"),this,&MainWindow::inspectIntelligence);
+    intelligenceAction->setObjectName("documentIntelligenceAction");
+    intelligenceAction->setEnabled(false);
     layoutAction = pageToolsMenu->addAction(tr("Edit layout…"), this, &MainWindow::editLayout);
     createRegionAction = pageToolsMenu->addAction(tr("Create region from selection"), this,
                                              &MainWindow::createRegionFromSelection);
@@ -1358,6 +1364,7 @@ MainWindow::MainWindow()
     spellHighlighter = new SpellHighlighter(selectionEditor);
     selectionEditor->addAction(teachSymbolAction);
     selectionEditor->setContextMenuPolicy(Qt::CustomContextMenu);
+    connect(selectionEditor, &QTextEdit::cursorPositionChanged, this, &MainWindow::highlightEditorScript);
     connect(selectionEditor, &QTextEdit::selectionChanged, this, [this] {
         teachSymbolAction->setEnabled(!processor.isBusy() && !exportBusy && !projectLoading &&
             !imagePath.isEmpty() && !editorPending && !selectedWords.isEmpty());
@@ -1526,7 +1533,11 @@ MainWindow::MainWindow()
     connect(applyButton, &QPushButton::clicked, this, &MainWindow::applyCorrection);
     connect(regionOcrButton, &QPushButton::clicked, this, &MainWindow::runOcr);
     connect(reviewWordButton, &QPushButton::clicked, this, &MainWindow::reviewSelectedWord);
-    connect(selectionEditor, &QTextEdit::textChanged, this, [this] { editorPending = true; teachSymbolAction->setEnabled(false); });
+    connect(selectionEditor, &QTextEdit::textChanged, this, [this] {
+        editorPending = true;
+        highlightEditorScript();
+        teachSymbolAction->setEnabled(false);
+    });
     connect(view, &PageView::wordClicked, this, &MainWindow::selectWord);
     connect(view, &PageView::wordsSelected, this, [this](const QVector<int> &indices) { selectWords(indices); });
     connect(wordList, &QListWidget::itemSelectionChanged, this, [this] {
@@ -1996,6 +2007,7 @@ void MainWindow::setBusy(bool busy)
     deleteRegionButton->setEnabled(!blocked && selectedImageRegion >= 0);
     improveAction->setEnabled(!blocked && !rawImage.isNull());
     restoreAction->setEnabled(!blocked && !rawImage.isNull());
+    intelligenceAction->setEnabled(!blocked && document.page(currentPage) && !imagePath.isEmpty());
     layoutAction->setEnabled(!blocked && document.page(currentPage) && !document.page(currentPage)->regions.isEmpty());
     createRegionAction->setEnabled(!blocked && !selectedWords.isEmpty() &&
         document.page(currentPage) && selectedWords.size() < document.page(currentPage)->words.size());
@@ -2045,6 +2057,8 @@ void MainWindow::updatePageControls()
     if (documentContextAction) documentContextAction->setEnabled(available && !originalPath.isEmpty());
     if (nextSpecialistAction) nextSpecialistAction->setEnabled(available && !imagePath.isEmpty() &&
         document.page(currentPage) && !document.page(currentPage)->words.isEmpty());
+    if (aiResultAction) aiResultAction->setEnabled(available && document.page(currentPage) && !document.page(currentPage)->words.isEmpty());
+    if (intelligenceAction) intelligenceAction->setEnabled(available && document.page(currentPage) && !imagePath.isEmpty());
     if (layoutAction) layoutAction->setEnabled(available && document.page(currentPage) &&
         !document.page(currentPage)->regions.isEmpty());
     if (createRegionAction) createRegionAction->setEnabled(available && !selectedWords.isEmpty() &&
@@ -3521,6 +3535,15 @@ void MainWindow::showDocument()
         box->setData(0, i);
         box->setZValue(1);
         wordBoxes.append(box);
+        for (const auto &glyph : word.inlineScripts()) {
+            auto *marker = new QGraphicsRectItem(glyph.imageBox(word.bounds), box);
+            marker->setData(0, i);
+            marker->setData(1, glyph.start);
+            marker->setPen(QPen(QColor(185, 82, 0), 2));
+            marker->setBrush(QColor(255, 174, 45, 70));
+            marker->setAcceptedMouseButtons(Qt::NoButton);
+            marker->hide();
+        }
         auto *item = new QListWidgetItem(word.text, wordList);
         if (word.reviewed) item->setForeground(QColor(0, 90, 20));
         else if (word.confidence >= 0 && word.confidence < 70)
@@ -3816,6 +3839,7 @@ void MainWindow::showPageActions(int number, const QPoint &globalPosition, bool 
     if (number==currentPage && page && selectedRegionIds.size()==1)
         for (int i=0;i<page->imageRegions.size();++i) if (selectedRegionIds.contains(page->imageRegions[i].id)) { selected=i; break; }
     if (selected>=0) {
+        menu.addAction(intelligenceAction);
         auto *copy=menu.addAction(tr("Copy selected block as image"));
         copy->setObjectName("copyBlockImageAction");
         copy->setEnabled(!processor.isBusy() && !exportBusy && !projectLoading && !imagePath.isEmpty());
@@ -4174,6 +4198,7 @@ void MainWindow::showBlockContextMenu(int index, const QPoint &globalPosition)
             });
         }
     }
+    menu.addAction(intelligenceAction);
     menu.addAction(aiSplitBlockAction);
     menu.addAction(refineFormulaAction);
     auto *copy=menu.addAction(QIcon::fromTheme("edit-copy",style()->standardIcon(QStyle::SP_FileIcon)),tr("Copy block as image"));
@@ -4259,9 +4284,41 @@ void MainWindow::refreshReviewLabel()
     reviewWordButton->setText(reviewLabel);
 }
 
+void MainWindow::highlightEditorScript()
+{
+    if (highlightedScriptWord >= 0 && highlightedScriptWord < wordBoxes.size())
+        for (auto *item : wordBoxes[highlightedScriptWord]->childItems()) item->hide();
+    highlightedScriptWord = -1;
+    if (editorPending || !selectionEditor->hasFocus()) return;
+    const int pos = selectionEditor->textCursor().position();
+    for (auto it = editorWordRanges.cbegin(); it != editorWordRanges.cend(); ++it) {
+        if (it.key() >= displayedWords.size() || it.key() >= wordBoxes.size()) continue;
+        const int at = pos - it.value().first;
+        if (at < 0 || at > it.value().second) continue;
+        const auto *word = displayedWords.at(it.key());
+        const auto scripts = word->inlineScripts();
+        const auto next = std::ranges::upper_bound(scripts, at, {}, &core::ScriptGlyph::start);
+        if (next == scripts.begin()) continue;
+        const auto &glyph = *std::prev(next);
+        // A click on the right half of a glyph can put the caret after it.
+        if (at > glyph.start + glyph.length) continue;
+        for (auto *item : wordBoxes[it.key()]->childItems()) {
+            if (item->data(1).toInt() != glyph.start) continue;
+            item->show();
+            const qreal scale = view->transform().m11();
+            const qreal readableScale = std::min(8.0, 22.0 / glyph.imageBox(word->bounds).height());
+            if (scale > 0 && scale < readableScale) view->zoomBy(readableScale / scale);
+            view->ensureVisible(item, 24, 24);
+            highlightedScriptWord = it.key();
+            return;
+        }
+    }
+}
+
 void MainWindow::updateSelection(const QVector<int> &indices, bool openEditor)
 {
     editorWordRanges.clear();
+    highlightEditorScript();
     selectedWords = indices;
     const auto *page = document.page(currentPage);
     editFormulaAction->setEnabled(!processor.isBusy() && !exportBusy && page &&
@@ -4312,7 +4369,7 @@ void MainWindow::updateSelection(const QVector<int> &indices, bool openEditor)
                 (structured && (paragraph || standalone(*word) || standalone(*previous)));
             const QString separator = separate || paragraph
                 ? QStringLiteral("\n\n") : previous->line != word->line ? QStringLiteral("\n") : QStringLiteral(" ");
-            cursor.insertText(separator);
+            cursor.insertText(separator, QTextCharFormat{});
             if (separate) {
                 auto boundary = cursor;
                 boundary.movePosition(QTextCursor::PreviousCharacter);
@@ -4325,7 +4382,16 @@ void MainWindow::updateSelection(const QVector<int> &indices, bool openEditor)
         format.setFontItalic(word->italic);
         if (word->fontSizePt > 0) format.setFontPointSize(word->fontSizePt);
         editorWordRanges.insert(index, {cursor.position(), int(word->text.size())});
-        cursor.insertText(word->text, format);
+        int from = 0;
+        for (const auto &glyph : word->inlineScripts()) {
+            auto scriptFormat = format;
+            scriptFormat.setVerticalAlignment(glyph.position == core::ScriptPosition::Superscript
+                ? QTextCharFormat::AlignSuperScript : QTextCharFormat::AlignSubScript);
+            cursor.insertText(word->text.mid(from, glyph.start - from), format);
+            cursor.insertText(word->text.mid(glyph.start, glyph.length), scriptFormat);
+            from = glyph.start + glyph.length;
+        }
+        cursor.insertText(word->text.mid(from), format);
         previous = word;
     }
     selectionEditor->moveCursor(QTextCursor::Start);
@@ -4402,7 +4468,7 @@ void MainWindow::markSelectedInlineFormula(QRect crop)
     }
     if (crop.isEmpty()) crop = page->words[index].bounds;
     auto edited = markInlineFormula(this, *page, index, start, length, displayedPageImage(), crop,
-                                    processor.formulaOcrService(), originalPath, document.unicodeFormulas);
+                                    processor.formulaOcrService(), originalPath, document.unicodeFormulas, aiReviewToken);
     if (!edited) return;
     undoStack.push(new ReplacePageCommand(document, currentPage, std::move(*edited), tr("Mark as inline formula")));
     updateSelection({index});
@@ -4437,7 +4503,13 @@ void MainWindow::editFormulaAt(int index, qsizetype start, qsizetype length, boo
     const auto original=core::formulaSourceText(page->words[index]);
     if (start<0 || length<=0 || start>original.size()-length) return;
     const auto source = original.mid(start,length);
-    const auto replacement = editFormulaSource(this, source, display);
+    const auto image = displayedPageImage();
+    const auto bounds = page->words[index].bounds.intersected(image.rect());
+    FormulaReread reread;
+    if (!bounds.isEmpty()) reread = [&](QWidget *parent, const QString &draft) {
+        return reviewFormulaWithAi(parent, *page, index, start, length, image, bounds, draft, aiReviewToken);
+    };
+    const auto replacement = editFormulaSource(this, source, display, reread);
     if (!replacement || *replacement == source) return;
     auto edited = *page;
     auto &word = edited.words[index];

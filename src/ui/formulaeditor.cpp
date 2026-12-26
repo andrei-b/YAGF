@@ -1,5 +1,7 @@
 #include "formulaeditor.h"
+#include "aireviewdialog.h"
 #include "detail/pdfformulas.h"
+#include "formulatext.h"
 
 #include <QDialog>
 #include <QDialogButtonBox>
@@ -17,7 +19,38 @@
 
 namespace yagf::ui {
 
-std::optional<QString> editFormulaSource(QWidget *parent, const QString &source, bool display)
+std::optional<QString> reviewFormulaWithAi(QWidget *parent, const core::OcrPage &page, int wordIndex,
+    qsizetype start, qsizetype length, const QImage &image, QRect crop, const QString &draft, QString &token)
+{
+    crop = crop.intersected(image.rect());
+    if (crop.isEmpty() || wordIndex < 0 || wordIndex >= page.words.size()) return {};
+    const auto target = core::formulaSourceText(page.words.at(wordIndex));
+    if (start < 0 || length < 0 || start > target.size() - length) return {};
+    QStringList before, after;
+    for (int i = qMax(0, wordIndex - 6); i < wordIndex; ++i)
+        before.append(core::formulaSourceText(page.words.at(i)).right(160));
+    before.append(target.left(start).right(400));
+    after.append(target.mid(start + length).left(400));
+    for (qsizetype i = wordIndex + 1; i < page.words.size() && i <= wordIndex + 6; ++i)
+        after.append(core::formulaSourceText(page.words.at(i)).left(160));
+    const auto context = QObject::tr("Before the formula:\n%1\nAfter the formula:\n%2")
+        .arg(before.join(' ').trimmed().right(1100), after.join(' ').trimmed().left(1100));
+    const int xPadding = qBound(18, crop.width() / 6, 90);
+    const int yPadding = qBound(12, crop.height() / 2, 65);
+    const auto area = crop.adjusted(-xPadding, -yPadding, xPadding, yPadding).intersected(image.rect());
+    AiReviewDialog dialog(draft, context, image.copy(area), crop.translated(-area.topLeft()), token,
+                          parent, nullptr, true, true);
+    const auto accepted = dialog.exec() == QDialog::Accepted;
+    token = dialog.sessionToken();
+    if (!accepted) return {};
+    auto candidate = dialog.correction().trimmed();
+    const auto spans = core::mathTextSpans(candidate);
+    if (spans.size() == 1 && spans.first().length == candidate.size()) candidate = spans.first().source;
+    return candidate.isEmpty() ? std::nullopt : std::optional<QString>(candidate);
+}
+
+std::optional<QString> editFormulaSource(QWidget *parent, const QString &source, bool display,
+                                         const FormulaReread &reread)
 {
     QDialog dialog(parent);
     dialog.setWindowTitle(QObject::tr("Edit formula"));
@@ -43,6 +76,14 @@ std::optional<QString> editFormulaSource(QWidget *parent, const QString &source,
     layout->addWidget(scroll, 1);
     auto *buttons = new QDialogButtonBox(QDialogButtonBox::Save | QDialogButtonBox::Cancel, &dialog);
     layout->addWidget(buttons);
+    if (reread) {
+        auto *ai = buttons->addButton(QObject::tr("Reread with AI…"), QDialogButtonBox::ActionRole);
+        ai->setObjectName("rereadFormulaWithAi");
+        QObject::connect(ai, &QPushButton::clicked, &dialog, [&] {
+            if (const auto reading = reread(&dialog, editor->toPlainText()))
+                editor->setPlainText(*reading);
+        });
+    }
     QObject::connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
     QObject::connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
 

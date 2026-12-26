@@ -1,6 +1,8 @@
 #include "documentprocessor.h"
 #include "tesseractengine.h"
+#include "tesseractscripts.h"
 
+#include <QBuffer>
 #include <QCoreApplication>
 #include <QEventLoop>
 #include <QElapsedTimer>
@@ -51,6 +53,189 @@ public:
     bool waitForCancel;
     bool invalid;
 };
+
+void testInlineScriptContext()
+{
+    using yagf::core::ScriptPosition;
+    // Keep the baseline at 40 and local height at 20 while varying one glyph.
+    const auto detect = [](const QString &text, const QString &box, bool native = false) {
+        yagf::core::OcrPage page;
+        page.words.append({1, 1, 1, 1, {0, 10, 70, 40}, text, text, 90});
+        QString candidate = text.mid(3, 1);
+        if (native) candidate = "<sup>" + candidate + "</sup>";
+        auto xml = QString(R"(<span class="ocrx_word" title="bbox 0 10 70 50">
+            <span class="ocrx_cinfo" title="x_bboxes 0 20 9 40">a</span>
+            <span class="ocrx_cinfo" title="x_bboxes 10 20 19 40">b</span>
+            <span class="ocrx_cinfo" title="x_bboxes 20 20 29 40">c</span>
+            <span class="ocrx_cinfo" title="x_bboxes %1">%2</span>
+            <span class="ocrx_cinfo" title="x_bboxes 46 20 55 40">e</span>
+            <span class="ocrx_cinfo" title="x_bboxes 56 20 65 40">f</span>
+        </span>)").arg(box, candidate).toUtf8();
+        QBuffer input(&xml);
+        assert(input.open(QIODevice::ReadOnly));
+        assert(applyHocrScripts(page, input, true));
+        return page.words.first().scripts;
+    };
+    const auto wide = detect("abc,ef", "30 32 41 46");
+    assert(wide.size() == 1 && wide.first().position == ScriptPosition::Subscript);
+    assert(detect("abc,ef", "30 32 35 46").isEmpty());
+    assert(detect("abc,ef", "30 29 39 46").isEmpty());
+    const auto dotted = detect("abc;ef", "30 26 37 46");
+    assert(dotted.size() == 1 && dotted.first().position == ScriptPosition::Subscript);
+    assert(detect("abc;ef", "35 26 42 46").isEmpty());
+    assert(detect("abc;ef", "30 26 35 46").isEmpty());
+
+    assert(detect("abcdef", "30 12 39 26").isEmpty());
+    assert(detect("abcdef", "30 32 39 46").size() == 1);
+    assert(detect("abcdef", "30 12 39 26", true).size() == 1);
+    const auto exponent = detect("abc2ef", "30 12 39 26");
+    assert(exponent.size() == 1 && exponent.first().position == ScriptPosition::Superscript);
+}
+
+void testInlineScriptRefinement()
+{
+    using yagf::core::ScriptPosition;
+    QTemporaryDir bin;
+    QFile script(bin.filePath("tesseract"));
+    assert(script.open(QIODevice::WriteOnly));
+    script.write(R"SH(#!/bin/sh
+if [ "$1" = --print-parameters ]; then
+    printf 'hocr_char_boxes\t0\tCharacter boxes\n'
+    exit 0
+fi
+if [ "$1" = scripts.txt ]; then
+    [ "$5" = --psm ] && [ "$6" = 10 ] && [ "$(wc -l < "$1")" -eq 3 ] || exit 1
+    [ -s script-0.png ] && [ -s script-1.png ] && [ -s script-2.png ] || exit 2
+    if [ -e "$0.wait" ]; then touch "$0.started"; exec sleep 5; fi
+    printf '1\t1\t0\t0\t0\t0\t0\t0\t50\t78\t-1\t\n5\t1\t1\t1\t1\t1\t18\t18\t14\t42\t90\t1\n'
+    if [ -e "$0.truncated" ]; then exit 0; fi
+    printf '1\t2\t0\t0\t0\t0\t0\t0\t50\t78\t-1\t\n'
+    printf '1\t3\t0\t0\t0\t0\t0\t0\t50\t78\t-1\t\n5\t3\t1\t1\t1\t1\t18\t18\t14\t42\t90\t2\n'
+    exit 0
+fi
+emit_tsv() {
+    printf 'level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext\n'
+    printf '5\t1\t1\t1\t1\t1\t10\t20\t48\t20\t90\tText\n'
+    printf '5\t1\t1\t1\t1\t2\t70\t12\t94\t34\t90\tAlBnC?,.\n'
+    printf '5\t1\t1\t1\t2\t1\t165\t50\t9\t12\t90\tZ\n'
+}
+if [ "$2" = stdout ]; then emit_tsv; exit 0; fi
+case "$*" in *lstm_* ) exit 3;; *hocr_char_boxes=1* ) ;; *) exit 4;; esac
+emit_tsv > "$2.tsv"
+cat > "$2.hocr" <<'XML'
+<html>
+<span class="ocrx_word" title="bbox 10 20 58 40">
+  <span class="ocrx_cinfo" title="x_bboxes 10 20 22 40">T</span>
+  <span class="ocrx_cinfo" title="x_bboxes 22 20 34 40">e</span>
+  <span class="ocrx_cinfo" title="x_bboxes 34 20 46 40">x</span>
+  <span class="ocrx_cinfo" title="x_bboxes 46 20 58 40">t</span>
+</span>
+<span class="ocrx_word" title="bbox 70 12 164 46">
+  <span class="ocrx_cinfo" title="x_bboxes 70 20 82 40">A</span>
+  <span class="ocrx_cinfo" title="x_bboxes 83 32 91 46">l</span>
+  <span class="ocrx_cinfo" title="x_bboxes 92 20 104 40">B</span>
+  <span class="ocrx_cinfo" title="x_bboxes 105 32 114 46">n</span>
+  <span class="ocrx_cinfo" title="x_bboxes 115 20 127 40">C</span>
+  <span class="ocrx_cinfo" title="x_bboxes 128 12 137 26">?</span>
+  <span class="ocrx_cinfo" title="x_bboxes 138 35 149 46">,</span>
+  <span class="ocrx_cinfo" title="x_bboxes 150 35 164 46">.</span>
+</span>
+<span class="ocrx_word" title="bbox 165 50 174 62">
+  <span class="ocrx_cinfo" title="x_bboxes 165 50 174 62">Z</span>
+</span>
+</html>
+XML
+)SH");
+    script.close();
+    assert(script.setPermissions(QFileDevice::ReadOwner | QFileDevice::ExeOwner));
+    const auto path = qgetenv("PATH");
+    qputenv("PATH", QFile::encodeName(bin.path()) + ':' + path);
+    QImage scan(200, 80, QImage::Format_RGB32);
+    scan.fill(Qt::black);
+    TesseractEngine engine;
+    auto page = engine.recognize(scan, {.language = "eng"}, {});
+    assert(page && page->words.size() == 3 && page->words[2].scripts.isEmpty());
+    const auto &word = page->words[1];
+    assert(word.originalText == "A1BnC2,." && word.text == word.originalText);
+    assert(word.htmlText() == "A<sub>1</sub>B<sub>n</sub>C<sup>2</sup>,.");
+    assert(word.scripts.size() == 3 && word.scripts[0].position == ScriptPosition::Subscript);
+    assert(word.scripts[2].position == ScriptPosition::Superscript);
+    assert(word.scripts[2].imageBox(word.bounds).toRect() == QRect(128,12,9,14));
+    assert(engine.lastStructuredOutput()["tsv"].toString().contains("AlBnC?,."));
+    const auto raw = engine.recognize(scan, {.language = "eng", .refineInlineScripts = false}, {});
+    assert(raw && raw->words[1].text == "AlBnC?,." && raw->words[1].scripts.isEmpty());
+
+    QFile truncated(script.fileName() + ".truncated");
+    assert(truncated.open(QIODevice::WriteOnly));
+    const auto fallback = engine.recognize(scan, {.language = "eng"}, {});
+    assert(fallback && fallback->words[1].text == "AlBnC?,." && fallback->words[1].scripts.size() == 3);
+    assert(engine.lastStructuredOutput().contains("warnings"));
+
+    QFile wait(script.fileName() + ".wait");
+    assert(wait.open(QIODevice::WriteOnly));
+    std::stop_source stop;
+    std::jthread cancel([&] {
+        for (int i = 0; i < 200 && !QFile::exists(bin.filePath("tesseract.started")); ++i)
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        stop.request_stop();
+    });
+    const auto stopped = engine.recognize(scan, {.language = "eng"}, stop.get_token());
+    assert(!stopped && stopped.error().cancelled && QFile::exists(bin.filePath("tesseract.started")));
+    qputenv("PATH", path);
+}
+
+void testInlineScriptEvidence(const QImage &image)
+{
+    QTemporaryDir bin;
+    QFile script(bin.filePath("tesseract"));
+    assert(script.open(QIODevice::WriteOnly));
+    script.write(R"SH(#!/bin/sh
+if [ "$1" = --print-parameters ]; then
+    printf 'Tesseract parameters:\nlstm_reread_subscripts\t0\tReread subscripts\n'
+    exit 0
+fi
+printf 'level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext\n5\t1\t1\t1\t1\t1\t10\t20\t38\t12\t90\tA12\n' > "$2.tsv"
+cat > "$2.hocr" <<'XML'
+<span class="ocrx_word" title="bbox 10 20 48 32; x_wconf 90">
+  <span class="ocrx_cinfo" title="x_bboxes 10 20 30 30">A</span>
+  <span class="ocrx_cinfo" title="x_bboxes 31 25 40 32"><sub>1</sub></span>
+  <span class="ocrx_cinfo" title="x_bboxes 40 20 48 27"><sup>2</sup></span>
+</span>
+XML
+if [ -e "$0.invalid" ]; then echo '<' >> "$2.hocr"; fi
+)SH");
+    script.close();
+    assert(script.setPermissions(QFileDevice::ReadOwner | QFileDevice::ExeOwner));
+    const auto path = qgetenv("PATH");
+    qputenv("PATH", QFile::encodeName(bin.path()) + ':' + path);
+    TesseractEngine engine;
+    auto page = engine.recognize(image, {.language = "eng"}, {});
+    assert(page && page->words.size() == 1);
+    const auto &word = page->words.first();
+    assert(word.text == "A12" && word.scripts.size() == 2);
+    const auto &glyph = word.scripts.first();
+    assert(glyph.start == 1 && glyph.length == 1 && glyph.imageBox(word.bounds) == QRectF(31,25,9,7) &&
+           glyph.position == yagf::core::ScriptPosition::Subscript);
+    const auto &raised = word.scripts.last();
+    assert(raised.start == 2 && raised.length == 1 && raised.imageBox(word.bounds) == QRectF(40,20,8,7) &&
+           raised.position == yagf::core::ScriptPosition::Superscript);
+    const auto validEvidence = engine.recognizeResult(image, {.language = "eng"}, {});
+    assert(validEvidence && validEvidence->structuredOutput["inline_subscripts"].toBool());
+    assert(!validEvidence->structuredOutput.contains("warnings"));
+    const auto json = recognitionResultJson(*validEvidence);
+    const auto restored = yagf::core::readRecognitionResult(json);
+    assert(restored && restored->text.first().scripts.size() == 2);
+    assert(restored->text.first().scripts.last().position == yagf::core::ScriptPosition::Superscript);
+    QFile invalid(script.fileName() + ".invalid");
+    assert(invalid.open(QIODevice::WriteOnly));
+    invalid.close();
+    page = engine.recognize(image, {.language = "eng"}, {});
+    assert(page && page->words.first().text == "A12" && page->words.first().scripts.isEmpty());
+    const auto invalidEvidence = engine.recognizeResult(image, {.language = "eng"}, {});
+    assert(invalidEvidence && invalidEvidence->structuredOutput["inline_subscripts"].toBool());
+    assert(invalidEvidence->structuredOutput["warnings"].toArray().size() == 1);
+    qputenv("PATH", path);
+}
 }
 
 int main(int argc, char **argv)
@@ -92,6 +277,9 @@ int main(int argc, char **argv)
     qputenv("TEST_TSV_FILE", QFile::encodeName(fixturePath));
     QImage image(200, 100, QImage::Format_RGB32);
     image.fill(Qt::white);
+    testInlineScriptEvidence(image);
+    testInlineScriptContext();
+    testInlineScriptRefinement();
     TesseractEngine engine;
     assert(engine.capabilities().supportsConfidence);
     qputenv("TEST_MODEL_LANGUAGE", "eng");

@@ -63,19 +63,27 @@ int main(int argc, char **argv)
             assert(content.at(0).toObject().value(QStringLiteral("text")).toString()
                 .contains(QStringLiteral("nearby context")));
             const QString contextualPrompt = content[0].toObject().value("text").toString();
-            assert(contextualPrompt.contains("Document description:\nA historical physics textbook"));
-            assert(contextualPrompt.contains("Entropy and thermodynamics"));
-            assert(contextualPrompt.contains("never invent text"));
-            assert(contextualPrompt.contains("pixels are insufficient"));
+            if (requests < 3) {
+                assert(contextualPrompt.contains("Document description:\nA historical physics textbook"));
+                assert(contextualPrompt.contains("Entropy and thermodynamics"));
+                assert(contextualPrompt.contains("never invent text"));
+                assert(contextualPrompt.contains("pixels are insufficient"));
+            }
             if (requests == 2) {
                 const QString prompt = content[0].toObject().value("text").toString();
                 assert(prompt.contains("Primary OCR: E = rnc2") && prompt.contains("surya-remote: E=mc^2") &&
                        prompt.contains("LaTeX") && prompt.contains("visually ambiguous"));
             }
+            if (requests == 3) {
+                assert(contextualPrompt.contains("subscripts") && contextualPrompt.contains("superscripts"));
+                assert(contextualPrompt.contains("x_{i+1}") && contextualPrompt.contains("x_l"));
+                assert(contextualPrompt.contains("readings supported by the marked pixels"));
+            }
             assert(content.at(1).toObject().value(QStringLiteral("image_url")).toObject()
                 .value(QStringLiteral("url")).toString().startsWith(QStringLiteral("data:image/png;base64,")));
             const QJsonObject message{{QStringLiteral("content"),
-                QStringLiteral("{\"candidates\":[\"modernization\",\"modernisation\"]}")}};
+                requests == 3 ? QStringLiteral("{\"candidates\":[\"x_i\"]}")
+                              : QStringLiteral("{\"candidates\":[\"modernization\",\"modernisation\"]}")}};
             const QJsonObject response{{QStringLiteral("choices"),
                 QJsonArray{QJsonObject{{QStringLiteral("message"), message}}}}};
             const QByteArray body = QJsonDocument(response).toJson(QJsonDocument::Compact);
@@ -141,5 +149,18 @@ int main(int argc, char **argv)
         QThread::msleep(10);
     }
     assert(requests == 2 && choices->count() == 2 && passage.correction() == "E = rnc2");
-
+    yagf::ui::AiReviewDialog math("x_l", "nearby context uses x_{i+1}", crop, QRect(20, 5, 30, 15),
+                                   "secret", nullptr, nullptr, true, true);
+    math.findChild<QLineEdit *>("aiEndpoint")->setText(endpoint->text());
+    math.findChild<QLineEdit *>("aiModel")->setText("vision-test");
+    auto *mathChoices = math.findChild<QListWidget *>("aiSuggestions");
+    math.findChild<QPushButton *>("askAiButton")->click();
+    timer.restart();
+    while (mathChoices->count() != 1 && timer.elapsed() < 3000) {
+        QApplication::processEvents();
+        QThread::msleep(10);
+    }
+    assert(requests == 3 && mathChoices->count() == 1 && math.correction() == "x_l");
+    mathChoices->setCurrentRow(0);
+    assert(math.correction() == "x_i");
 }

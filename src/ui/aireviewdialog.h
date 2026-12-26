@@ -1,12 +1,11 @@
 #pragma once
 
 #include "correctionmemory.h"
+#include "reviewchat.h"
 
 #include <QDialog>
 #include <QImage>
-#include <QNetworkAccessManager>
 #include <QRect>
-#include <QTimer>
 
 class QComboBox;
 class QLabel;
@@ -15,7 +14,6 @@ class QListWidget;
 class QPushButton;
 class QSpinBox;
 class QPlainTextEdit;
-class QNetworkReply;
 
 namespace yagf::ui {
 
@@ -24,7 +22,8 @@ class AiReviewDialog final : public QDialog {
 public:
     AiReviewDialog(QString recognized, QString context, QImage crop, QRect target,
                    const QString &sessionToken = {}, QWidget *parent = nullptr,
-                   const core::SpecialistReading *specialist = nullptr, bool passage = false);
+                   const core::SpecialistReading *specialist = nullptr, bool passage = false,
+                   bool formulaTarget = false);
     void setBookSuggestions(const QVector<core::CorrectionSuggestion> &items);
     void setDocumentContext(core::ReconstructionContext context);
     [[nodiscard]] QString correction() const;
@@ -34,11 +33,12 @@ private:
     void setCandidate(const QString &text);
     void refreshPreviews();
     void askAi();
-    void finishAi();
+    void finishAi(ReviewChat::Answer answer);
 
     bool passage;
     QString secondEngine, secondReading;
     bool formula = false;
+    bool formulaTarget;
     QString recognized;
     QString context;
     core::ReconstructionContext documentContext;
@@ -58,10 +58,7 @@ private:
     QListWidget *suggestions = nullptr;
     QLabel *message = nullptr;
     QPushButton *askButton = nullptr;
-    QNetworkAccessManager network;
-    QNetworkReply *reply = nullptr;
-    QTimer deadline;
-    bool timedOut = false;
+    ReviewChat chat;
 };
 
 } // namespace yagf::ui

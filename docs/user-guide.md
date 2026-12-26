@@ -71,6 +71,16 @@ Click **Navigate** beside the page controls, or press **Ctrl+Shift+J**. The **Do
 - **Uncertain words** lists unverified words with low confidence, conflicting readings, spelling flags, or suspect geometry. Select a word to review or mark it verified.
 - **Review queue** keeps the full list of outstanding issues, including unrecognized pages and saved corrections that can be restored or discarded.
 
+### AI-assisted review
+
+Open **Tools → Review → AI-assisted review…** to review the current recognized page. To review a smaller selection, open **Document intelligence…**, select a drawn block, region, paragraph, line or word, and choose **AI-assisted review…**.
+
+Enter a chat-completions endpoint and model name. The default sends text and works with a general-purpose text model. For a vision model, select **Include the scan crop**. Check the source text and click **Ask AI to review**. Long pages are sent in batches. While the model streams a reply, the dialog shows the batch and elapsed time. A batch can run for more than two minutes while data continues to arrive. After a timeout, click **Ask AI to review** to retry the interrupted batch. The optional bearer token stays in memory for the session.
+
+For a reasoning model that accepts `reasoning_effort=none`, **Request a direct answer** skips extended reasoning and can shorten review time. The dialog remembers this choice for the last endpoint and model used.
+
+The recognized text previews each correction inline. The original wording is struck through, and the proposed replacement appears right after it. Click a marked passage or choose **Show in text** on a note to see the explanation and scan crop. Select the changes you agree with and choose **Apply selected changes**. **Undo** reverses the review as a single edit. The project retains the original OCR text and the model name on accepted changes. Closing the dialog discards unapplied suggestions.
+
 ### Reconstructing uncertain passages
 
 Choose **Tools → Recognition → Document context…** to describe the document's subject, period, terminology or names; for example, “A German physics textbook about thermodynamics, published in 1920.” The description is saved with the project and supports Undo/Redo. Leave it empty to let the configured AI infer the subject from earlier recognized text, or combine both sources of context.
@@ -140,6 +150,8 @@ For Russian prose with equations, set the local Tesseract language to `rus` (or 
 
 Click **Recognize** with no selection for the whole page, or select specific blocks. You can edit the combined result in the recognized-text pane and click **Apply correction**. Keep the blank lines that separate OCR blocks. Text uses local Tesseract. Automatic recognition retains its paragraph, line and column order on both prose and mixed text/math pages, replacing only contiguous formula spans. Recovered words are inserted beside the nearest raw text line. The local math model processes just the formula crops together. Inline results appear as LaTeX between `\(` and `\)` in reading order. Smart split uses word boundaries, spacing, operators and fraction bars, so dense layouts and formulas that resemble ordinary words may need a manual label. Save the project to keep the blocks. The default local formula engine requires the math runtime described below; a remote formula engine uses its configured service instead.
 
+When local Tesseract supplies character boxes, **Recognize** checks for small letters and numbers raised or lowered relative to nearby text on the same line. YAGF keeps existing script positions and rereads enlarged crops individually with the selected OCR language. A single unaccented Latin letter or digit can replace the first reading. Check doubtful results by clicking a raised or lowered character in the editor to highlight it on the scan. **Use raw OCR output** skips this extra pass.
+
 During **Recognize**, YAGF looks for isolated italic *x*, *z*, *u* and *v*, Fraktur capitals, and large operators such as ∑, ∏ and ∫. On mixed pages it compares the printed glyph with math and ordinary letterforms from installed fonts. A strong match can supply the LaTeX for a single symbol, with the formula engine’s differing reading available for review. For a larger expression, YAGF looks above and below the operator for limits and to either side for nearby operands, then sends the combined crop to your formula engine. Full-page recognition can borrow nearby ink across a Math block boundary. **Recognize selected blocks** stays inside the selection. The editable outlines can still be adjusted with **Refine formula blocks**.
 
 Automatic formula selection protects page ranges, footnote markers and prose, and skips incomplete glyph fragments and axis rules. A manually assigned **Math** block or a **Formula** block applied through **AI page areas…** overrides these protections, including when text OCR misreads formula symbols as Cyrillic words. During mixed-page recognition, an individual failed crop or a reading with unbalanced LaTeX groups keeps its native OCR without discarding successful equations elsewhere on the page. The verification queue marks new local math readings with **Check formula symbols**: balanced LaTeX can still contain incorrect operators, Greek letters or subscripts.
@@ -161,6 +173,8 @@ Open [the two-equation example](../examples/math-review/equations.yagf.json) and
 Recognition reports its current stage and formula counts in the status bar. Automatic formula passes have a 30-second budget and a five-second limit per crop; completed readings are retained and remaining candidates keep the native OCR text. Explicit **Math only** recognition permits longer passes. **Cancel** stops the active recognizer. Choose **Tools → Recognition → Use raw OCR output** for local Tesseract text without automatic formula checks.
 
 Select an equation in the word list and click **Edit formula…** above the recognized text. Edit its LaTeX and watch the preview update. If several equations are selected, choose the one you want. **Save** applies the correction to its original position, including inline equations within prose. **Edit → Undo** reverses it. The live preview uses the optional `pdflatex` and `pdftoppm` programs. You can edit and save the source with either tool absent.
+
+Use **Reread with AI…** in the formula editor when a subscript, superscript, or another symbol is hard to read. The dialog shows the marked crop, the LaTeX draft, and adjacent recognized text and formulas. Enter a vision model's chat-completions endpoint and model name, then click **Ask AI for readings** to send that evidence. Choose a suggestion, check its preview against the scan, and save it if it matches. During inline recognition, **Read crop with AI…** opens the same review for the selected expression. **Recognize crop** opens the formula editor with the specialist's draft first.
 
 Enable **Use Unicode formulas** in the **Recognize** dropdown for Unicode output in the text editor and text, HTML, JSON, and searchable PDF exports. For example, `\(p_{3}=2\)` becomes `p₃=2`, and `\psi\leq1` becomes `ψ≤1`. The option applies to existing and future recognized formulas, is saved with the project, and supports Undo/Redo. The original formula-bearing LaTeX is retained for **Edit formula…**, LaTeX document export, and typeset PDF output. Switching the option off restores that source while preserving subsequent manual text edits.
 
@@ -189,15 +203,43 @@ python3 -m venv "$math_env"
 "$math_env/bin/python" -c 'from rapid_latex_ocr import LaTeXOCR; LaTeXOCR()'
 ```
 
-To opt into local UniMERNet, set `YAGF_UNIMERNET_PYTHON` to a Python executable with PyTorch, Transformers, Pillow and NumPy, `YAGF_UNIMERNET_SOURCE` to the MinerU checkout, and `YAGF_UNIMERNET_WEIGHTS` to the UniMERNet small 2503 checkpoint directory. Launch YAGF with these settings, select a Formula block and click **Recognize**. If the first reading of a multiline formula is incomplete, YAGF can reread clearly separated rows and assemble them as one editable formula within the original block. Each row must be readable and pass the structural checks.
+To use a trained local formula adapter, set `YAGF_MATH_DECODER_ADAPTER` to its absolute `.npz` path before launching YAGF. The adapter must match the installed RapidLaTeXOCR weights and tokenizer. The [training tool](../tools/train_math_decoder_adapter.py) and [Old Scans Math evaluator](../tools/benchmark_old_scans_math.py) describe their inputs with `--help`.
 
-If you use **Math only** on an unmarked page with UniMERNet, the optional detector additionally needs Ultralytics and `YAGF_MFD_WEIGHTS` set to the PDF-Extract-Kit 1.0 checkpoint `yolo_v8_ft.pt`.
+To try the higher-resolution retry, launch YAGF with `YAGF_MATH_RETRY_POLICY` set to the absolute path of a policy JSON from the [retry training tool](../tools/train_math_retry.py). Select one adapter or retry policy per launch. The retry shares the existing time limit for each formula crop.
+
+For the local PDF-Extract-Kit detector and UniMERNet reader, set these environment variables before launching YAGF. Select the local formula provider and use **Recognize** on an unmarked page. YAGF reads detected expressions in their original page coordinates and keeps the native prose. Explicit formula crops go directly to UniMERNet. Only automatic detection, including **Math only** on an unmarked page, requires Ultralytics and `YAGF_MFD_WEIGHTS`.
+
+If a display crop fails to produce a complete reading and has clearly separated rows, YAGF can reread those rows within the recognition time limit. For a selected formula block, YAGF keeps it as one editable LaTeX formula if every row can be read. During automatic page detection, recovered rows keep their own source rectangles. Unread areas keep the Tesseract reading.
+
+| Variable | Local path |
+| --- | --- |
+| `YAGF_UNIMERNET_PYTHON` | Python executable in an environment containing PyTorch, Transformers, Ultralytics, Pillow and NumPy |
+| `YAGF_UNIMERNET_SOURCE` | MinerU checkout containing `mineru/model/mfr/unimernet/unimernet_hf` |
+| `YAGF_UNIMERNET_WEIGHTS` | UniMERNet small 2503 model directory including its tokenizer |
+| `YAGF_MFD_WEIGHTS` | PDF-Extract-Kit 1.0 formula detector checkpoint `yolo_v8_ft.pt` |
+
+On 36 Old Scans Math pages, this configuration recovered 93 of 458 complete reference expressions. [Full-page benchmark and results by book](benchmarks/old-scans-full-page.md)
+
+Use the standalone formula tool to read selected equations as LaTeX, compare local readers on verified crops, or label page blocks locally. [Formula reader and page layout](benchmarks/formula-tool.md)
+
+For a doubtful exponent, subscript or arithmetic sign in a PDF, the command-line rereader compares the same formula at two scan resolutions and lists the symbols that changed. [Reread a formula and inspect its small symbols](benchmarks/formula-small-symbols.md#reread-a-formula)
+
+For a single doubtful subscript, select its base letter and the small mark together. The local glyph rereader can compare that mark with labeled examples from other pages of the book. [Reread an individual subscript](benchmarks/formula-small-symbols.md#reread-an-individual-subscript)
 
 ## Scientific books
 
 Choose **Tools → Recognition → OCR engine… → Surya**, open a scan, and recognize the page or use **Tools → Recognition → Recognize all pages** for a PDF. The Surya service detects layout, predicts reading order, and transcribes inline and display mathematics into LaTeX. Tables retain row and cell boundaries, header cells, and merged-cell spans. Figures and diagrams retain their source rectangles even when they contain no recognized text. See the [service setup](../service/README.md#surya).
 
 Select one layout block to edit its transcription. In a table, tabs separate cells and newlines separate rows. In **Tools → Page & layout → Edit layout…**, compare the ordered regions with the page, correct a label or figure crop, and move regions up or down. Save the project to retain these edits.
+
+### Inspect document structure and competing readings
+
+Open **Tools → Page & layout → Document intelligence…** or right-click a drawn block and choose **Document intelligence…**. The inspector opens on the selected block or word. Expand a region to see its paragraphs, lines and words. Double-click a relation to follow it. To find a particular OCR reading, enter it in the search field and press Enter. Press Enter again for the next occurrence.
+
+Select a word to see its scan crop, the current text, alternative readings and their evidence. For example, search for `2` on a page with coordinate names and compare italic *z* with the digit. A lower ink distance means a closer visual fit. **Use selected reading** records your decision. **Reject OCR reading** records a rejection against the source run and keeps the current text. When the evidence is inconclusive, **Request OCR from …** sends the displayed selection with a small margin to the named model and adds its result to the project. Available models come from **Tools → Recognition settings…**.
+
+Select a caption, continuation or equation-reference relation and choose **Confirm relation** to retain the link. **Remove confirmation** returns it to automatic inference. Use **Undo** to reverse a reading, an additional OCR run or a relation decision, and **Save project** to keep it.
+
 
 **File → Export → Text and HTML → Scientific book as HTML…** writes a self-contained, reflowable document in the reviewed reading order. It includes selectable formulas in the chosen LaTeX/Unicode output mode, HTML tables and embedded PNG figure crops. A caption immediately above or below a single figure or table stays with it. Ambiguous and separated captions remain at their reading positions. Plain text and JSON exports follow the same formula output mode; JSON also retains original LaTeX when available. Check equations, table alignment and multi-column order against the scan before publication.
 

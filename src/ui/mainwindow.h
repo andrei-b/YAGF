@@ -205,6 +205,8 @@ private:
     void showDocument();
     void selectWord(int index);
     void selectWords(const QVector<int> &indices, bool centerOnWord = false);
+    void highlightEditorScript();
+    int highlightedScriptWord = -1;
     void selectRegion(const QRectF &bounds);
     void activateImageRegion(int index, bool toggle = false);
     void moveImageRegion(int index, const QRectF &bounds);
@@ -235,6 +237,10 @@ private:
     void scheduleRecoverySnapshot();
     void writeRecoverySnapshot();
     void discardRecoverySnapshot();
+    QAction *intelligenceAction=nullptr;
+    void inspectIntelligence();
+    QAction *aiResultAction=nullptr;
+    void reviewResultWithAi(QVector<int> words);
     void editLayout();
     void createRegionFromSelection();
     void improveCurrentPage();

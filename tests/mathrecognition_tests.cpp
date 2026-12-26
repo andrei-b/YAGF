@@ -85,14 +85,23 @@ private slots:
         }
     }
 
+    void uniMERNetKeepsCompletedFormulas_data()
+    {
+        QTest::addColumn<bool>("explicitBoxes");
+        QTest::newRow("selected crops") << true;
+        QTest::newRow("page detection") << false;
+    }
+
     void uniMERNetKeepsCompletedFormulas()
     {
+        QFETCH(bool, explicitBoxes);
         QFile runner(temporary.filePath("formula-test-runner"));
         QVERIFY(runner.open(QIODevice::WriteOnly));
         runner.write("#!/bin/sh\n"
                      "case \"$1\" in */unimernet_ocr.py) ;; *) exit 1 ;; esac\n"
-                     "test -s \"$2\" && test -s \"$3\" || exit 1\n"
-                     "echo '[{\"box\":[1,2,20,10],\"text\":\"x_{i}\",\"label\":\"embedding\"},"
+                     "test -s \"$2\" || exit 1\n");
+        if (explicitBoxes) runner.write("test -s \"$3\" || exit 1\n");
+        runner.write("echo '[{\"box\":[1,2,20,10],\"text\":\"x_{i}\",\"label\":\"embedding\"},"
                      "{\"box\":[40,2,20,10],\"text\":\"y^{\",\"label\":\"isolated\"}]'\n");
         runner.close();
         QVERIFY(runner.setPermissions(QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner));
@@ -106,7 +115,9 @@ private slots:
         QImage input(80, 20, QImage::Format_Grayscale8);
         input.fill(Qt::white);
         QStringList warnings;
-        auto page = engine.recognizeBoxes(input, {}, {}, {QRect(1, 2, 20, 10), QRect(40, 2, 20, 10)}, &warnings);
+        QVector<QRect> boxes;
+        if (explicitBoxes) boxes = {QRect(1, 2, 20, 10), QRect(40, 2, 20, 10)};
+        auto page = engine.recognizeBoxes(input, {}, {}, boxes, &warnings);
         QVERIFY2(page, qPrintable(page ? QString() : page.error().message));
         QCOMPARE(warnings.size(), 1);
         QCOMPARE(page->words.size(), 1);

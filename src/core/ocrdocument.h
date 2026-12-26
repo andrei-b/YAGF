@@ -10,6 +10,7 @@
 #include "layouttraining.h"
 
 #include <optional>
+#include <span>
 #include <QJsonArray>
 #include <QJsonObject>
 #include <QRect>
@@ -55,7 +56,10 @@ struct OcrWord {
     QString latexText; // Canonical formula-bearing text retained for Unicode output.
     bool geometryInferred = false; // Editor input extent, not model-localized geometry.
     bool atOcrCropEdge = false; // Localized ink touched the recognition crop boundary.
+    QVector<ScriptGlyph> scripts;
     [[nodiscard]] QString fontFamilyCss() const;
+    [[nodiscard]] std::span<const ScriptGlyph> inlineScripts() const;
+    [[nodiscard]] QString htmlText() const;
 };
 
 struct OcrLine {
@@ -120,6 +124,12 @@ struct OcrReading {
     QStringList historyIds; // Stable references into the page's immutable run history.
 };
 
+// Endpoints refer to source words. A region is anchored by its first word.
+struct ReviewedRelation {
+    QString type, sourceWord, targetPageId, targetWord, sourceOriginal, targetOriginal;
+    bool operator==(const ReviewedRelation &) const = default;
+};
+
 struct OcrPage {
     QString id;
     int number = 1;
@@ -140,6 +150,7 @@ struct OcrPage {
     QVector<RecognitionResult> recognitionEvidence; // Immutable model output, separate from edits.
     RecognitionHistory recognitionHistory;
     LayoutTraining layoutTraining;
+    QVector<ReviewedRelation> reviewedRelations;
     CoordinatePipeline coordinates;
     QHash<QString, GeometryAnchor> sourceGeometry;
     std::optional<bool> fullPageRecognized; // Absent in older projects.
