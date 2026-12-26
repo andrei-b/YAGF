@@ -42,6 +42,7 @@ struct OcrOptions {
     QPoint historyOffset;
     core::CoordinatePipeline historyCoordinates;
     bool historyNativeCall=false;
+    bool refineInlineScripts = true;
 };
 
 struct OcrError {

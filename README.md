@@ -174,7 +174,7 @@ the desktop package does not download models or enable services automatically.
 
 ### Recognition evidence and decisions
 
-With the experimental inline-script build of Tesseract on your PATH, select a recognized word in YAGF and click a raised or lowered character in the text editor. The scan highlights the character box supplied by Tesseract. Saving the project preserves the placement. Layout HTML, scientific HTML, LaTeX, Word, and formatted PDF can render the recorded script positions.
+When local Tesseract supplies character boxes, YAGF detects inline subscripts and superscripts and rereads the small symbols separately. It also honors positions supplied by the experimental Tesseract build. Select a recognized word and click a raised or lowered character in the editor to highlight its box on the scan. Saving the project preserves the placement. Layout HTML, scientific HTML, LaTeX, Word, and formatted PDF can render the recorded script positions.
 
 A command-line tool can reread marked subscripts with two English Tesseract models and suggest corrections for review. [Usage and results on book scans](docs/benchmarks/tesseract-subscript-rereading.md)
 

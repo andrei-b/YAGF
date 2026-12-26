@@ -52,6 +52,98 @@ public:
     bool invalid;
 };
 
+void testInlineScriptRefinement()
+{
+    using yagf::core::ScriptPosition;
+    QTemporaryDir bin;
+    QFile script(bin.filePath("tesseract"));
+    assert(script.open(QIODevice::WriteOnly));
+    script.write(R"SH(#!/bin/sh
+if [ "$1" = --print-parameters ]; then
+    printf 'hocr_char_boxes\t0\tCharacter boxes\n'
+    exit 0
+fi
+if [ "$1" = scripts.txt ]; then
+    [ "$5" = --psm ] && [ "$6" = 10 ] && [ "$(wc -l < "$1")" -eq 3 ] || exit 1
+    [ -s script-0.png ] && [ -s script-1.png ] && [ -s script-2.png ] || exit 2
+    if [ -e "$0.wait" ]; then touch "$0.started"; exec sleep 5; fi
+    printf '1\t1\t0\t0\t0\t0\t0\t0\t50\t78\t-1\t\n5\t1\t1\t1\t1\t1\t18\t18\t14\t42\t90\t1\n'
+    if [ -e "$0.truncated" ]; then exit 0; fi
+    printf '1\t2\t0\t0\t0\t0\t0\t0\t50\t78\t-1\t\n'
+    printf '1\t3\t0\t0\t0\t0\t0\t0\t50\t78\t-1\t\n5\t3\t1\t1\t1\t1\t18\t18\t14\t42\t90\t2\n'
+    exit 0
+fi
+emit_tsv() {
+    printf 'level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext\n'
+    printf '5\t1\t1\t1\t1\t1\t10\t20\t48\t20\t90\tText\n'
+    printf '5\t1\t1\t1\t1\t2\t70\t12\t94\t34\t90\tAlBnC?,.\n'
+    printf '5\t1\t1\t1\t2\t1\t165\t50\t9\t12\t90\tZ\n'
+}
+if [ "$2" = stdout ]; then emit_tsv; exit 0; fi
+case "$*" in *lstm_* ) exit 3;; *hocr_char_boxes=1* ) ;; *) exit 4;; esac
+emit_tsv > "$2.tsv"
+cat > "$2.hocr" <<'XML'
+<html>
+<span class="ocrx_word" title="bbox 10 20 58 40">
+  <span class="ocrx_cinfo" title="x_bboxes 10 20 22 40">T</span>
+  <span class="ocrx_cinfo" title="x_bboxes 22 20 34 40">e</span>
+  <span class="ocrx_cinfo" title="x_bboxes 34 20 46 40">x</span>
+  <span class="ocrx_cinfo" title="x_bboxes 46 20 58 40">t</span>
+</span>
+<span class="ocrx_word" title="bbox 70 12 164 46">
+  <span class="ocrx_cinfo" title="x_bboxes 70 20 82 40">A</span>
+  <span class="ocrx_cinfo" title="x_bboxes 83 32 91 46">l</span>
+  <span class="ocrx_cinfo" title="x_bboxes 92 20 104 40">B</span>
+  <span class="ocrx_cinfo" title="x_bboxes 105 32 114 46">n</span>
+  <span class="ocrx_cinfo" title="x_bboxes 115 20 127 40">C</span>
+  <span class="ocrx_cinfo" title="x_bboxes 128 12 137 26">?</span>
+  <span class="ocrx_cinfo" title="x_bboxes 138 35 149 46">,</span>
+  <span class="ocrx_cinfo" title="x_bboxes 150 35 164 46">.</span>
+</span>
+<span class="ocrx_word" title="bbox 165 50 174 62">
+  <span class="ocrx_cinfo" title="x_bboxes 165 50 174 62">Z</span>
+</span>
+</html>
+XML
+)SH");
+    script.close();
+    assert(script.setPermissions(QFileDevice::ReadOwner | QFileDevice::ExeOwner));
+    const auto path = qgetenv("PATH");
+    qputenv("PATH", QFile::encodeName(bin.path()) + ':' + path);
+    QImage scan(200, 80, QImage::Format_RGB32);
+    scan.fill(Qt::black);
+    TesseractEngine engine;
+    auto page = engine.recognize(scan, {.language = "eng"}, {});
+    assert(page && page->words.size() == 3 && page->words[2].scripts.isEmpty());
+    const auto &word = page->words[1];
+    assert(word.originalText == "A1BnC2,." && word.text == word.originalText);
+    assert(word.htmlText() == "A<sub>1</sub>B<sub>n</sub>C<sup>2</sup>,.");
+    assert(word.scripts.size() == 3 && word.scripts[0].position == ScriptPosition::Subscript);
+    assert(word.scripts[2].position == ScriptPosition::Superscript);
+    assert(word.scripts[2].imageBox(word.bounds).toRect() == QRect(128,12,9,14));
+    assert(engine.lastStructuredOutput()["tsv"].toString().contains("AlBnC?,."));
+    const auto raw = engine.recognize(scan, {.language = "eng", .refineInlineScripts = false}, {});
+    assert(raw && raw->words[1].text == "AlBnC?,." && raw->words[1].scripts.isEmpty());
+
+    QFile truncated(script.fileName() + ".truncated");
+    assert(truncated.open(QIODevice::WriteOnly));
+    const auto fallback = engine.recognize(scan, {.language = "eng"}, {});
+    assert(fallback && fallback->words[1].text == "AlBnC?,." && fallback->words[1].scripts.size() == 3);
+    assert(engine.lastStructuredOutput().contains("warnings"));
+
+    QFile wait(script.fileName() + ".wait");
+    assert(wait.open(QIODevice::WriteOnly));
+    std::stop_source stop;
+    std::jthread cancel([&] {
+        for (int i = 0; i < 200 && !QFile::exists(bin.filePath("tesseract.started")); ++i)
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        stop.request_stop();
+    });
+    const auto stopped = engine.recognize(scan, {.language = "eng"}, stop.get_token());
+    assert(!stopped && stopped.error().cancelled && QFile::exists(bin.filePath("tesseract.started")));
+    qputenv("PATH", path);
+}
+
 void testInlineScriptEvidence(const QImage &image)
 {
     QTemporaryDir bin;
@@ -146,6 +238,7 @@ int main(int argc, char **argv)
     QImage image(200, 100, QImage::Format_RGB32);
     image.fill(Qt::white);
     testInlineScriptEvidence(image);
+    testInlineScriptRefinement();
     TesseractEngine engine;
     assert(engine.capabilities().supportsConfidence);
     qputenv("TEST_MODEL_LANGUAGE", "eng");

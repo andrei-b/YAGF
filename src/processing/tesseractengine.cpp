@@ -1,7 +1,7 @@
 #include "tesseractengine.h"
 #include "recognitionrecorder.h"
+#include "tesseractscripts.h"
 #include <QScopeGuard>
-#include <QXmlStreamReader>
 #include <QJsonDocument>
 #include <QDir>
 #include <QJsonArray>
@@ -21,11 +21,13 @@
 namespace yagf::processing {
 
 namespace {
-bool supportsInlineScripts(const QString &executable, std::stop_token stop,
-                           const std::atomic_bool *cancelled)
+enum class ScriptSupport { None, Boxes, Native };
+
+ScriptSupport scriptSupport(const QString &executable, std::stop_token stop,
+                            const std::atomic_bool *cancelled)
 {
     static std::mutex mutex;
-    static QHash<QString, bool> cache;
+    static QHash<QString, ScriptSupport> cache;
     const QFileInfo file(executable);
     const QString key = executable + ':' + QString::number(file.lastModified().toMSecsSinceEpoch());
     {
@@ -40,95 +42,20 @@ bool supportsInlineScripts(const QString &executable, std::stop_token stop,
         if (stop.stop_requested() || (cancelled && cancelled->load()) || timer.elapsed() >= 2000) {
             probe.kill();
             probe.waitForFinished();
-            return false;
+            return ScriptSupport::None;
         }
     }
-    const bool available = probe.exitStatus() == QProcess::NormalExit && probe.exitCode() == 0 &&
-        probe.readAllStandardOutput().contains("\nlstm_reread_subscripts\t");
+    auto available = ScriptSupport::None;
+    if (probe.exitStatus() == QProcess::NormalExit && probe.exitCode() == 0) {
+        const auto parameters = probe.readAllStandardOutput();
+        if (parameters.contains("lstm_reread_subscripts\t")) available = ScriptSupport::Native;
+        else if (parameters.contains("hocr_char_boxes\t")) available = ScriptSupport::Boxes;
+    }
     std::lock_guard guard(mutex);
     cache.insert(key, available);
     return available;
 }
 
-QRect hocrBox(QStringView title, QStringView name)
-{
-    if (!title.startsWith(name)) return {};
-    const auto values = title.sliced(name.size()).toString().section(';', 0, 0).split(' ', Qt::SkipEmptyParts);
-    if (values.size() != 4) return {};
-    int edges[4];
-    for (int i = 0; i < 4; ++i) {
-        bool ok = false;
-        edges[i] = values[i].toInt(&ok);
-        if (!ok || edges[i] < 0) return {};
-    }
-    return {edges[0], edges[1], edges[2] - edges[0], edges[3] - edges[1]};
-}
-
-// Join by bounds and full transcription. Both renderers use the same recognition run.
-bool applyHocrScripts(core::OcrPage &page, QIODevice &input)
-{
-    QMultiHash<QPoint, int> byOrigin;
-    for (int i = 0; i < page.words.size(); ++i) byOrigin.insert(page.words[i].bounds.topLeft(), i);
-    QXmlStreamReader xml(&input);
-    int depth = 0, wordDepth = -1, glyphDepth = -1;
-    QRect wordBox, glyphBox;
-    QString text, glyphText;
-    std::optional<core::ScriptPosition> position;
-    QVector<core::ScriptGlyph> glyphs;
-    QHash<int, QVector<core::ScriptGlyph>> found;
-    while (!xml.atEnd()) {
-        xml.readNext();
-        if (xml.isStartElement()) {
-            ++depth;
-            const auto attrs = xml.attributes();
-            const auto cls = attrs.value("class");
-            if (cls == u"ocrx_word") {
-                wordDepth = depth;
-                wordBox = hocrBox(attrs.value("title"), u"bbox ");
-                text.clear();
-                glyphs.clear();
-            } else if (wordDepth >= 0 && cls == u"ocrx_cinfo" &&
-                       attrs.value("title").startsWith(u"x_bboxes ")) {
-                glyphDepth = depth;
-                glyphBox = hocrBox(attrs.value("title"), u"x_bboxes ");
-                glyphText.clear();
-                position.reset();
-            } else if (glyphDepth >= 0 && xml.name() == u"sub") {
-                position = core::ScriptPosition::Subscript;
-            } else if (glyphDepth >= 0 && xml.name() == u"sup") {
-                position = core::ScriptPosition::Superscript;
-            }
-        } else if (xml.isCharacters() && glyphDepth >= 0) {
-            glyphText.append(xml.text());
-        } else if (xml.isEndElement()) {
-            if (depth == glyphDepth) {
-                if (position && !glyphText.isEmpty() && !glyphBox.isEmpty() && wordBox.contains(glyphBox)) {
-                    const qreal w = wordBox.width(), h = wordBox.height();
-                    glyphs.append({int(text.size()), int(glyphText.size()),
-                                   {(glyphBox.x()-wordBox.x())/w, (glyphBox.y()-wordBox.y())/h,
-                                    glyphBox.width()/w, glyphBox.height()/h}, *position});
-                }
-                text += glyphText;
-                glyphDepth = -1;
-            }
-            if (depth == wordDepth) {
-                if (!glyphs.isEmpty()) {
-                    for (int i : byOrigin.values(wordBox.topLeft())) {
-                        if (page.words[i].bounds == wordBox && page.words[i].originalText == text) {
-                            found.insert(i, glyphs);
-                            break;
-                        }
-                    }
-                }
-                wordDepth = -1;
-            }
-            --depth;
-        }
-    }
-    if (xml.hasError()) return false;
-    for (auto it = found.cbegin(); it != found.cend(); ++it) page.words[it.key()].scripts = it.value();
-    return true;
-}
 } // namespace
 
 std::expected<TesseractLanguages,QString> installedTesseractLanguages()
@@ -214,13 +141,17 @@ std::expected<core::OcrPage, OcrError> TesseractEngine::recognize(
             return std::unexpected(OcrError{QStringLiteral("Could not prepare the book vocabulary.")});
         arguments << QStringLiteral("--user-words") << vocabulary.fileName();
     }
-    const bool scripts = supportsInlineScripts(executable, stop, cancelled);
+    const auto support = scriptSupport(executable, stop, cancelled);
+    const bool native = support == ScriptSupport::Native;
+    const bool scripts = native || (support == ScriptSupport::Boxes && options.refineInlineScripts);
     if (interrupted()) return std::unexpected(OcrError{{}, true});
     const QString outputBase = temporary.filePath("recognition");
     if (scripts) {
         arguments[1] = outputBase;
-        arguments << "-c" << "lstm_detect_subscripts=1" << "-c" << "lstm_recover_subscripts=1"
-                  << "-c" << "lstm_reread_subscripts=1" << "-c" << "hocr_char_boxes=1"
+        if (native)
+            arguments << "-c" << "lstm_detect_subscripts=1" << "-c" << "lstm_recover_subscripts=1"
+                      << "-c" << "lstm_reread_subscripts=1";
+        arguments << "-c" << "hocr_char_boxes=1"
                   << "-c" << "tessedit_create_tsv=1" << "-c" << "tessedit_create_hocr=1";
     } else {
         arguments << QStringLiteral("tsv");
@@ -330,8 +261,13 @@ std::expected<core::OcrPage, OcrError> TesseractEngine::recognize(
     auto page = parseTsv(tsv, image.size(), resolved);
     if (scripts && page) {
         QFile hocr(outputBase + ".hocr");
-        if (!hocr.open(QIODevice::ReadOnly) || !applyHocrScripts(*page, hocr))
+        if (!hocr.open(QIODevice::ReadOnly) || !applyHocrScripts(*page, hocr, options.refineInlineScripts)) {
             structuredOutput["warnings"] = QJsonArray{QStringLiteral("Tesseract's hOCR output could not be read for script positions.")};
+        } else if (options.refineInlineScripts &&
+                   !rereadScripts(*page, image, executable, temporary.path(), environment, interrupted)) {
+            structuredOutput["warnings"] = QJsonArray{QStringLiteral("Inline script rereading failed. Kept the original characters.")};
+        }
+        if (interrupted()) return std::unexpected(OcrError{{}, true});
     }
     return page;
 }

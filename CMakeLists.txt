@@ -108,6 +108,7 @@ add_library(yagf_ocr STATIC
     src/processing/mathocrengine.cpp src/processing/mathocrengine.h
     src/processing/iocrengine.h
     src/processing/tesseractengine.cpp src/processing/tesseractengine.h
+    src/processing/tesseractscripts.cpp src/processing/tesseractscripts.h
     src/processing/paddletable.cpp src/processing/paddletable.h
     src/processing/remoteocrengine.cpp src/processing/remoteocrengine.h)
 qt_add_resources(yagf_ocr "local_math" PREFIX "/math" BASE tools FILES tools/math_ocr.py tools/unimernet_ocr.py)

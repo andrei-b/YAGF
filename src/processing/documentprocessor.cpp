@@ -469,6 +469,7 @@ void DocumentProcessor::startOcrImage(const QString &path, const QImage &image,
     const bool wasBusy = isBusy();
     const bool localText = engine->id() == "tesseract";
     const bool rawOutput = !tableService && localText && book && book->useRawOcrOutput;
+    options.refineInlineScripts = !rawOutput && !splitOnly;
     const auto layoutService=pageLayoutService;
     const bool automaticLayout=layoutService && localText && !rawOutput && !splitOnly && selected.isEmpty() && region.isEmpty();
     const QString deferredCompanion=formulaRecognizer ? selectedFormulaService.key() : QString();
