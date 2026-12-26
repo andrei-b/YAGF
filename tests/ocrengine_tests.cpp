@@ -1,6 +1,8 @@
 #include "documentprocessor.h"
 #include "tesseractengine.h"
+#include "tesseractscripts.h"
 
+#include <QBuffer>
 #include <QCoreApplication>
 #include <QEventLoop>
 #include <QElapsedTimer>
@@ -51,6 +53,44 @@ public:
     bool waitForCancel;
     bool invalid;
 };
+
+void testInlineScriptContext()
+{
+    using yagf::core::ScriptPosition;
+    // Keep the baseline at 40 and local height at 20 while varying one glyph.
+    const auto detect = [](const QString &text, const QString &box, bool native = false) {
+        yagf::core::OcrPage page;
+        page.words.append({1, 1, 1, 1, {0, 10, 70, 40}, text, text, 90});
+        QString candidate = text.mid(3, 1);
+        if (native) candidate = "<sup>" + candidate + "</sup>";
+        auto xml = QString(R"(<span class="ocrx_word" title="bbox 0 10 70 50">
+            <span class="ocrx_cinfo" title="x_bboxes 0 20 9 40">a</span>
+            <span class="ocrx_cinfo" title="x_bboxes 10 20 19 40">b</span>
+            <span class="ocrx_cinfo" title="x_bboxes 20 20 29 40">c</span>
+            <span class="ocrx_cinfo" title="x_bboxes %1">%2</span>
+            <span class="ocrx_cinfo" title="x_bboxes 46 20 55 40">e</span>
+            <span class="ocrx_cinfo" title="x_bboxes 56 20 65 40">f</span>
+        </span>)").arg(box, candidate).toUtf8();
+        QBuffer input(&xml);
+        assert(input.open(QIODevice::ReadOnly));
+        assert(applyHocrScripts(page, input, true));
+        return page.words.first().scripts;
+    };
+    const auto wide = detect("abc,ef", "30 32 41 46");
+    assert(wide.size() == 1 && wide.first().position == ScriptPosition::Subscript);
+    assert(detect("abc,ef", "30 32 35 46").isEmpty());
+    assert(detect("abc,ef", "30 29 39 46").isEmpty());
+    const auto dotted = detect("abc;ef", "30 26 37 46");
+    assert(dotted.size() == 1 && dotted.first().position == ScriptPosition::Subscript);
+    assert(detect("abc;ef", "35 26 42 46").isEmpty());
+    assert(detect("abc;ef", "30 26 35 46").isEmpty());
+
+    assert(detect("abcdef", "30 12 39 26").isEmpty());
+    assert(detect("abcdef", "30 32 39 46").size() == 1);
+    assert(detect("abcdef", "30 12 39 26", true).size() == 1);
+    const auto exponent = detect("abc2ef", "30 12 39 26");
+    assert(exponent.size() == 1 && exponent.first().position == ScriptPosition::Superscript);
+}
 
 void testInlineScriptRefinement()
 {
@@ -238,6 +278,7 @@ int main(int argc, char **argv)
     QImage image(200, 100, QImage::Format_RGB32);
     image.fill(Qt::white);
     testInlineScriptEvidence(image);
+    testInlineScriptContext();
     testInlineScriptRefinement();
     TesseractEngine engine;
     assert(engine.capabilities().supportsConfidence);

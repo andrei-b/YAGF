@@ -28,12 +28,23 @@ double median(QVector<int> &values)
     return (double(values[mid]) + values[(values.size() - 1) / 2]) / 2;
 }
 
+// Any three consecutive letters covering the candidate count as part of a word.
+bool inLetterRun(QStringView word, int index)
+{
+    if (!word[index].isLetter()) return false;
+    int first = index, last = index;
+    while (first > 0 && index - first < 2 && word[first - 1].isLetter()) --first;
+    while (last + 1 < word.size() && last - first < 2 && word[last + 1].isLetter()) ++last;
+    return last - first >= 2;
+}
+
 std::optional<ScriptPosition> inferPosition(const QVector<Glyph> &line, int i, const core::OcrPage &page)
 {
     const auto &glyph = line[i];
     if (!i || glyph.length != 1) return {};
-    const auto ch = page.words[glyph.word].text[glyph.start];
-    if (ch == '.' || ch == ',' || ch.isSurrogate()) return {};
+    const auto &word = page.words[glyph.word].text;
+    const auto ch = word[glyph.start];
+    if (ch == '.' || ch.isSurrogate()) return {};
 
     // Use local medians so skew, tall capitals and a few scripts don't move the whole line.
     QVector<int> heights, bottoms;
@@ -47,13 +58,26 @@ std::optional<ScriptPosition> inferPosition(const QVector<Glyph> &line, int i, c
     const double height = median(heights);
     const double baseline = median(bottoms);
     const auto &box = glyph.box;
-    const int gap = box.left() - line[i - 1].box.right() - 1;
-    if (gap < -0.25 * height || gap > 0.45 * height ||
-        box.height() < 0.35 * height || box.height() > 0.95 * height) return {};
+    const auto &previous = line[i - 1].box;
+    const double gap = (box.left() - previous.right() - 1) / height;
+    const double size = box.height() / height;
+    if (gap < -0.25 || gap > 0.45 || size < 0.35) return {};
     const double top = (box.top() - baseline) / height;
     const double bottom = (box.bottom() + 1 - baseline) / height;
-    if (bottom >= 0.20 && top >= -0.60) return ScriptPosition::Subscript;
-    if (bottom <= -0.45 && top <= -1.10) return ScriptPosition::Superscript;
+    const bool lowered = size <= 0.95 && bottom >= 0.20 && top >= -0.60;
+
+    // Tesseract often reads a lowered letter as a wide comma or a dotted i as
+    // a semicolon. Leave punctuation following an exponent on the baseline.
+    if (ch == ',' || ch == ';') {
+        if (previous.bottom() + 1 <= baseline - 0.45 * height) return {};
+        const double width = box.width() / height;
+        if (ch == ',' && (!lowered || width < 0.42 || box.width() < 0.65 * box.height())) return {};
+        if (ch == ';' && gap <= 0.22 && width >= 0.30 && size <= 1.05 &&
+            top >= -0.75 && bottom >= 0.20) return ScriptPosition::Subscript;
+    }
+    if (lowered) return ScriptPosition::Subscript;
+    if (size <= 0.95 && bottom <= -0.45 && top <= -1.10 && !inLetterRun(word, glyph.start))
+        return ScriptPosition::Superscript;
     return {};
 }
 
