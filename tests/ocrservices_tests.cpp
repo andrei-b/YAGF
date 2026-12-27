@@ -233,7 +233,7 @@ private slots:
     }
     void optionalModelTemplatesAreCompleteAndNeverEnableServices() {
         QSettings settings("YAGF","YAGF Revival");const auto keys=settings.allKeys();
-        const auto models=processing::optionalOcrModels();QCOMPARE(models.size(),9);
+        const auto models=processing::optionalOcrModels();QCOMPARE(models.size(),10);
         QSet<QString> names;
         for(auto service:models) {
             QVERIFY(service.profile.has_value());QVERIFY(!service.ready);QVERIFY(!service.enabled);QVERIFY(service.url.isEmpty());
@@ -245,6 +245,8 @@ private slots:
         }
         const auto &formula=models.last();QCOMPARE(formula.provider,"doctr");QCOMPARE(formula.model,"formulanet");
         QVERIFY(formula.supportsFormulas());QVERIFY(!formula.supportsText());
+        const auto unlimited=std::ranges::find_if(models,[](const auto &entry){return entry.provider=="unlimited-ocr-2";});
+        QVERIFY(unlimited!=models.end());QVERIFY(unlimited->supportsText());QVERIFY(unlimited->supportsFormulas());
         const auto granite=std::ranges::find_if(models,[](const auto &entry){return entry.model=="ibm-granite/granite-docling-v2-500m";});
         QVERIFY(granite!=models.end());QVERIFY(granite->supportsText());QVERIFY(granite->supportsFormulas());QVERIFY(granite->supportsPageLayout());
         QCOMPARE(settings.allKeys(),keys);

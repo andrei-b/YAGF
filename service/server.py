@@ -649,7 +649,7 @@ def handler_for(backend, token=""):
 def main():
     granite_engines = ('granite-docling-v2-500m', 'granite-docling-v2-2b')
     optional_engines = ('pp-ocrv6-small', 'pp-ocrv6-medium', 'glm-ocr', 'lightonocr', 'mineru', 'chandra',
-                        'doctr-formulanet') + granite_engines
+                        'unlimited-ocr-2', 'doctr-formulanet') + granite_engines
     parser = argparse.ArgumentParser(description="YAGF OCR inference service")
     parser.add_argument("--engine", choices=("paddleocr", "paddleocr-vl", "pp-formulanet", "doctr", "rapidocr", "surya", "kraken") + optional_engines,
                         default="paddleocr")
@@ -660,6 +660,8 @@ def main():
     parser.add_argument("--language", help="PaddleOCR language code; other engines use auto")
     parser.add_argument("--model", help="Local model file or directory for Kraken, PP-FormulaNet or Granite Docling V2")
     parser.add_argument("--vl-endpoint", help="Upstream vision server chat endpoint for the selected bridge")
+    parser.add_argument('--unlimited-ocr-api', choices=('sglang', 'baidu'),
+                        help='Upstream API for Unlimited OCR 2 (default: sglang)')
     parser.add_argument("--vl-model", help="Upstream vision server model name; defaults to the selected adapter's model")
     args = parser.parse_args()
     if args.list_models:
@@ -671,9 +673,16 @@ def main():
         parser.error("YAGF_OCR_TOKEN is required when binding to a network address")
     if args.engine != "paddleocr" and args.language not in (None, "auto"):
         parser.error(f"{args.engine} uses its model vocabulary; set --language auto")
+    if args.unlimited_ocr_api and args.engine != 'unlimited-ocr-2':
+        parser.error('--unlimited-ocr-api requires --engine unlimited-ocr-2')
     if args.engine in granite_engines and bool(args.model) == bool(args.vl_endpoint):
         parser.error('Granite Docling requires either --model PATH or --vl-endpoint URL')
-    args.vl_endpoint = args.vl_endpoint or "http://127.0.0.1:8082/v1/chat/completions"
+    if args.vl_endpoint is None:
+        if args.unlimited_ocr_api == 'baidu':
+            args.vl_endpoint = 'https://api.baiduqianfan.ai/v1/chat/completions'
+        else:
+            port = 10000 if args.engine == 'unlimited-ocr-2' else 8082
+            args.vl_endpoint = f'http://127.0.0.1:{port}/v1/chat/completions'
     if args.engine in ("kraken", "pp-formulanet") and not args.model:
         parser.error(f"{args.engine} requires --model PATH")
     if args.engine not in ("kraken", "pp-formulanet") + granite_engines and args.model:
@@ -694,10 +703,10 @@ def main():
             backend = TransformersBackend(args.engine, args.model, device)
         except (ValueError, ImportError, OSError) as exc:
             parser.error(str(exc))
-    elif args.engine in ('glm-ocr', 'lightonocr') + granite_engines:
+    elif args.engine in ('glm-ocr', 'lightonocr', 'unlimited-ocr-2') + granite_engines:
         from optional_backends import ChatBackend
         try:
-            backend = ChatBackend(args.engine, args.vl_endpoint, args.vl_model)
+            backend = ChatBackend(args.engine, args.vl_endpoint, args.vl_model, args.unlimited_ocr_api or 'sglang')
         except ValueError as exc:
             parser.error(str(exc))
     elif args.engine == 'mineru':

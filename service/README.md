@@ -64,6 +64,7 @@ with the capabilities advertised by that worker.
 | LightOnOCR-3-0.8B / `lightonocr` | OpenAI-compatible chat server | Grounded text, formulas, tables and figures |
 | MinerU2.5-Pro / `mineru` | MinerU SDK HTTP client | Native structured blocks with coordinates |
 | Chandra OCR 2 / `chandra` | Chandra SDK with vLLM method | Native layout HTML and source boxes |
+| Unlimited OCR 2 / `unlimited-ocr-2` | Baidu's SGLang server or Qianfan API | Page blocks, Markdown and LaTeX formula crops |
 | docTR FormulaNet / `doctr-formulanet` | docTR formula predictor | LaTeX and native formula confidence |
 
 The packaged service directory includes `server.py`, `optional_backends.py`,
@@ -125,6 +126,38 @@ and keeps output without detected coordinates unlocated. LightOn uses its
 for page text/layout and an image-only prompt for formula crops. It disables
 thinking in the chat template, retains raw grounding output, and converts actual
 0–1000 boxes into input-image pixels. Truncated chat responses fail explicitly.
+
+### Unlimited OCR 2
+
+For self-hosted inference, start [Baidu's SGLang server](https://huggingface.co/baidu/Unlimited-OCR-2#sglang)
+with its documented model and chat template on a compatible GPU host. Start the
+YAGF bridge using the corresponding chat endpoint. The server can run on the
+same machine or over an SSH forward.
+
+```sh
+python3 service/server.py --engine unlimited-ocr-2 --port 8784 --vl-endpoint http://127.0.0.1:10000/v1/chat/completions
+```
+
+Alternatively, with an international [Baidu Qianfan API key](https://intl.cloud.baidu.com/en/doc/qianfan/s/Bmwc3ba9a)
+in `YAGF_UPSTREAM_TOKEN`, start the bridge in hosted mode. This sends each selected
+scan or crop to Baidu.
+
+```sh
+python3 service/server.py --engine unlimited-ocr-2 --unlimited-ocr-api baidu --port 8784 --vl-endpoint https://api.baiduqianfan.ai/v1/chat/completions
+```
+
+In YAGF, open **Tools → Recognition settings → Models & services** and add or
+discover `http://127.0.0.1:8784`. The **Unlimited OCR 2** preset uses the SGLang
+model name `Unlimited-OCR-2`. For Qianfan, use discovery or enter
+`unlimited-ocr-2` in the preset's **Model** field. For a different served alias,
+pass `--vl-model NAME` to the bridge and use that name in YAGF. Select the model
+as a text engine for pages or as a formula engine for equation crops.
+
+The bridge parses [Baidu's block format](https://github.com/baidu/Unlimited-OCR/tree/main/utils)
+and retains model-produced boxes, HTML table structure, formulas and raw output.
+The formula engine requires a single equation in the crop. YAGF sends one page
+or crop per request. Use Baidu's own client for cross-page table and paragraph
+merging across an entire PDF.
 
 ### MinerU2.5-Pro and Chandra OCR 2
 
