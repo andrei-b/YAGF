@@ -123,6 +123,33 @@ public:
     }
 };
 
+// A shorter line in a masked crop can lose the context for script detection.
+// For identical ink extents, compare the ordinary characters before retaining
+// the reading with measured scripts. OCR can also drop a separator between them.
+bool keepPageScripts(const OcrWord &page, const OcrWord &crop)
+{
+    if (crop.reviewed || crop.text != crop.originalText || !crop.scripts.isEmpty() ||
+        crop.layoutBlock || !crop.latexText.isEmpty() || crop.confidence > page.confidence) return false;
+    if (page.text == crop.text) return true;
+    if (page.inlineScripts().size() < 2) return false;
+    int j = 0, matched = 0;
+    for (int i = 0; i < page.text.size(); ++i) {
+        if (page.text[i] == ',' && (j == crop.text.size() || crop.text[j] != ',')) continue;
+        if (j == crop.text.size()) return false;
+        const bool script = std::ranges::any_of(page.inlineScripts(), [i](const auto &glyph) {
+            return glyph.start <= i && i < glyph.start + glyph.length;
+        });
+        if (script) {
+            if (!crop.text[j].isLetterOrNumber()) return false;
+        } else {
+            if (page.text[i] != crop.text[j]) return false;
+            if (page.text[i].isLetterOrNumber()) ++matched;
+        }
+        ++j;
+    }
+    return matched >= 2 && j == crop.text.size();
+}
+
 struct Row {
     QRect box;
     QString content;
@@ -750,11 +777,21 @@ static std::expected<core::OcrPage, OcrError> recognizeBlocks(const QImage &imag
                 } else {
                     auto &baseline = baselines.at(language);
                     const QRegion crop = owner ? *owner : QRegion(area);
+                    QHash<QRect, const OcrWord *> scripted;
+                    for (const auto &prior : std::as_const(baseline.words)) {
+                        if (!prior.inlineScripts().empty() && !prior.layoutBlock && prior.latexText.isEmpty() &&
+                            (QRegion(prior.bounds) - crop).isEmpty()) scripted.insert(prior.bounds, &prior);
+                    }
                     QVector<OcrWord> candidates;
                     for (auto word : reading->words) {
                         word.bounds.translate(area.topLeft());
                         for (auto &fragment : word.sourceBoxes) fragment.translate(area.topLeft());
                         if (!crop.intersects(word.bounds)) continue;
+                        if (const auto *prior = scripted.value(word.bounds); prior && keepPageScripts(*prior, word)) {
+                            word.text = word.originalText = prior->text;
+                            word.scripts = prior->scripts;
+                            word.confidence = prior->confidence;
+                        }
                         word.atOcrCropEdge = core::touchesOcrCropEdge(word,crop);
                         word.id = QUuid::createUuid().toString(QUuid::WithoutBraces);
                         word.sourceWordIds.clear();

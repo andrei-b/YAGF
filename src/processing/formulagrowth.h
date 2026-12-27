@@ -15,6 +15,9 @@ void refineLineShapes(const QImage &gray, QVector<core::ImageRegion> &blocks, st
 QVector<core::ImageRegion> growFormulaBlocks(const QImage &image,
     const QVector<core::ImageRegion> &blocks, std::stop_token stop = {}, bool nestedOnly = false);
 
+// Connected foreground components in page coordinates, using the local scan threshold.
+QVector<QRect> inkComponents(const QImage &gray, QRect area);
+
 // Bounding box of dark ink in a grayscale image, clipped to the image frame.
 QRect inkBox(const QImage &gray, QRect area);
 

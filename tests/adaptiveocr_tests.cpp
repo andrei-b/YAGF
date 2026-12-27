@@ -185,6 +185,7 @@ int main(int argc, char **argv)
     script(directory.filePath("tesseract"), R"(#!/bin/sh
 case "$1" in
     --version) echo 'tesseract 5'; exit 0 ;;
+    --print-parameters) exit 0 ;;
     --list-langs) printf 'List of available languages (1):\neng\n'; exit 0 ;;
 esac
 echo BEGIN >> "$HINT_LOG"

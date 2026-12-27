@@ -577,6 +577,27 @@ private slots:
         }
     }
 
+    void maskedCropKeepsScriptsWhenBaseLettersAgree()
+    {
+        auto indexed = word(1,1,{30,12,60,20},"(K0,t0)");
+        indexed.scripts = {{2,1,{.3,.5,.1,.5},core::ScriptPosition::Subscript},
+                           {5,1,{.7,.5,.1,.5},core::ScriptPosition::Subscript}};
+        const auto full = reading({indexed},{140,70});
+        core::ImageRegion region{"text",{10,2,110,50},{},false,"text"};
+        region.setShape(QRegion(region.bounds) - QRect(10,2,8,8));
+        for (const auto &candidate : {QString("(Koto)"),QString("(Moto)")}) {
+            ConcurrentState state;
+            state.overlap = false;
+            auto local = word(1,1,indexed.bounds.translated(-region.bounds.topLeft()),candidate);
+            ConcurrentEngine engine(state,reading({local},region.bounds.size()),false);
+            auto result = processing::recognizeSmartBlocks(scan(full),{.language="rus"},{region},false,{},false,
+                                                           &full,nullptr,&engine);
+            QVERIFY(result);
+            QCOMPARE(result->words.size(),1);
+            QCOMPARE(result->words.first().htmlText(),candidate == "(Koto)" ? indexed.htmlText() : candidate);
+        }
+    }
+
     void overlappingTextCropsPreserveOutlinesAndCompareIndependentResults()
     {
         const auto native = reading({word(1,1,{8,12,22,10},"before"),

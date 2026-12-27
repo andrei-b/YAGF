@@ -9,6 +9,7 @@
 #include <QFile>
 #include <QImage>
 #include <QPainter>
+#include <QProcessEnvironment>
 #include <QTemporaryDir>
 #include <QTimer>
 
@@ -86,10 +87,98 @@ void testInlineScriptContext()
     assert(detect("abc;ef", "30 26 35 46").isEmpty());
 
     assert(detect("abcdef", "30 12 39 26").isEmpty());
+    assert(detect("abcdef", "30 29 39 47").isEmpty());
     assert(detect("abcdef", "30 32 39 46").size() == 1);
     assert(detect("abcdef", "30 12 39 26", true).size() == 1);
     const auto exponent = detect("abc2ef", "30 12 39 26");
     assert(exponent.size() == 1 && exponent.first().position == ScriptPosition::Superscript);
+}
+
+void testInlineScriptMidline()
+{
+    using yagf::core::ScriptPosition;
+    // The second OCR box is too tall to classify. Only the image shows
+    // where its ink sits relative to the surrounding text's midline at 30.
+    const auto detect = [](QRect base, QRect index, bool prime = false, bool reviewed = false) {
+        yagf::core::OcrPage page;
+        page.words.append({1, 1, 1, 1, {0, 20, 40, 20}, "Text", "Text", 90});
+        page.words.append({1, 1, 1, 1, {50, 10, 32, 40}, "Ko", "Ko", 90, reviewed});
+        QByteArray xml = R"(<html>
+            <span class="ocrx_word" title="bbox 0 20 40 40">
+                <span class="ocrx_cinfo" title="x_bboxes 0 20 9 40">T</span>
+                <span class="ocrx_cinfo" title="x_bboxes 10 20 19 40">e</span>
+                <span class="ocrx_cinfo" title="x_bboxes 20 20 29 40">x</span>
+                <span class="ocrx_cinfo" title="x_bboxes 30 20 39 40">t</span>
+            </span>
+            <span class="ocrx_word" title="bbox 50 10 82 50">
+                <span class="ocrx_cinfo" title="x_bboxes 50 20 68 40">K</span>
+                <span class="ocrx_cinfo" title="x_bboxes 69 10 81 50">o</span>
+            </span></html>)";
+        QBuffer input(&xml);
+        assert(input.open(QIODevice::ReadOnly));
+        QImage image(120, 60, QImage::Format_Grayscale8);
+        image.fill(Qt::white);
+        QPainter painter(&image);
+        painter.fillRect(base, Qt::black);
+        painter.fillRect(index, Qt::black);
+        if (prime) {
+            painter.fillRect(72, 16, 3, 5, Qt::black);
+            painter.fillRect(70, 21, 3, 5, Qt::black);
+        }
+        painter.end();
+        assert(applyHocrScripts(page, input, true, &image));
+        return page.words.last();
+    };
+    const QRect base(50, 20, 18, 20), lower(70, 31, 8, 13);
+    const auto paired = detect(base, lower, true);
+    assert(paired.text == "K′o" && paired.scripts.size() == 1);
+    assert(paired.scripts.first().start == 2 && paired.scripts.first().position == ScriptPosition::Subscript);
+    assert(paired.scripts.first().imageBox(paired.bounds).toRect() == lower);
+    assert(detect(base, lower, true, true).scripts.isEmpty());
+    const auto upper = detect(base, {70, 14, 9, 13});
+    assert(upper.scripts.size() == 1 && upper.scripts.first().position == ScriptPosition::Superscript);
+    assert(detect(base, {70, 26, 10, 14}).scripts.isEmpty());
+    // Same height and width, both below the baseline. Only the second
+    // center is at least 20% of the local text height below the midline.
+    const QRect tall(50, 15, 18, 25);
+    assert(detect(tall, {70, 24, 9, 19}).scripts.isEmpty());
+    assert(detect(tall, {70, 26, 9, 19}).scripts.size() == 1);
+}
+
+void testSplitNegativeExponent()
+{
+    using yagf::core::ScriptPosition;
+    yagf::core::OcrPage page;
+    page.words.append({1, 1, 1, 1, {10, 20, 23, 24}, "tg", "tg", 90});
+    page.words.append({1, 1, 1, 1, {36, 16, 20, 24}, "!t", "!t", 90});
+    page.words[0].scripts = {{1, 1, {11./23, .5, 8./23, .5}, ScriptPosition::Subscript}};
+    page.words[1].scripts = {{0, 1, {0, 0, .3, .5}, ScriptPosition::Superscript}};
+    QImage image(80, 60, QImage::Format_Grayscale8);
+    image.fill(Qt::white);
+    QPainter painter(&image);
+    painter.fillRect(10, 20, 10, 20, Qt::black);
+    painter.fillRect(21, 32, 8, 12, Qt::black);
+    painter.fillRect(22, 21, 11, 2, Qt::black);
+    painter.fillRect(36, 16, 6, 12, Qt::black);
+    painter.fillRect(46, 20, 10, 20, Qt::black);
+    painter.end();
+    QTemporaryDir bin;
+    QFile script(bin.filePath("tesseract"));
+    assert(script.open(QIODevice::WriteOnly));
+    script.write(R"SH(#!/bin/sh
+i=0
+for digit in 2 1 1; do
+    i=$((i+1))
+    printf '1\t%d\t0\t0\t0\t0\t0\t0\t50\t78\t-1\t\n5\t%d\t1\t1\t1\t1\t18\t18\t14\t42\t90\t%s\n' "$i" "$i" "$digit"
+done
+)SH");
+    script.close();
+    assert(script.setPermissions(QFileDevice::ReadOwner | QFileDevice::ExeOwner));
+    assert(rereadScripts(page, image, script.fileName(), bin.path(), QProcessEnvironment::systemEnvironment(),
+                         [] { return false; }));
+    assert(page.words[0].htmlText() == "t<sub>2</sub><sup>−1</sup>");
+    assert(page.words[0].scripts[0].imageBox(page.words[0].bounds).toRect() == QRect(21, 32, 8, 12));
+    assert(page.words[1].htmlText() == "t" && page.words[1].bounds == QRect(46, 20, 10, 20));
 }
 
 void testInlineScriptRefinement()
@@ -279,6 +368,8 @@ int main(int argc, char **argv)
     image.fill(Qt::white);
     testInlineScriptEvidence(image);
     testInlineScriptContext();
+    testInlineScriptMidline();
+    testSplitNegativeExponent();
     testInlineScriptRefinement();
     TesseractEngine engine;
     assert(engine.capabilities().supportsConfidence);

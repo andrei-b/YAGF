@@ -487,6 +487,17 @@ QVector<QRect> paragraphFormulaWindows(const QImage &gray, QRect paragraph, std:
     return found;
 }
 
+QVector<QRect> inkComponents(const QImage &gray, QRect area)
+{
+    area &= gray.rect();
+    if (area.isEmpty() || gray.format() != QImage::Format_Grayscale8) return {};
+    const auto data = components(gray, area);
+    QVector<QRect> boxes;
+    for (const auto &glyph : data.glyphs)
+        if (glyph.ink >= 2) boxes.append(glyph.box);
+    return boxes;
+}
+
 QRect inkBox(const QImage &gray, QRect area)
 {
     if (!area.isValid() || gray.format() != QImage::Format_Grayscale8) return {};

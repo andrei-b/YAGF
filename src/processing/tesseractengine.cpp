@@ -261,7 +261,7 @@ std::expected<core::OcrPage, OcrError> TesseractEngine::recognize(
     auto page = parseTsv(tsv, image.size(), resolved);
     if (scripts && page) {
         QFile hocr(outputBase + ".hocr");
-        if (!hocr.open(QIODevice::ReadOnly) || !applyHocrScripts(*page, hocr, options.refineInlineScripts)) {
+        if (!hocr.open(QIODevice::ReadOnly) || !applyHocrScripts(*page, hocr, options.refineInlineScripts, &image)) {
             structuredOutput["warnings"] = QJsonArray{QStringLiteral("Tesseract's hOCR output could not be read for script positions.")};
         } else if (options.refineInlineScripts &&
                    !rereadScripts(*page, image, executable, temporary.path(), environment, interrupted)) {
