@@ -7,6 +7,7 @@
 #include <QDir>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QSet>
 #include <QTemporaryDir>
 
 #ifdef NDEBUG
@@ -185,7 +186,30 @@ int main()
     OcrDocument portable = original;
     portable.sourcePath = sourcePath;
     const QString bundle = directory.filePath(QStringLiteral("portable.yagfproj"));
-    assert(ProjectFile::savePortable(bundle, portable, &error));
+    // Saves report progress that only moves forward and finishes at 1000, through every stage.
+    const auto checkProgress = [](const QVector<int> &values) {
+        assert(!values.isEmpty() && values.last() == 1000);
+        for (qsizetype i = 1; i < values.size(); ++i) assert(values[i] >= values[i - 1]);
+    };
+    QVector<int> portableProgress;
+    QSet<int> portableStages;
+    assert(ProjectFile::savePortable(bundle, portable, &error, [&](int permille, ProjectFile::SaveStage stage) {
+        portableProgress.append(permille);
+        portableStages.insert(static_cast<int>(stage));
+    }));
+    checkProgress(portableProgress);
+    assert(portableStages.contains(static_cast<int>(ProjectFile::SaveStage::CopyingSource)));
+    assert(portableStages.contains(static_cast<int>(ProjectFile::SaveStage::Writing)));
+    // Saving again finds the asset already copied and still completes the range.
+    portableProgress.clear();
+    assert(ProjectFile::savePortable(bundle, portable, &error, [&](int permille, ProjectFile::SaveStage) {
+        portableProgress.append(permille);
+    }));
+    checkProgress(portableProgress);
+    QVector<int> plainProgress;
+    assert(ProjectFile::save(directory.filePath(QStringLiteral("progress.yagf.json")), original, &error,
+                             [&](int permille, ProjectFile::SaveStage) { plainProgress.append(permille); }));
+    checkProgress(plainProgress);
     QFile manifest(QDir(bundle).filePath(QStringLiteral("project.yagf.json")));
     assert(manifest.open(QIODevice::ReadOnly));
     const QString storedSource = QJsonDocument::fromJson(manifest.readAll()).object()

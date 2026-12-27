@@ -358,6 +358,17 @@ private:
     std::shared_ptr<core::SessionRecovery> recovery;
     std::weak_ptr<core::SessionRecovery> recoveryInFlight;
     QFutureWatcher<RecoveryWrite> recoveryWriter;
+    // Project saves run on a worker thread while a modal progress dialog keeps the UI alive.
+    struct ProjectSave {
+        bool saved = false;
+        QString error;
+    };
+    bool runProjectSave(const QString &path, bool portable);
+    void markProjectSaved();
+    QFutureWatcher<ProjectSave> projectSaver;
+    QProgressDialog *saveProgress = nullptr;
+    bool projectSaving = false;
+    bool changedDuringSave = false;
     QString recoveredSnapshot;
     bool recoveryWriteActive = false;
     bool recoveryWritePending = false;

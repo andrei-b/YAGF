@@ -973,11 +973,40 @@ static void testBackgroundRecovery(const QTemporaryDir &directory)
         }
     }
     assert(latestSaved);
+    QAction *save = nullptr;
     for (auto *action : window.findChildren<QAction *>())
-        if (action->text() == "Save project") action->trigger();
+        if (action->text() == "Save project") save = action;
+    assert(save);
+    save->trigger();
     for (int i = 0; i < 500 && !recoveryDir.entryList({"*.yagf.json"}, QDir::Files).isEmpty(); ++i)
         QTest::qWait(10);
     assert(recoveryDir.entryList({"*.yagf.json"}, QDir::Files).isEmpty());
+
+    // Hold the save worker so the UI must process events during a slow save.
+    auto *savePool = qApp->findChild<QThreadPool *>("projectSaveWorkers");
+    auto *progress = window.findChild<QProgressDialog *>("projectSaveProgress");
+    assert(savePool && progress && !progress->isVisible());
+    savePool->start([&] { started.release(); release.acquire(); });
+    assert(started.tryAcquire(1, 2000));
+    editor->setPlainText("Snapshot");
+    apply->click();
+    bool changed = false;
+    QTimer::singleShot(600, &window, [&] {
+        assert(progress->isVisible() && progress->maximum() == 1000);
+        assert(!window.close());
+        editor->setPlainText("Newer");
+        apply->click();
+        changed = true;
+        release.release();
+    });
+    save->trigger();
+    assert(changed && !progress->isVisible() && window.windowTitle().endsWith('*'));
+    assert(core::ProjectFile::load(path, &previous, &error));
+    assert(previous.page(1)->words[0].text == "Snapshot");
+    save->trigger();
+    assert(!window.windowTitle().endsWith('*'));
+    assert(core::ProjectFile::load(path, &previous, &error));
+    assert(previous.page(1)->words[0].text == "Newer");
 }
 
 int main(int argc, char **argv)

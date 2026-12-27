@@ -4,6 +4,7 @@
 #include <QScopeGuard>
 #include <QUuid>
 
+#include <algorithm>
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
@@ -13,7 +14,8 @@
 
 namespace yagf::core {
 
-bool writeAtomicFile(const QString &path, const QByteArray &contents, QString *error)
+bool writeAtomicFile(const QString &path, const QByteArray &contents, QString *error,
+                     const WriteProgress &progress)
 {
     const auto fail = [error](const QString &message) {
         if (error) *error = message;
@@ -33,7 +35,14 @@ bool writeAtomicFile(const QString &path, const QByteArray &contents, QString *e
     });
 
     if (replacing && ::fchmod(file.handle(), existing.st_mode & 07777) != 0) return fail(systemError());
-    if (file.write(contents) != contents.size() || !file.flush()) return fail(file.errorString());
+    // Write in slices so a large project can report how far it got.
+    constexpr qint64 slice = 4 * 1024 * 1024;
+    for (qint64 offset = 0; offset < contents.size(); offset += slice) {
+        const qint64 length = std::min<qint64>(slice, contents.size() - offset);
+        if (file.write(contents.constData() + offset, length) != length) return fail(file.errorString());
+        if (progress) progress(offset + length, contents.size());
+    }
+    if (!file.flush()) return fail(file.errorString());
     if (::fsync(file.handle()) != 0) return fail(systemError());
     file.close();
     const QByteArray temporaryName = QFile::encodeName(temporaryPath);
