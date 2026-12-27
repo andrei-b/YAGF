@@ -1519,7 +1519,7 @@ static void refineInlineSymbols(core::OcrPage &page, const QImage &image, IOcrEn
 std::expected<core::OcrPage, OcrError> recognizeSmartBlocks(const QImage &image, const OcrOptions &options,
     const QVector<core::ImageRegion> &savedRegions, bool splitOnly, std::stop_token stop, bool includeUnmarked,
     const core::OcrPage *initialReading, QStringList *warnings, IOcrEngine *textProvider, IOcrEngine *formulaProvider,
-    bool readBaseline, bool parallelFormulas)
+    bool readBaseline, bool parallelFormulas, BookSubscripts *book)
 {
     // Page OCR may borrow ink from adjacent text or unmarked margins. Selected
     // block OCR has a fixed output coordinate frame and stays within that block.
@@ -1597,7 +1597,7 @@ std::expected<core::OcrPage, OcrError> recognizeSmartBlocks(const QImage &image,
     if (result && splitOnly) refineLineShapes(image,result->imageRegions,stop);
     if (result && !splitOnly && options.refineInlineScripts) {
         if (refine) refineInlineSymbols(*result,image,formulaProvider,options,stop,warnings,savedRegions);
-        refinePageSymbols(*result,image,stop);
+        refinePageSymbols(*result,image,stop,book);
         if (stop.stop_requested()) return std::unexpected(OcrError{{},true});
     }
     return result;

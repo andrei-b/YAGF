@@ -132,6 +132,140 @@ class SmartBlocksTests : public QObject {
     }
 
 private slots:
+    void bookSubscriptsStayWithinTheDocumentAndFont()
+    {
+        processing::BookSubscripts book;
+        auto source=reading({word(1,1,{10,10,23,20},"\\(\\pi_{1}\\)")},{80,60});
+        source.words[0].layoutBlock=true;
+        source.words[0].fontFamily="Serif";
+        QImage image(80,60,QImage::Format_Grayscale8);
+        image.fill(Qt::white);
+        QPainter painter(&image);
+        painter.fillRect(10,10,15,16,Qt::black);
+        painter.fillRect(27,20,6,10,Qt::black);
+        painter.end();
+        processing::refinePageSymbols(source,image,{},&book);
+        QCOMPARE(book.examples.size(),1);
+        auto target=reading({word(1,1,{10,10,23,20},"7")},image.size());
+        target.number=2;
+        auto &w=target.words.first();
+        w.fontFamily="Serif";
+        processing::refinePageSymbols(target,image);
+        QCOMPARE(w.text,"7");
+        w.fontFamily="Sans";
+        processing::refinePageSymbols(target,image,{},&book);
+        QCOMPARE(w.text,"7");
+        w.fontFamily="Serif";
+        w.reviewed=true;
+        processing::refinePageSymbols(target,image,{},&book);
+        QCOMPARE(w.text,"7");
+        w.reviewed=false;
+        processing::refinePageSymbols(target,image,{},&book);
+        QCOMPARE(w.htmlText(),"π<sub>1</sub>");
+        QCOMPARE(w.scripts.first().imageBox(w.bounds).toRect(),QRect(27,20,6,10));
+        processing::refinePageSymbols(target,image,{},&book);
+        QCOMPARE(book.examples.size(),1);
+        QCOMPARE(w.scripts.size(),1);
+        // Replacing a source page must retire its old evidence.
+        source.words.clear();
+        source.words.append(word(1,1,{10,10,23,20},"7"));
+        processing::refinePageSymbols(source,image,{},&book);
+        QVERIFY(book.examples.isEmpty());
+        QCOMPARE(source.words[0].text,"7");
+    }
+
+    void independentBaseKeepsAnotherValidIndex()
+    {
+        auto p=reading({word(1,1,{10,10,24,20},"\\(\\Delta_{0}\\)"),
+                        word(1,2,{10,50,24,20},"Ad"),
+                        word(1,3,{10,90,24,20},"A2")},{80,130});
+        p.words[0].layoutBlock=true;
+        p.words[1].scripts={{1,1,{.75,.4,.25,.6},core::ScriptPosition::Subscript}};
+        QImage image(80,130,QImage::Format_Grayscale8);
+        image.fill(Qt::white);
+        QPainter painter(&image);
+        for (int y : {10,50,90}) {
+            painter.fillRect(10,y,15,16,Qt::black);
+            painter.fillRect(27,y+9,y==50 ? 3 : 7,11,Qt::black);
+        }
+        painter.end();
+        processing::refinePageSymbols(p,image);
+        QCOMPARE(p.words[1].htmlText(),"Δ<sub>d</sub>");
+        QCOMPARE(p.words[2].text,"A2");
+    }
+
+    void repeatedListChecksInkAcrossLineBreak()
+    {
+        auto p=reading({word(1,1,{10,10,125,15},"\\(x_{1},x_{2},\\ldots,x_{n}\\)"),
+                        word(1,2,{10,45,24,15},"11,"),
+                        word(1,2,{43,54,67,6},"22,...,"),
+                        word(1,3,{10,80,23,15},"&"),
+                        word(1,4,{10,115,125,15},"11,22,...,23")},{170,155});
+        p.words[0].layoutBlock=true;
+        QImage image(170,155,QImage::Format_Grayscale8);
+        image.fill(Qt::white);
+        QPainter painter(&image);
+        const auto pair=[&](int x,int y,bool raisedBody){
+            painter.fillRect(x,y,12,12,Qt::black);
+            painter.fillRect(x+14,y+(raisedBody ? 5 : 2),6,10,Qt::black);
+        };
+        for (int x : {10,43,112}) {
+            pair(x,10,true);
+            pair(x,115,false);
+        }
+        pair(10,45,true);
+        pair(43,45,true);
+        pair(10,80,true);
+        painter.end();
+        processing::refinePageSymbols(p,image);
+        QCOMPARE(p.words[1].htmlText(),"x<sub>1</sub>,");
+        QCOMPARE(p.words[2].htmlText(),"x<sub>2</sub>,...,");
+        QCOMPARE(p.words[2].bounds,QRect(43,45,67,15));
+        QCOMPARE(p.words[2].scripts[0].imageBox(p.words[2].bounds).toRect(),QRect(57,50,6,10));
+        QCOMPARE(p.words[3].htmlText(),"x<sub>n</sub>");
+        QCOMPARE(p.words[4].htmlText(),"11,22,...,23");
+    }
+
+    void uncertainFormulaCannotRelabelConfidentNativePair()
+    {
+        auto p=reading({word(1,1,{10,10,24,20},"\\(\\Sigma_{m}\\)"),
+                        word(1,2,{10,50,24,20},"Zm")},{70,90});
+        p.words[0].layoutBlock=true;
+        p.words[0].confidence=-1;
+        p.words[1].scripts={{1,1,{.67,.55,.33,.45},core::ScriptPosition::Subscript}};
+        QImage image(70,90,QImage::Format_Grayscale8);
+        image.fill(Qt::white);
+        QPainter painter(&image);
+        for (int y : {10,50}) {
+            painter.fillRect(10,y,15,16,Qt::black);
+            painter.fillRect(26,y+11,8,9,Qt::black);
+        }
+        painter.end();
+        processing::refinePageSymbols(p,image);
+        QCOMPARE(p.words[1].htmlText(),"Z<sub>m</sub>");
+    }
+
+    void ambiguousBookExamplesDoNotGuess()
+    {
+        auto p=reading({word(1,1,{10,10,23,20},"\\(x_1\\)"),
+                        word(1,2,{10,50,23,20},"\\(y_1\\)"),
+                        word(1,3,{10,90,23,20},"21")},{70,130});
+        p.words[0].layoutBlock=p.words[1].layoutBlock=true;
+        QImage image(70,130,QImage::Format_Grayscale8);
+        image.fill(Qt::white);
+        QPainter painter(&image);
+        for (int y : {10,50,90}) {
+            painter.fillRect(10,y,15,16,Qt::black);
+            painter.fillRect(27,y+10,6,10,Qt::black);
+        }
+        painter.end();
+        processing::refinePageSymbols(p,image);
+        QCOMPARE(p.words[2].htmlText(),"21");
+        p.words[1].confidence=20;
+        processing::refinePageSymbols(p,image);
+        QCOMPARE(p.words[2].htmlText(),"x<sub>1</sub>");
+    }
+
     void pagePowersRequireMatchingInk()
     {
         auto p = reading({word(1,1,{10,10,64,24},"\\(S^{1}\\times{\\cal D}^{2}\\)"),

@@ -54,7 +54,7 @@ struct Pair {
     bool dotted;
 };
 
-QVector<Pair> loweredPairs(const QImage &gray, QRect bounds)
+QVector<Pair> loweredPairs(const QImage &gray, QRect bounds, bool includeShortBases = false)
 {
     if (!gray.rect().contains(bounds) || bounds.height()<9 || bounds.height()>300 ||
         bounds.width()>4096) return {};
@@ -64,17 +64,24 @@ QVector<Pair> loweredPairs(const QImage &gray, QRect bounds)
     QVector<Pair> result;
     for (QRect base : parts) {
         const double h = base.height();
-        if (h<9 || h<.35*bounds.height() || base.width()<.34*h || base.width()>1.55*h) continue;
+        if (h<(includeShortBases ? 8 : 9) || h<(includeShortBases ? .28 : .35)*bounds.height() ||
+            base.width()<.34*h || base.width()>1.55*h) continue;
+        if (includeShortBases && !result.isEmpty() && result.last().stem==base) continue;
         for (QRect index : parts) {
             const int gap = index.left()-base.right()-1;
             if (gap>.31*h) break;
             const double shift = (index.bottom()-base.bottom())/h;
-            if (gap<-.20*h || shift<.10 || shift>.54 || index.height()<.32*h || index.height()>.82*h ||
-                index.width()<.15*h || index.width()>.9*h || index.top()<base.top()+.35*h ||
-                index.center().y()<base.center().y()+.2*h) continue;
+            // A numeral beside an italic lowercase body can be as tall as
+            // the body itself. Only allow this when verifying both shapes.
+            if (gap<-.20*h || shift<.10 || shift>.54 || index.height()<.32*h ||
+                index.height()>(includeShortBases ? 1.12 : .82)*h ||
+                index.width()<.15*h || index.width()>(includeShortBases ? 1.25 : .9)*h ||
+                index.top()<base.top()+(includeShortBases ? .15 : .35)*h ||
+                index.center().y()<base.center().y()+(includeShortBases ? .13 : .2)*h) continue;
+            if (includeShortBases && index.top()>=base.top()+.68*h && index.width()<=.32*h) continue;
             const auto stem = index;
             bool dotted = false;
-            if (index.height()<=.55*h && index.width()<=.45*h) {
+            if (index.height()<=(includeShortBases ? .78 : .55)*h && index.width()<=.45*h) {
                 for (QRect dot : parts) {
                     if (dot.width()>.22*h || dot.height()>.21*h || dot.bottom()>=index.top()-1 ||
                         index.top()-dot.bottom()>.32*h || dot.center().x()<index.left() ||
@@ -366,6 +373,319 @@ void refineIndices(const QImage &gray, OcrWord &word, const Examples &examples, 
     }
 }
 
+using Example = BookSubscripts::Example;
+
+Example example(const QImage &gray, const Pair &pair, const OcrWord &word,
+                int page, QChar base = {}, QChar index = {})
+{
+    const auto shape = sample(gray,pair);
+    return {base,index,shape.base,shape.index,pair.base.size(),pair.index.size(),
+            shape.shift,page,word.fontFamily,word.bold,word.italic,word.reviewed || word.confidence>=80,false};
+}
+
+// Never transfer labels on the strength of the text alone. Check font metadata
+// where available and compare the actual size and shape of each printed glyph.
+bool compatible(const Example &a, const Example &b)
+{
+    const double scale = double(a.bodySize.height())/b.bodySize.height();
+    return a.italic==b.italic && a.bold==b.bold &&
+        (a.family.isEmpty() || b.family.isEmpty() || a.family==b.family) &&
+        scale>=.78 && scale<=1.28 && std::abs(a.shift-b.shift)<=.16 &&
+        std::abs(a.bodySize.width()-scale*b.bodySize.width())<=.32*a.bodySize.width()+1;
+}
+
+void collectExamples(BookSubscripts &book, const QImage &gray, const OcrWord &word, int page)
+{
+    if (!word.layoutBlock && word.latexText.isEmpty()) {
+        // Only a human-confirmed transcription can seed the dictionary
+        // from plain text. Machine-repaired words must not teach later pages.
+        if (!word.reviewed || word.scripts.size()!=1 || word.text.size()!=2 ||
+            !word.text[0].isLetter() || !word.text[1].isLetterOrNumber()) return;
+        const auto &s=word.scripts.first();
+        if (s.position!=ScriptPosition::Subscript || s.start!=1 || s.length!=1) return;
+        const auto pairs=loweredPairs(gray,word.bounds,true);
+        if (pairs.size()==1 && s.imageBox(word.bounds).contains(pairs[0].index.center()))
+            book.examples.append(example(gray,pairs[0],word,page,word.text[0],word.text[1]));
+        return;
+    }
+    if (!word.reviewed && word.confidence>=0 && word.confidence<65) return;
+    auto source=core::formulaSourceText(word);
+    if (!source.contains('_') || source.size()>1024 || source.contains("\\frac") ||
+        source.contains("\\\\") || source.contains('\n') || source.contains("\\begin")) return;
+    const auto pairs=loweredPairs(gray,word.bounds,true);
+    if (pairs.isEmpty()) return;
+    static const QRegularExpression accent(R"(\{?\\(?:hat|bar|tilde)\{(\p{L})\}\}?)");
+    static const QRegularExpression operand(
+        R"((?<![\\a-zA-Z])(\\[a-zA-Z]+|\p{L})\s*_\s*(?:\{\s*(\\[a-zA-Z]+|[\p{L}\d])\s*\}|([\p{L}\d])))");
+    source.replace(accent," \\1");
+    source.replace("\\cdot\\cdot\\cdot","…").replace("\\ldots","…").replace("\\cdots","…").replace("...","…");
+    auto matches=operand.globalMatch(source);
+    QVector<Example> aligned;
+    QVector<QString> separators;
+    int previous=0;
+    while (matches.hasNext() && aligned.size()<pairs.size()) {
+        const auto m=matches.next();
+        auto between=source.mid(previous,m.capturedStart()-previous);
+        if (between.contains('_')) break;
+        const auto base=core::unicodeMath(m.captured(1));
+        const auto index=core::unicodeMath(m.captured(2)+m.captured(3));
+        if (!base || base->size()!=1 || !base->front().isLetter() ||
+            !index || index->size()!=1 || !index->front().isLetterOrNumber()) break;
+        if (pairs[aligned.size()].dotted && index->front().isDigit()) break;
+        separators.append(between.remove(' '));
+        aligned.append(example(gray,pairs[aligned.size()],word,page,base->front(),index->front()));
+        previous=m.capturedEnd();
+        aligned.last().hasArgument=source.mid(previous).trimmed().startsWith('(');
+    }
+    // A list at the start of a longer formula is independently identifiable
+    // by its repeated letter and the wider space occupied by the ellipsis.
+    for (int i=1; i<aligned.size(); ++i) {
+        if (separators[i]!=",…," || aligned[i-1].base!=aligned[i].base ||
+            pairs[i].base.left()-pairs[i-1].index.right()<pairs[i].base.height()*1.5) continue;
+        int first=i-1;
+        if (first>0 && separators[first]=="," && aligned[first-1].base==aligned[i].base) {
+            if (pairs[first].base.left()-pairs[first-1].index.right()>pairs[first].base.height()*2) continue;
+            --first;
+        }
+        const auto series=aligned.mid(first,i-first+1);
+        if (std::ranges::any_of(series,[&](const auto &s){
+                return difference(series.first().body,s.body)>60;
+            })) continue;
+        book.sequences.append(series);
+        if (aligned.size()!=source.count('_') || aligned.size()!=pairs.size()) book.examples+=series;
+    }
+    if (aligned.size()==source.count('_') && aligned.size()==pairs.size()) book.examples+=aligned;
+}
+
+bool editable(const OcrWord &word)
+{
+    return !word.reviewed && !word.layoutBlock && !word.geometryInferred && word.text==word.originalText &&
+        word.latexText.isEmpty() && word.alternative.text.isEmpty() && !word.text.isEmpty() &&
+        word.text.size()<=48 && !word.bounds.isEmpty() && core::mathTextSpans(word.text).isEmpty() &&
+        std::ranges::all_of(word.scripts,[](const auto &s){
+            return s.position==ScriptPosition::Subscript && s.length==1;
+        });
+}
+
+// Each slot belongs to one OCR word, even if a list wraps onto a new line.
+// Repair from right to left to preserve offsets for missing characters.
+struct Slot {
+    int word, start, length;
+    Pair ink;
+};
+
+void replaceSlot(OcrWord &word, const Slot &slot, QChar base, QChar index)
+{
+    const auto bounds=word.bounds | slot.ink.base | slot.ink.index;
+    if (bounds!=word.bounds) {
+        for (auto &s : word.scripts) {
+            const auto b=s.imageBox(word.bounds).translated(-bounds.topLeft());
+            s.relativeBox={b.x()/bounds.width(),b.y()/bounds.height(),b.width()/bounds.width(),b.height()/bounds.height()};
+        }
+        word.bounds=bounds;
+        if (!word.sourceBoxes.isEmpty()) word.sourceBoxes={bounds};
+    }
+    word.text[slot.start]=base;
+    applyIndex(word,slot.start+1,index,slot.ink.index,slot.length==1);
+}
+
+bool indexSizeMatches(const Example &a, const Example &b)
+{
+    return std::abs(a.markSize.width()-b.markSize.width())<=.26*b.markSize.width()+1 &&
+        std::abs(a.markSize.height()-b.markSize.height())<=.23*b.markSize.height()+1;
+}
+
+// Rate the letter and the index separately. For example, a printed Delta
+// learned with a numeric subscript can disambiguate Delta with a letter too.
+void matchPair(OcrWord &word, const QImage &gray, const BookSubscripts &book, int page,
+               const Pair &p, int pos, int length)
+{
+    const QChar native=word.text[pos];
+    const QChar tail=length==2 ? word.text[pos+1] : QChar{};
+    const bool known=tail.isLetterOrNumber() && std::ranges::any_of(word.scripts,
+        [&](const auto &s){return s.start==pos+1 && s.imageBox(word.bounds).contains(p.index.center());});
+    if (std::ranges::any_of(word.scripts,[&](const auto &s){return s.start==pos;})) return;
+    const auto target=example(gray,p,word,page);
+    QHash<QChar,double> bases, indices;
+    QSet<QChar> corroborated;
+    for (const auto &ref : book.examples) {
+        if (!compatible(target,ref)) continue;
+        const double penalty=page==ref.page ? 0 : 5;
+        const double body=difference(target.body,ref.body)+penalty;
+        if (body<46) {
+            if (ref.confirmed || bases.contains(ref.base) ||
+                (ref.hasArgument && word.text.mid(pos+length).startsWith('(')))
+                corroborated.insert(ref.base);
+            bases[ref.base]=std::min(body,bases.value(ref.base,100.));
+        }
+        if (!indexSizeMatches(target,ref) || (p.dotted && ref.index.isDigit())) continue;
+        // A very strong match for the small glyph may come from a different
+        // variable. Keep the two votes independent in that case.
+        const double mark=difference(target.mark,ref.mark);
+        if (body>55 && mark>25) continue;
+        const double score=mark+penalty+.22*body+55*std::abs(target.shift-ref.shift);
+        if (score<57) indices[ref.index]=std::min(score,indices.value(ref.index,100.));
+    }
+    const auto best=[](const QHash<QChar,double> &scores) -> QChar {
+        if (scores.isEmpty()) return {};
+        const auto winner=std::min_element(scores.cbegin(),scores.cend());
+        for (auto it=scores.cbegin(); it!=scores.cend(); ++it)
+            if (it!=winner && it.value()<winner.value()+8) return {};
+        return winner.key();
+    };
+    const auto base=best(bases);
+    if (base.isNull()) return;
+    auto index=best(indices);
+    if (index.isNull() && known && base!=native && bases.value(base)<35 && indices.isEmpty()) index=tail;
+    if (index.isNull()) return;
+    if (tail.isDigit() && index!=tail) return;
+    if (known && tail!=index && !QStringLiteral("lIoO").contains(tail)) return;
+    // A single uncertain formula label must not propagate a wrong base
+    // over a complete, confident native reading elsewhere in the book.
+    if (known && native.isLetter() && native!=base && word.confidence>=65 && !corroborated.contains(base)) return;
+    if (native!=base && native.isLetter() && native.script()==base.script() &&
+        (word.confidence>=80 || bases.value(base)>33)) return;
+    replaceSlot(word,{0,pos,length,p},base,index);
+}
+
+void matchOperand(OcrWord &word, const QImage &gray, const BookSubscripts &book, int page)
+{
+    static const QRegularExpression operand(
+        R"(^(?:rank|[A-Z]{1,2}|[\[(])??([\p{L}\d£&$][\p{L}\d,;]?)(?:\([^)]{0,6}\)|[)\]])?[.,;:]?$)");
+    const auto m=operand.match(word.text);
+    if (m.hasMatch() && word.scripts.size()<=1) {
+        const int pos=m.capturedStart(1);
+        if (!word.scripts.isEmpty() && (m.capturedLength(1)!=2 || word.scripts[0].start!=pos+1)) return;
+        const auto pairs=loweredPairs(gray,word.bounds,true);
+        if (pairs.size()!=1) return;
+        const auto &p=pairs[0];
+        if ((!pos && p.base.left()-word.bounds.left()>.25*p.base.height()) ||
+            (pos && p.base.left()-word.bounds.left()<.15*word.bounds.width())) return;
+        matchPair(word,gray,book,page,p,pos,m.capturedLength(1));
+        return;
+    }
+    // Products such as D0(H1)D0(H2) may be a single OCR word. Require
+    // one ordered pair per printed operand before editing any of them.
+    static const QRegularExpression product(R"(^(?:\p{L}[\p{L}\d]\(\p{L}[\p{L}\d]\)){2,}[.,;:]?$)");
+    if (!product.match(word.text).hasMatch()) return;
+    const auto pairs=loweredPairs(gray,word.bounds,true);
+    if (pairs.size()!=word.text.size()/6*2) return;
+    for (int i=0; i<pairs.size(); ++i)
+        matchPair(word,gray,book,page,pairs[i],3*i,2);
+}
+
+// The list can be split across native tokens, or the whole list may be
+// one token. Match its punctuation and require ink for every operand.
+bool matchSequence(core::OcrPage &page, int first, int last, const QImage &gray,
+                   const BookSubscripts &book)
+{
+    QString text;
+    QVector<int> offsets;
+    for (int i=first; i<=last; ++i) {
+        offsets.append(text.size());
+        text+=page.words[i].text;
+    }
+    static const QRegularExpression list(
+        R"(^[<(\[]?([\p{L}\d£&$]{1,2}),(?:([\p{L}\d£&$]{1,2}),)?(?:\.{3}|…|-{3}),([\p{L}\d£&$]{1,2})[>)\]]?[.,;-]?$)");
+    const auto match=list.match(text);
+    if (!match.hasMatch()) return false;
+    QVector<Slot> slotsFound;
+    QVector<Example> targets;
+    for (int i=first; i<=last; ++i) {
+        const auto &word=page.words[i];
+        if (word.sourceBoxes.size()>1) return false;
+        auto area=word.bounds;
+        // A clipped OCR box may cover only the dots and the feet of
+        // nearby letters. Recover their tops without borrowing another row.
+        if (word.text.contains("...") && area.width()>6*area.height()) {
+            const int pad=std::min(48,area.height()*2);
+            const auto extra=QRect(area.x(),area.y()-pad,area.width(),pad);
+            if (std::ranges::none_of(page.words,[&](const auto &w){return extra.intersects(w.bounds);}))
+                area |= extra & gray.rect();
+        }
+        const auto pairs=loweredPairs(gray,area,true);
+        int k=0;
+        for (int j=1; j<=3; ++j) {
+            const int start=match.capturedStart(j)-offsets[i-first];
+            if (start<0 || start>=word.text.size()) continue;
+            const int length=match.capturedLength(j);
+            if (start+length>word.text.size() || k>=pairs.size()) return false;
+            slotsFound.append({i,start,length,pairs[k]});
+            targets.append(example(gray,pairs[k++],word,page.number));
+        }
+        if (k!=pairs.size()) return false;
+        for (const auto &s : word.scripts)
+            if (std::ranges::none_of(slotsFound,[&](const auto &slot){
+                return slot.word==i && slot.length==2 && slot.start+1==s.start;
+            })) return false;
+    }
+    if (targets.size()<2) return false;
+    QString winning;
+    for (const auto &series : book.sequences) {
+        if (series.size()!=targets.size()) continue;
+        QString label;
+        double total=0;
+        for (int j=0; j<targets.size(); ++j) {
+            const auto &target=targets[j], &ref=series[j];
+            const auto &slot=slotsFound[j];
+            const auto &raw=page.words[slot.word].text;
+            if (slot.length==2 && raw[slot.start+1].isDigit() && raw[slot.start+1]!=ref.index) break;
+            if (!compatible(target,ref) || !indexSizeMatches(target,ref)) break;
+            const auto body=difference(target.body,ref.body), mark=difference(target.mark,ref.mark);
+            if (body>70 || mark>72) break;
+            total+=body+mark;
+            label+=ref.index;
+        }
+        if (label.size()!=targets.size() || total>92*targets.size()) continue;
+        label.prepend(series.front().base);
+        if (!winning.isEmpty() && winning!=label) return false;
+        winning=label;
+    }
+    if (winning.isEmpty()) return false;
+    for (int i=slotsFound.size()-1; i>=0; --i) {
+        const auto &slot=slotsFound[i];
+        replaceSlot(page.words[slot.word],slot,winning.front(),winning[i+1]);
+    }
+    return true;
+}
+
+void refineSubscripts(core::OcrPage &page, const QImage &gray, BookSubscripts &book, std::stop_token stop)
+{
+    book.examples.removeIf([&](const auto &s){return s.page==page.number;});
+    book.sequences.removeIf([&](const auto &s){return s.first().page==page.number;});
+    for (const auto &word : std::as_const(page.words)) {
+        if (stop.stop_requested()) return;
+        collectExamples(book,gray,word,page.number);
+    }
+    // Bound the in-memory dictionary even for a book with hundreds of pages.
+    if (book.examples.size()>512) book.examples.remove(0,book.examples.size()-512);
+    if (book.sequences.size()>64) book.sequences.remove(0,book.sequences.size()-64);
+    if (book.examples.isEmpty()) return;
+    bool matchedList=false;
+    for (int i=0; i<page.words.size(); ++i) {
+        if (stop.stop_requested()) return;
+        auto &word=page.words[i];
+        if (!editable(word)) continue;
+        bool matched=false;
+        if (!book.sequences.isEmpty()) {
+            for (int j=i; j<page.words.size() && j<i+4; ++j) {
+                const auto &next=page.words[j];
+                if (!editable(next) || word.block!=next.block || word.paragraph!=next.paragraph ||
+                    next.line<word.line || next.line>word.line+1) break;
+                if (matchSequence(page,i,j,gray,book)) {
+                    i=j;
+                    matchedList=true;
+                    matched=true;
+                    break;
+                }
+                if (!next.text.endsWith(',')) break;
+            }
+        }
+        if (!matched) matchOperand(word,gray,book,page.number);
+    }
+    if (matchedList) page.rebuildHierarchy();
+}
+
 // A raised minus and its digit are sometimes split into a baseline tilde
 // and a superscript. Require a horizontal stroke at the digit's midline.
 void refineNegativePower(const QImage &gray, OcrWord &word, const QSet<QChar> &inverseBases)
@@ -426,10 +746,13 @@ bool keepNativePower(const QImage &gray, const OcrWord &word, const OcrWord &for
         !reading.mid(2).contains(word.text[1]);
 }
 
-void refinePageSymbols(core::OcrPage &page, const QImage &image, std::stop_token stop)
+void refinePageSymbols(core::OcrPage &page, const QImage &image, std::stop_token stop, BookSubscripts *book)
 {
     if (page.words.isEmpty() || image.isNull()) return;
     const auto gray = image.convertToFormat(QImage::Format_Grayscale8);
+
+    BookSubscripts local;
+    refineSubscripts(page,gray,book ? *book : local,stop);
     Examples examples;
     Examples powers;
     QVector<QImage> stems;

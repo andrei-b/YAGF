@@ -457,6 +457,50 @@ private slots:
         QVERIFY(p.words[0].layoutBlock);
     }
 
+    void documentProcessorResetsSubscriptsOnSourceChange()
+    {
+        const QString path=temporary.filePath("indexed-letter.png");
+        auto source=page({word("\\pi_{1}",10)});
+        source.words[0].layoutBlock=true;
+        source.words[0].bounds={10,10,23,20};
+        source.regions[0].type="equation";
+        source.rebuildHierarchy();
+        QImage scan(source.width,source.height,QImage::Format_RGB32);
+        scan.fill(Qt::white);
+        QPainter painter(&scan);
+        painter.fillRect(10,10,15,16,Qt::black);
+        painter.fillRect(27,20,6,10,Qt::black);
+        painter.end();
+        QVERIFY(scan.save(path));
+
+        processing::DocumentProcessor processor;
+        QStringList results;
+        connect(&processor,&processing::DocumentProcessor::recognized,this,
+            [&](const core::OcrPage &p){if (p.words.size()==1) results.append(p.words.first().htmlText());});
+        QSignalSpy failed(&processor,&processing::DocumentProcessor::failed);
+        processor.setEngine(std::make_unique<FixtureTextEngine>(source,"fixture"));
+        processor.recognize(path,"eng",1);
+        QTRY_VERIFY_WITH_TIMEOUT(!processor.isBusy(),5000);
+        QVERIFY(failed.isEmpty());
+
+        auto target=page({word("7",10)});
+        target.number=2;
+        target.words[0].bounds=source.words[0].bounds;
+        target.rebuildHierarchy();
+        processor.setEngine(std::make_unique<FixtureTextEngine>(target,"fixture"));
+        processor.recognize(path,"eng",2);
+        QTRY_VERIFY_WITH_TIMEOUT(!processor.isBusy(),5000);
+        QVERIFY(failed.isEmpty());
+        QCOMPARE(results.size(),2);
+        QCOMPARE(results.last(),"π<sub>1</sub>");
+        processor.resetSource();
+        processor.recognize(path,"eng",2);
+        QTRY_VERIFY_WITH_TIMEOUT(!processor.isBusy(),5000);
+        QVERIFY(failed.isEmpty());
+        QCOMPARE(results.size(),3);
+        QCOMPARE(results.last(),"7");
+    }
+
     void recognitionPipelineRetriesAndRawModeBypasses()
     {
         const auto raw = page({word("русский", 10), word("абвгджзщщ", 70)});

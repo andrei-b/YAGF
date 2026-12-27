@@ -12,6 +12,7 @@
 
 #include "preprocesssettings.h"
 #include "bookvocabulary.h"
+#include "pagesymbols.h"
 #include "iocrengine.h"
 #include "parallelocr.h"
 #include "aipagelayout.h"
@@ -101,10 +102,12 @@ private:
         QRect region;
         QString blockId;
         QVector<core::ImageRegion> selected;
+        std::optional<BookSubscripts> subscripts;
     };
 
     const core::OcrDocument *book; // Read only on the owning thread, before starting an OCR job.
     core::BookVocabulary batchVocabulary;
+    BookSubscripts bookSubscripts;
     QString vocabularyLanguage;
     int nextEvidencePage = 1;
     QProcess process;

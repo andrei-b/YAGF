@@ -125,6 +125,7 @@ DocumentProcessor::DocumentProcessor(QObject *parent, const core::OcrDocument *s
             }
             return;
         }
+        if (result.subscripts) bookSubscripts = std::move(*result.subscripts);
         if (!result.warnings.isEmpty())
             emit specialistWarning(tr("Page %1, specialist OCR: %2").arg(result.outcome->number)
                                    .arg(result.warnings.join(QStringLiteral(" / "))));
@@ -316,6 +317,7 @@ void DocumentProcessor::openDocument(const QString &path)
 
 void DocumentProcessor::resetSource()
 {
+    bookSubscripts = {};
     batchVocabulary = {};
     nextEvidencePage = 1;
     thumbnailCount = 0;
@@ -526,7 +528,7 @@ void DocumentProcessor::startOcrImage(const QString &path, const QImage &image,
     const bool deskewLayout = splitOnly || automaticLayout || (smart && automatic && region.isEmpty() && selected.isEmpty());
     const auto layoutBase = deskewLayout && savedPage ? *savedPage : core::OcrPage{};
     const auto rawPath = pagedSource ? pageFile(options.pageNumber) : sourcePath;
-    ocrWatcher.setFuture(QtConcurrent::run([this, path, image, options, region, token, formulaRegions, pagedSource, jobDpi, savedImageSize, savedDpi, batch, blocks, smart, automatic, localText, splitOnly, selected, rawOutput, symbolRules, unicodeFormulas, layoutService, automaticLayout, deferredCompanion, parallelFormulas, savedCoordinates, preprocessing, sourcePath, rawPath, layoutBase, deskewLayout, tableService]() mutable {
+    ocrWatcher.setFuture(QtConcurrent::run([this, path, image, options, region, token, formulaRegions, pagedSource, jobDpi, savedImageSize, savedDpi, batch, blocks, smart, automatic, localText, splitOnly, selected, rawOutput, symbolRules, unicodeFormulas, layoutService, automaticLayout, deferredCompanion, parallelFormulas, savedCoordinates, preprocessing, sourcePath, rawPath, layoutBase, deskewLayout, tableService, subscripts=bookSubscripts]() mutable {
         const auto startedUtc=QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs);
         QElapsedTimer elapsed;elapsed.start();QImage auditInput;core::OcrPage auditPage;
         auto perform=[&]() -> OcrJobResult {
@@ -653,7 +655,7 @@ void DocumentProcessor::startOcrImage(const QString &path, const QImage &image,
             result.outcome = recognizeSmartBlocks(input, options, local, splitOnly, token,
                 selected.isEmpty(), nullptr, &result.warnings,
                 (automatic || !localText) && engine->id()!="rapid-latex-ocr" ? engine.get() : nullptr,
-                formulaRecognizer.get(), automatic, parallelFormulas);
+                formulaRecognizer.get(), automatic, parallelFormulas, &subscripts);
         } else if (rawOutput && !selected.isEmpty()) {
             core::OcrPage merged;
             merged.id = QStringLiteral("page-%1").arg(options.pageNumber);
@@ -763,7 +765,8 @@ void DocumentProcessor::startOcrImage(const QString &path, const QImage &image,
                 if (token.stop_requested()) result.outcome = std::unexpected(OcrError{{}, true});
             }
             if (result.outcome && !tableService && !rawOutput && !splitOnly) {
-                if (!smart) refinePageSymbols(page,input,token);
+                if (!smart) refinePageSymbols(page,input,token,&subscripts);
+                if (region.isEmpty() && selected.isEmpty()) result.subscripts=std::move(subscripts);
                 auto retries = collectSpellingFormulaReadings(page, input, token,options.progress,formulaRecognizer.get(),options);
                 if (!retries) result.outcome = std::unexpected(retries.error());
                 else result.warnings += *retries;
