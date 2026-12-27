@@ -9,6 +9,7 @@
 #include "tesseractengine.h"
 #include "mathocrengine.h"
 #include "spellingformulas.h"
+#include "pagesymbols.h"
 #include "smartblocks.h"
 #include "nestedformula.h"
 #include "symbolshape.h"
@@ -762,6 +763,7 @@ void DocumentProcessor::startOcrImage(const QString &path, const QImage &image,
                 if (token.stop_requested()) result.outcome = std::unexpected(OcrError{{}, true});
             }
             if (result.outcome && !tableService && !rawOutput && !splitOnly) {
+                if (!smart) refinePageSymbols(page,input,token);
                 auto retries = collectSpellingFormulaReadings(page, input, token,options.progress,formulaRecognizer.get(),options);
                 if (!retries) result.outcome = std::unexpected(retries.error());
                 else result.warnings += *retries;

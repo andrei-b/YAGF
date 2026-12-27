@@ -6,6 +6,7 @@
 #include "recognitionrecorder.h"
 #include "formulagrowth.h"
 #include "inlinesymbols.h"
+#include "pagesymbols.h"
 #include "compactassignment.h"
 #include "mathocrengine.h"
 #include "tesseractengine.h"
@@ -1592,8 +1593,9 @@ std::expected<core::OcrPage, OcrError> recognizeSmartBlocks(const QImage &image,
         result->imageRegions = std::move(outlines);
     }
     if (result && splitOnly) refineLineShapes(image,result->imageRegions,stop);
-    if (result && refine) {
-        refineInlineSymbols(*result,image,formulaProvider,options,stop,warnings,savedRegions);
+    if (result && !splitOnly && options.refineInlineScripts) {
+        if (refine) refineInlineSymbols(*result,image,formulaProvider,options,stop,warnings,savedRegions);
+        refinePageSymbols(*result,image,stop);
         if (stop.stop_requested()) return std::unexpected(OcrError{{},true});
     }
     return result;

@@ -2,6 +2,7 @@
 #include "compactassignment.h"
 #include "formulatext.h"
 #include "inlinesymbols.h"
+#include "pagesymbols.h"
 #include "mathocrengine.h"
 #include "tesseractengine.h"
 #include "spellchecker.h"
@@ -19,9 +20,9 @@ bool mathematicalReading(const QString &text)
     // A model can transcribe prose as \\text{...}; that is not a formula.
     static const QRegularExpression prose(QStringLiteral("\\\\(?:text|textrm|textsf|textbf|textit|mbox)\\s*\\{[^{}]*\\}"));
     static const QRegularExpression structure(QStringLiteral(
-        "[=+*/^_<>×÷±∓∑∏∫√≤≥≠≈≡∞∂∇²³₀-₉−⊂⊆∈∉∪∩→⇒∀∃]|"
+        "[=+*/^_<>×÷±∓∑∏∫√≤≥≠≈≅≡∞∂∇²³₀-₉−⊂⊆∈∉∪∩→⇒∀∃]|"
         "\\\\(?:hat|widehat|tilde|bar|vec|dot|overline|subset|subseteq|in|cup|cap|to|rightarrow|"
-        "frac|dfrac|tfrac|sqrt|sum|prod|int|lim|sin|cos|tan|log|ln|exp|alpha|beta|gamma|delta|theta|lambda|mu|pi|sigma|omega)\\b"));
+        "cong|equiv|approx|frac|dfrac|tfrac|sqrt|sum|prod|int|lim|sin|cos|tan|log|ln|exp|alpha|beta|gamma|delta|theta|lambda|mu|pi|sigma|omega)\\b"));
     QString math = text;
     math.remove(prose);
     return math.contains(structure);
@@ -97,13 +98,14 @@ QVector<SpellingCandidate> spellingCandidates(const core::OcrPage &page, const Q
             checker.setLanguages({language});
             for (const auto &token : spelling.tokens[i]) miss |= checker.isMisspelled(token);
         }
-        if (!miss && !assignments.contains(i)) continue;
+        const bool suspect = suspiciousRelation(page,i);
+        if (!miss && !assignments.contains(i) && !suspect) continue;
         if (gray.isNull()) gray = image.convertToFormat(QImage::Format_Grayscale8);
         const auto symbol = measureLineSymbol(gray,page.words,i);
         QRect ink = symbol.accent;
         for (QRect part : symbol.run) ink |= part;
         if (!ink.isEmpty()) ink |= symbol.base;
-        result.append({i,language,miss,assignments.contains(i),mathematicalReading(word.text),ink});
+        result.append({i,language,miss,assignments.contains(i),suspect || mathematicalReading(word.text),ink});
     }
     return result;
 }

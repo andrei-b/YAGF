@@ -1,5 +1,6 @@
 #include "smartblocks.h"
 #include "inlinesymbols.h"
+#include "pagesymbols.h"
 #include "nestedformula.h"
 #include "overlapreading.h"
 #include "recognitionrecorder.h"
@@ -131,6 +132,109 @@ class SmartBlocksTests : public QObject {
     }
 
 private slots:
+    void pageExamplesSeparateIndicesAndRecoverMissingCharacters()
+    {
+        auto p = reading({word(1,1,{10,10,75,25},"\\(H_{1}(E_{\\gamma})\\)"),
+                          word(1,2,{10,50,75,25},"Hi(E7)"),
+                          word(1,3,{10,90,75,25},"H(EY)"),
+                          word(1,4,{10,130,75,25},"H0(Ey)"),
+                          word(1,5,{10,170,75,25},"Hi(E7)")},{100,220});
+        p.words[0].layoutBlock = true;
+        p.words[4].reviewed = true;
+        QImage image(100,220,QImage::Format_Grayscale8);
+        image.fill(Qt::white);
+        QPainter ink(&image);
+        for (int y : {10,50,90,130,170}) {
+            ink.fillRect(10,y,17,20,Qt::black);
+            ink.fillRect(29,y+11,6,13,Qt::black);
+            ink.fillRect(38,y,5,25,Qt::black);
+            ink.fillRect(47,y,16,20,Qt::black);
+            ink.fillRect(65,y+14,11,11,Qt::black);
+            ink.fillRect(80,y,5,25,Qt::black);
+        }
+        ink.end();
+        const auto before = p.words;
+        processing::refinePageSymbols(p,image);
+        QCOMPARE(p.words[0].text,before[0].text);
+        QCOMPARE(p.words[1].htmlText(),"H<sub>1</sub>(E<sub>γ</sub>)");
+        QCOMPARE(p.words[2].htmlText(),p.words[1].htmlText());
+        QCOMPARE(p.words[2].scripts.last().start,4);
+        QCOMPARE(p.words[2].scripts.last().imageBox(p.words[2].bounds).toRect(),QRect(65,104,11,11));
+        QCOMPARE(p.words[3].htmlText(),"H0(E<sub>γ</sub>)");
+        QCOMPARE(p.words[4].htmlText(),"Hi(E7)");
+        processing::refinePageSymbols(p,image);
+        QCOMPARE(p.words[2].scripts.size(),2);
+        QCOMPARE(p.words[2].sourceWordIds,before[2].sourceWordIds);
+
+        p.words = before;
+        p.words[0].text = p.words[0].originalText = "\\(H_1(E_{\\gamma})+H_i\\)";
+        processing::refinePageSymbols(p,image);
+        QCOMPARE(p.words[1].htmlText(),"Hi(E7)");
+    }
+
+    void distinguishDottedIndicesFromDigitsAndBaselineLetters()
+    {
+        auto p = reading({word(1,1,{10,10,25,24},"\\(H_1\\)"),
+                          word(1,2,{10,50,25,24},"Ki"),
+                          word(1,3,{10,90,25,24},"H,"),
+                          word(1,4,{10,130,25,20},"Hi")},{60,175});
+        p.words[0].layoutBlock = true;
+        p.words[1].scripts = {{1,1,{.76,.46,.24,.54},core::ScriptPosition::Subscript}};
+        auto image = scan(p);
+        image.fill(Qt::white);
+        QPainter ink(&image);
+        for (int y : {10,50,90,130}) {
+            ink.fillRect(10,y,17,20,Qt::black);
+            if (y==10) ink.fillRect(29,y+11,6,13,Qt::black);
+            else {
+                const int bottom = y==130 ? y+20 : y+24;
+                ink.fillRect(29,bottom-9,6,9,Qt::black);
+                ink.fillRect(31,bottom-13,3,2,Qt::black);
+            }
+        }
+        ink.end();
+        processing::refinePageSymbols(p,image);
+        QCOMPARE(p.words[2].htmlText(),"H<sub>i</sub>");
+        QCOMPARE(p.words[3].htmlText(),"Hi");
+    }
+
+    void currencyRequiresMathematicalNeighborsAndRelationInk()
+    {
+        auto p = reading({word(1,1,{4,10,42,18},"H1(E)"),word(1,1,{50,12,15,13},"¥"),
+                          word(1,1,{72,10,42,18},"H1(L)")},{120,40});
+        auto image = scan(p);
+        QVERIFY(processing::suspiciousRelation(p,1));
+        processing::refinePageSymbols(p,image);
+        QCOMPARE(p.words[1].text,"¥");
+        QPainter painter(&image);
+        painter.fillRect(p.words[1].bounds,Qt::white);
+        for (auto bar : {QRect(50,12,15,5),QRect(50,19,15,2),QRect(50,23,15,2)})
+            painter.fillRect(bar,Qt::black);
+        painter.end();
+        processing::refinePageSymbols(p,image);
+        QCOMPARE(p.words[1].text,"≅");
+        p.words[1].text = p.words[1].originalText = "$";
+        p.words[2].text = p.words[2].originalText = "100";
+        QVERIFY(!processing::suspiciousRelation(p,1));
+        processing::refinePageSymbols(p,image);
+        QCOMPARE(p.words[1].text,"$");
+    }
+
+    void negativePowerNeedsAnElevatedBar()
+    {
+        auto p = reading({word(1,1,{10,10,30,25},"p~1")},{80,50});
+        p.words[0].scripts = {{2,1,{.8,0,.2,.4},core::ScriptPosition::Superscript}};
+        auto image = scan(p);
+        processing::refinePageSymbols(p,image);
+        QCOMPARE(p.words[0].htmlText(),"p~<sup>1</sup>");
+        QPainter painter(&image);
+        painter.fillRect(14,10,20,10,Qt::white);
+        painter.fillRect(21,14,10,2,Qt::black);
+        painter.end();
+        processing::refinePageSymbols(p,image);
+        QCOMPARE(p.words[0].htmlText(),"p<sup>−1</sup>");
+    }
+
     void geometryChecksBeforeReplacingNativeText()
     {
         auto raw = reading({word(1,1,{4,20,36,20},"Before"), word(1,1,{50,20,61,24},"P2;-1"),

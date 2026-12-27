@@ -327,6 +327,16 @@ private slots:
         QVERIFY(p.words[0].alternative.text.isEmpty());
     }
 
+    void mathContextRetriesAnUnrecognizedCurrencySign()
+    {
+        auto p = page({word("H1(E)",10),word("$",55),word("H1(L)",100)},"eng");
+        response("\\cong");
+        QVERIFY(processing::collectSpellingFormulaReadings(p,image(p),{}));
+        QCOMPARE(crops().size(),1);
+        QCOMPARE(p.words[1].alternative.text,"\\cong");
+        QCOMPARE(p.words[1].text,"$");
+    }
+
     void shortAssignmentsBypassDictionaryIdentifierExclusions()
     {
         response("p_{3}=2,");
