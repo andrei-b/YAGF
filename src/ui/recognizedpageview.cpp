@@ -94,8 +94,10 @@ struct PageWriter {
         cursor.setBlockFormat(block);
         bool afterDisplay = false;
         for (qsizetype i = 0; i < p.lines.size(); ++i) {
-            if (p.equation) {
-                if (i) cursor.insertBlock(block);
+            if (p.equation && i) cursor.insertBlock(block);
+            if (p.equation && std::ranges::none_of(p.lines[i], [](const auto *w) {
+                    return !w->inlineScripts().empty();
+                })) {
                 QStringList parts;
                 for (const auto *word : p.lines[i]) parts.append(core::formulaSourceText(*word));
                 const QString line = parts.join(' ').trimmed();
@@ -114,8 +116,20 @@ struct PageWriter {
                 if (number && word->fontSizePt == word->sourceFontSizePt) style.clearProperty(QTextFormat::FontPointSize);
                 const auto text = core::formulaSourceText(*word);
                 qsizetype pos = 0;
+                const auto insertProse = [&](qsizetype end) {
+                    if (text == word->text) for (const auto &script : word->inlineScripts()) {
+                        if (script.start < pos || script.start + script.length > end) continue;
+                        cursor.insertText(text.mid(pos, script.start - pos), style);
+                        auto raised = style;
+                        raised.setVerticalAlignment(script.position == core::ScriptPosition::Subscript
+                            ? QTextCharFormat::AlignSubScript : QTextCharFormat::AlignSuperScript);
+                        cursor.insertText(text.mid(script.start, script.length), raised);
+                        pos = script.start + script.length;
+                    }
+                    cursor.insertText(text.mid(pos, end - pos), style);
+                };
                 for (const auto &span : core::mathTextSpans(text)) {
-                    cursor.insertText(text.mid(pos, span.start - pos), style);
+                    insertProse(span.start);
                     if (span.display && !cursor.atBlockStart()) cursor.insertBlock(block);
                     math(cursor, span.source, span.display, style, share);
                     pos = span.start + span.length;
@@ -124,7 +138,7 @@ struct PageWriter {
                         else cursor.insertBlock(block);
                     }
                 }
-                cursor.insertText(text.mid(pos), style);
+                insertProse(text.size());
             }
         }
     }

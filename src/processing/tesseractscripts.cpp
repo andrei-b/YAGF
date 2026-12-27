@@ -1,5 +1,6 @@
 #include "tesseractscripts.h"
 #include "formulagrowth.h"
+#include "inlinesymbols.h"
 
 #include <QDir>
 #include <QElapsedTimer>
@@ -225,6 +226,34 @@ std::optional<ScriptPosition> inferPosition(const QVector<Glyph> &line, int i, c
     return {};
 }
 
+// A lowered expression can include a thin sign and touching characters.
+// Group its entire transcription before the isolated-glyph reread stage.
+void refineRun(core::OcrPage &page, const QVector<Glyph> &line, int first, int end, const QImage &gray)
+{
+    auto &word = page.words[line[first].word];
+    if (word.text.size()<2 || word.text.size()>8 || !word.text.front().isLetter() ||
+        word.sourceBoxes.size()>1) return;
+    for (int j=first; j<end; ++j) if (line[j].position || line[j].length!=1) return;
+    const auto scale = lineScale(line,first,true);
+    if (scale.count<3) return;
+    const auto symbol = measureInlineSymbol(gray,word,scale.height,scale.baseline,scale.midline);
+    const int count = symbol.run.size();
+    const int length = word.text.size()-1-symbol.suffix.size();
+    if (!count || length<count || length>count+1 || (count==1 && symbol.dotted<0) ||
+        (count==1 && length!=1)) return;
+    QRect ink;
+    for (auto part : symbol.run) ink |= part;
+    if (!word.bounds.contains(ink) || !word.bounds.intersects(symbol.base)) return;
+    for (int j=1; j<=length; ++j)
+        if (!word.text[j].isLetterOrNumber() && !QStringLiteral(";,−-+").contains(word.text[j])) return;
+    if (symbol.dotted>=0 && count==length &&
+        QStringLiteral(";,it").contains(word.text[symbol.dotted+1])) {
+        word.text[symbol.dotted+1] = 'i';
+        word.originalText = word.text;
+    }
+    word.scripts = {scriptBox(1,length,ink,word.bounds,symbol.position)};
+}
+
 void markLine(core::OcrPage &page, const QVector<Glyph> &line, bool infer, const QImage &gray)
 {
     for (int i = 0; i < line.size(); ++i) {
@@ -256,6 +285,7 @@ void markLine(core::OcrPage &page, const QVector<Glyph> &line, bool infer, const
         int end = first + 1;
         while (end < line.size() && line[end].word == line[first].word) ++end;
         refinePair(page, line, first, end, gray);
+        refineRun(page, line, first, end, gray);
         first = end;
     }
 }

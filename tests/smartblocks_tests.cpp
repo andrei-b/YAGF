@@ -1,4 +1,6 @@
 #include "smartblocks.h"
+#include "inlinesymbols.h"
+#include "nestedformula.h"
 #include "overlapreading.h"
 #include "recognitionrecorder.h"
 #include "formulatext.h"
@@ -21,6 +23,8 @@ namespace {
 struct ConcurrentState {
     std::atomic_int started = 0, active = 0, peak = 0, formulaCalls = 0;
     QImage expectedFormula;
+    QString formulaText = "x=1";
+    double confidence = 95;
     bool overlap = true, failText = false, failFormula = false, stallFormula = false, stallText = false;
 };
 class ConcurrentEngine : public processing::IOcrEngine {
@@ -56,7 +60,7 @@ public:
         if (!formula) return yagf::processing::recognitionFromPage(raw);
         core::OcrPage result;
         result.width = image.width(); result.height = image.height();
-        result.words.append({1, 1, 1, 1, image.rect(), "x=1", "x=1", 95});
+        result.words.append({1, 1, 1, 1, image.rect(), state.formulaText, state.formulaText, state.confidence});
         result.rebuildHierarchy();
         return yagf::processing::recognitionFromPage(result);
     }
@@ -127,6 +131,109 @@ class SmartBlocksTests : public QObject {
     }
 
 private slots:
+    void geometryChecksBeforeReplacingNativeText()
+    {
+        auto raw = reading({word(1,1,{4,20,36,20},"Before"), word(1,1,{50,20,61,24},"P2;-1"),
+                            word(1,1,{122,20,45,20},"after")},{180,60});
+        raw.imageRegions = {{"parent",{0,0,180,60},{},false,"mixed"}};
+        auto image = scan(raw).convertToFormat(QImage::Format_Grayscale8);
+        QPainter painter(&image);
+        painter.fillRect(raw.words[1].bounds,Qt::white);
+        for (QRect b : {QRect(50,20,16,20), QRect(68,31,9,13), QRect(79,35,6,9),
+                        QRect(82,31,3,2), QRect(88,37,11,2), QRect(103,31,8,13)})
+            painter.fillRect(b,Qt::black);
+        painter.fillRect(90,18,3,3,Qt::black); // Ink on the adjacent line.
+        painter.end();
+        const auto crops = processing::inlineSymbolCrops(image,raw,{});
+        QCOMPARE(crops.size(),1);
+        const auto &crop = crops.front();
+        QVERIFY(crop.shape.boundingRect().contains(90,19));
+        QVERIFY(!crop.shape.contains(QPoint(90,19)));
+        for (auto bad : {"P_{2i}", "P^{2i-1}", "P_{21-1}", "Q_{2i-1}", "P_{2i+1}"})
+            QVERIFY(!processing::preferSymbolReading(crop,raw,word(1,1,{},bad)));
+        ConcurrentState state;
+        state.overlap = false;
+        state.formulaText = "P_{2i-1}";
+        core::ImageRegion mask;
+        mask.setShape(crop.shape);
+        state.expectedFormula = mask.crop(image);
+        ConcurrentEngine formula(state,raw,true);
+        const auto run = [&](const auto &regions) {
+            return processing::recognizeSmartBlocks(image,{.language="rus"},regions,false,{},false,
+                                                    &raw,nullptr,nullptr,&formula);
+        };
+        auto result = run(raw.imageRegions);
+        QVERIFY(result);
+        QCOMPARE(state.formulaCalls.load(),1);
+        QCOMPARE(text(*result),(QStringList{"Before","\\(P_{2i-1}\\)","after"}));
+        QCOMPARE(result->words[1].sourceWordIds,raw.words[1].sourceWordIds);
+        QCOMPARE(result->imageRegions.size(),2);
+        const auto &child = result->imageRegions.last();
+        QVERIFY(core::containsFormula(raw.imageRegions.first(),child));
+        QCOMPARE(child.shape(),crop.shape);
+        auto repeated = run(result->imageRegions);
+        QVERIFY(repeated);
+        QCOMPARE(state.formulaCalls.load(),2);
+        QCOMPARE(repeated->imageRegions.size(),2);
+        QCOMPARE(repeated->imageRegions.last().id,child.id);
+        QCOMPARE(text(*repeated),text(*result));
+        state.confidence = 10;
+        const auto weak = run(raw.imageRegions);
+        QVERIFY(weak);
+        QCOMPARE(text(*weak),text(raw));
+        QCOMPARE(weak->imageRegions.size(),1);
+        raw.words[1].reviewed = true;
+        QVERIFY(processing::inlineSymbolCrops(image,raw,{}).isEmpty());
+    }
+
+    void relationChainRequiresBothRaisedOperands()
+    {
+        auto raw = reading({word(1,1,{2,20,36,20},"Before"),word(1,1,{48,20,10,20},"b"),
+                            word(1,1,{65,21,14,18},"C"),word(1,1,{87,15,22,25},"I3"),
+                            word(1,1,{118,21,14,18},"C"),word(1,1,{139,15,28,25},"R"),
+                            word(1,1,{180,20,44,20},"after")},{230,60});
+        raw.imageRegions = {{"parent",{0,0,230,60},{},false,"mixed"}};
+        auto image = scan(raw).convertToFormat(QImage::Format_Grayscale8);
+        QPainter painter(&image);
+        for (int i : {3,5}) {
+            const auto box = raw.words[i].bounds;
+            painter.fillRect(box, Qt::white);
+            painter.fillRect(box.x(),20,box.width()-11,20,Qt::black);
+            painter.fillRect(box.right()-8,15,9,13,Qt::black);
+        }
+        painter.end();
+        const auto crops = processing::inlineSymbolCrops(image,raw,{});
+        QCOMPARE(crops.size(),1);
+        const auto &crop = crops.front();
+        QCOMPARE(crop.words,(QVector<int>{1,2,3,4,5}));
+        QVERIFY(processing::preferSymbolReading(crop,raw,word(1,1,{},"b\\subset I^{3}\\subset\\mathbf{R}^{3}")));
+        QVERIFY(!processing::preferSymbolReading(crop,raw,word(1,1,{},"b\\subset I^{3}\\subset R")));
+        QVERIFY(!processing::preferSymbolReading(crop,raw,word(1,1,{},"b\\subset I^{3}\\subset R_{3}")));
+    }
+
+    void detachedAccentKeepsSentencePunctuation()
+    {
+        auto raw = reading({word(1,1,{4,20,36,20},"Before"),word(1,1,{50,20,18,20},"6."),
+                            word(1,1,{78,20,40,20},"after")},{130,60});
+        raw.imageRegions = {{"parent",{0,0,130,60},{},false,"mixed"}};
+        auto image = scan(raw).convertToFormat(QImage::Format_Grayscale8);
+        QPainter painter(&image);
+        painter.fillRect(62,20,6,20,Qt::white);
+        painter.fillRect(52,13,8,4,Qt::black);
+        painter.fillRect(64,36,4,4,Qt::black);
+        painter.end();
+        const auto crops = processing::inlineSymbolCrops(image,raw,{});
+        QCOMPARE(crops.size(),1);
+        const auto &crop = crops.first();
+        QVERIFY(crop.shape.contains(QPoint(54,14)));
+        QVERIFY(!crop.shape.contains(QPoint(65,36)));
+        QCOMPARE(crop.symbol.suffix,".");
+        QVERIFY(processing::preferSymbolReading(crop,raw,word(1,1,{},"\\hat{b}")));
+        QVERIFY(!processing::preferSymbolReading(crop,raw,word(1,1,{},"b")));
+        raw.imageRegions[0].content = "text";
+        QVERIFY(processing::inlineSymbolCrops(image,raw,{}).isEmpty());
+    }
+
     void duplicateFormulaRowIsNeverDispatchedTwice()
     {
         // A second detected row extends one blank pixel past a multiline block.

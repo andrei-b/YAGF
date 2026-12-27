@@ -377,7 +377,7 @@ private slots:
 
     void textReadingsAndFailedCropsKeepNativeOcr()
     {
-        for (const auto &reading : {"some text", "\\text{word+word}", "\\mathrm{word}"}) {
+        for (const auto &reading : {"some text", "\\text{word+word}", "\\mathrm{word}", "\\mathrm{must}"}) {
             response(reading);
             auto p = page({word("qzxqzxqzx", 10)}, "eng");
             QVERIFY(processing::collectSpellingFormulaReadings(p, image(p), {}));
@@ -395,32 +395,56 @@ private slots:
         QVERIFY(!cancelled); QVERIFY(cancelled.error().cancelled);
     }
 
-    void respectsReviewedWordsExplicitTextAndExistingReadings()
+    void checksExplicitTextAndPreservesReviewedWordsAndExistingReadings()
     {
         auto p = page({word("qzxqzxqzx", 10), word("qzxqzxqzx", 70), word("qzxqzxqzx", 130), word("qzxqzxqzx", 190)}, "eng");
         p.words[0].reviewed = true;
         p.words[1].alternative = {"existing", "original alternative", {p.words[1].text, p.words[2].text}, false};
         p.imageRegions = {{"text", {185, 0, 70, 40}, "eng", false, "text"}};
+        response("\\hat{b}");
         QVERIFY(processing::collectSpellingFormulaReadings(p, image(p), {}));
-        QVERIFY(crops().isEmpty());
+        QCOMPARE(crops().size(),1);
+        QCOMPARE(p.words[3].alternative.text,"\\hat{b}");
+        QCOMPARE(p.words[3].text,"qzxqzxqzx");
+        QCOMPARE(p.imageRegions[0].content,"text");
+        QVERIFY(p.words[0].alternative.text.isEmpty());
         QCOMPARE(p.words[1].alternative.engine, "existing");
+        QFile::remove(temporary.filePath("crops.json"));
+        p.words[3].alternative = {};
         p.imageRegions[0].notText = true;
         QVERIFY(processing::collectSpellingFormulaReadings(p, image(p), {}));
         QVERIFY(crops().isEmpty());
     }
 
-    void boundsWorkOnVeryNoisyPages()
+    void checksEveryBatchOnVeryNoisyPages()
     {
         auto p = page({}, "eng");
         p.height = p.sourceHeight = 2800;
         for (int i = 0; i < 130; ++i) p.words.append(word("qzxqzxqzx", 10, 10+20*i, i+1));
         p.rebuildHierarchy();
         const auto result = processing::collectSpellingFormulaReadings(p, image(p), {});
-        QVERIFY(result); QVERIFY(result->join(' ').contains("128"));
-        QCOMPARE(crops().size(), 128);
+        QVERIFY(result); QVERIFY(result->isEmpty());
+        QCOMPARE(crops().size(), 2);
         QVERIFY(p.words[127].alternative.formula);
-        QVERIFY(p.words[128].alternative.text.isEmpty());
+        QVERIFY(p.words[128].alternative.formula);
+        QVERIFY(p.words[129].alternative.formula);
         QCOMPARE(p.words[129].text, "qzxqzxqzx");
+    }
+
+    void plainLayoutItemsUseTheRequestedLanguageWithoutRecheckingMath()
+    {
+        auto p = page({word("Hello qzxqzxqzx",10),word("abzz⊂cdzz",70),
+                       word("\\(Q_{foo}\\)",140),word("world",200)},"auto");
+        p.words[0].layoutBlock = true;
+        p.words[0].geometryInferred = true;
+        const auto checks = processing::spellingCandidates(p,image(p),"eng",{});
+        QCOMPARE(checks.size(),2);
+        QCOMPARE(checks[0].index,0);
+        QVERIFY(checks[0].misspelled);
+        QVERIFY(!checks[0].mathNotation);
+        QCOMPARE(checks[1].index,1);
+        QVERIFY(checks[1].mathNotation);
+        QVERIFY(p.words[0].layoutBlock);
     }
 
     void recognitionPipelineRetriesAndRawModeBypasses()
@@ -431,7 +455,7 @@ private slots:
         core::OcrDocument document;
         document.sourcePath = path;
         processing::DocumentProcessor processor(nullptr, &document);
-        processor.setEngine(std::make_unique<FixtureTextEngine>(raw));
+        processor.setEngine(std::make_unique<FixtureTextEngine>(raw,"tesseract",false));
         core::OcrPage recognized;
         connect(&processor, &processing::DocumentProcessor::recognized, this,
             [&](core::OcrPage result, const QPoint &, const QRect &) { recognized = std::move(result); });

@@ -1,0 +1,295 @@
+#include "inlinesymbols.h"
+#include "formulagrowth.h"
+
+#include <QRegularExpression>
+#include <algorithm>
+
+namespace yagf::processing {
+using core::ScriptPosition;
+using core::OcrWord;
+
+InlineSymbol measureInlineSymbol(const QImage &gray, const OcrWord &word,
+                                 double height, double baseline, double midline)
+{
+    const auto &text = word.text;
+    const auto bounds = word.bounds;
+    if (word.reviewed || word.layoutBlock || word.geometryInferred || text != word.originalText ||
+        text.isEmpty() || text.size() > 8 || !text.front().isLetterOrNumber() ||
+        height < 7 || height > 180 || bounds.width() > 6*height || bounds.height() > 3*height ||
+        (text.size() >= 3 && text[1].isLetter() && text[2].isLetter() && text.front().isLower())) return {};
+
+    const int pad = qRound(.42*height);
+    auto boxes = inkComponents(gray, bounds.adjusted(-pad/2,-pad,pad,pad/2));
+    std::ranges::sort(boxes, {}, [](QRect b){return b.left();});
+    InlineSymbol result;
+    for (QRect b : boxes) {
+        if (b.height() < .72*height || b.height() > 1.65*height ||
+            b.width() < .25*height || b.width() > 1.6*height ||
+            std::abs(b.left()-bounds.left()) > .46*height ||
+            std::abs(b.bottom()+1-baseline) > .36*height ||
+            b.top() >= midline || b.bottom() <= midline || !b.intersects(bounds)) continue;
+        result.base = b;
+        break;
+    }
+    const QRect base = result.base;
+    if (base.isEmpty()) return {};
+    // Descenders (especially Q) extend below the baseline of the line.
+    const double h = std::clamp(baseline-base.y(), .76*base.height(), double(base.height()));
+    for (QRect b : boxes) {
+        if (b == base) continue;
+        if (b.bottom() < base.top() && base.top()-b.bottom() <= .32*h &&
+            b.height() <= .35*h && b.width() >= .28*h && b.width() <= 1.05*h &&
+            b.width() >= 1.3*b.height() && std::abs(b.center().x()-base.center().x()) <= .25*h &&
+            !QStringLiteral("ij").contains(text.front())) {
+            result.accent = b;
+            continue;
+        }
+        if (b.left() < base.right()+1-.24*h || !b.intersects(bounds)) continue;
+        if (QStringLiteral(".,").contains(text.back()) && b.right() >= bounds.right()-.12*h &&
+            b.width() <= .30*h && b.height() <= .52*h && b.top() >= baseline-.32*h) {
+            result.suffix = text.back();
+            continue;
+        }
+        // Test detached dots together with their stems, regardless of x order.
+        if (b.width() <= .22*h && b.height() <= .21*h) continue;
+        const QRect prev = result.run.isEmpty() ? base : result.run.last();
+        if (b.left()-prev.right()-1 > .44*h) return {};
+        const double offset = (b.y()+b.height()*.5-midline)/h;
+        const bool dash = !result.run.isEmpty() && b.width() >= .34*h && b.width() >= 3*b.height();
+        const bool lower = offset >= .19 && b.top() >= base.top()+.33*h &&
+            (dash || (b.bottom()+1 >= baseline+.10*h && b.bottom()+1 <= baseline+.52*h));
+        const bool upper = offset <= -.20 && b.bottom()+1 <= baseline-.36*h &&
+            (dash || b.top() <= base.top()+.04*h);
+        if (!lower && !upper) return {};
+        if (!dash && (b.height() < .32*h || b.height() > .83*h || b.width() > 1.12*h)) return {};
+        const auto position = lower ? ScriptPosition::Subscript : ScriptPosition::Superscript;
+        if (!result.run.isEmpty() && result.position != position) return {};
+        result.position = position;
+        if (!dash && b.height() <= .55*h && b.width() <= .43*h) {
+            for (QRect dot : boxes) {
+                if (dot.width() <= .22*h && dot.height() <= .21*h && dot.bottom() < b.top()-1 &&
+                    b.top()-dot.bottom() <= .32*h && dot.center().x() >= b.left() && dot.center().x() <= b.right()) {
+                    result.dotted = result.run.size();
+                    b |= dot;
+                    break;
+                }
+            }
+        }
+        result.minus |= dash;
+        result.run.append(b);
+    }
+    if (text.endsWith('.') && result.suffix.isEmpty()) return {};
+    if (result.run.isEmpty() && text.size() != 1+result.suffix.size()) return {};
+    if (!result.run.isEmpty() && (!text.front().isLetter() || !result.accent.isEmpty())) return {};
+    return result;
+}
+
+namespace {
+bool sameBody(const QImage &gray, QRect a, QRect b)
+{
+    if (std::abs(a.height()-b.height()) > .14*a.height() ||
+        std::abs(a.width()-b.width()) > .24*a.width()) return false;
+    const auto left = gray.copy(a).scaled(16, 16, Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
+    const auto right = gray.copy(b).scaled(16, 16, Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
+    int difference = 0;
+    for (int y=0; y<16; ++y) for (int x=0; x<16; ++x)
+        difference += std::abs(left.constScanLine(y)[x]-right.constScanLine(y)[x]);
+    return difference < 256*44;
+}
+
+QRegion footprint(const InlineSymbol &symbol)
+{
+    const int pad = std::clamp(symbol.base.height()/6, 2, 6);
+    QRegion shape = symbol.base.adjusted(-pad,-pad,pad,pad);
+    if (!symbol.accent.isEmpty()) shape |= symbol.accent.adjusted(-pad,-pad,pad,pad);
+    for (QRect b : symbol.run) shape |= b.adjusted(-pad,-pad,pad,pad);
+    return shape;
+}
+
+int median(QVector<int> values)
+{
+    std::ranges::sort(values);
+    return values[values.size()/2];
+}
+}
+
+InlineSymbol measureLineSymbol(const QImage &gray, const QVector<OcrWord> &words, int index)
+{
+    const auto &word = words[index];
+    QVector<int> heights, bottoms, middles;
+    for (int j=std::max(0,index-8); j<std::min(int(words.size()),index+9); ++j) {
+        const auto &w = words[j];
+        if (j==index || w.block!=word.block || w.paragraph!=word.paragraph || w.line!=word.line ||
+            w.layoutBlock || !w.inlineScripts().empty() || w.text.size()<2 || !w.text.front().isLetter()) continue;
+        heights.append(w.bounds.height());
+        bottoms.append(w.bounds.bottom()+1);
+        middles.append(w.bounds.top()+w.bounds.bottom()+1);
+    }
+    if (heights.size()<2) return {};
+    return measureInlineSymbol(gray,word,median(heights),median(bottoms),median(middles)/2.);
+}
+
+QVector<SymbolCrop> inlineSymbolCrops(const QImage &gray, const core::OcrPage &page, std::stop_token stop)
+{
+    const auto &words = page.words;
+    const auto &regions = page.imageRegions;
+    QVector<SymbolCrop> crops;
+    QVector<InlineSymbol> symbols(words.size());
+    QVector<int> parents(words.size(), -1);
+    QRegion forbidden;
+    for (const auto &r : regions)
+        if (r.content != "mixed") forbidden |= r.shape();
+    for (const auto &w : words)
+        if (w.reviewed || w.layoutBlock || w.text != w.originalText) forbidden |= w.bounds;
+    const auto sameLine = [&](int i, int j) {
+        const auto &a = words[i], &b = words[j];
+        return a.block == b.block && a.paragraph == b.paragraph && a.line == b.line;
+    };
+    QVector<int> accented;
+    for (int i=0; i<words.size(); ++i) {
+        if (stop.stop_requested()) return {};
+        const auto &word = words[i];
+        if (word.text.isEmpty() || word.text.size() > 8 || forbidden.intersects(word.bounds)) continue;
+        for (int p=0; p<regions.size(); ++p) {
+            const auto &r = regions[p];
+            if (r.notText || r.content != "mixed" || !r.bounds.contains(word.bounds) ||
+                !(QRegion(word.bounds)-r.shape()).isEmpty()) continue;
+            if (parents[i] < 0 || r.bounds.contains(regions[parents[i]].bounds)) parents[i] = p;
+        }
+        if (parents[i] < 0) continue;
+        symbols[i] = measureLineSymbol(gray,words,i);
+        if (!symbols[i].accent.isEmpty()) accented.append(i);
+    }
+
+    QRegion claimed;
+    for (int i=0; i<words.size(); ++i) {
+        if (stop.stop_requested()) return {};
+        const auto &s = symbols[i];
+        if (s.base.isEmpty()) continue;
+        int first=i, last=i;
+        SymbolCrop crop;
+        // A chain of operands and relation signs can be split into several
+        // ordinary tokens. Require two independently measured script anchors.
+        if (!s.run.isEmpty()) {
+            const auto linked = [&](int j, int k) {
+                if (j<0 || k>=words.size() || parents[j]!=parents[i] || parents[k]!=parents[i] ||
+                    !sameLine(j,k) || symbols[j].base.isEmpty() || symbols[k].base.isEmpty() ||
+                    !symbols[j].suffix.isEmpty() || !symbols[j].accent.isEmpty() || !symbols[k].accent.isEmpty()) return false;
+                const int gap = words[k].bounds.left()-words[j].bounds.right()-1;
+                return gap>=0 && gap<=.75*s.base.height();
+            };
+            if (linked(i,i+1) && linked(i+1,i+2) && !symbols[i+2].run.isEmpty() &&
+                symbols[i+1].run.isEmpty() && words[i+1].text.front().isUpper()) {
+                last = i+2;
+                if (linked(i-1,i) && linked(i-2,i-1) && words[i-1].text==words[i+1].text)
+                    first = i-2;
+            }
+        } else if (s.accent.isEmpty()) {
+            // A bare digit is only ambiguous when its ink matches the body
+            // of an accented symbol in this paragraph.
+            if (!words[i].text.front().isDigit() || !std::ranges::any_of(accented,[&](int j) {
+                return parents[i]==parents[j] && words[i].text.front()==words[j].text.front() &&
+                    sameBody(gray,s.base,symbols[j].base);
+            })) continue;
+            for (int j=0; j<words.size(); ++j) {
+                if (parents[j]!=parents[i] || words[j].text.size()!=1 || !words[j].text.front().isLetter() ||
+                    !symbols[j].accent.isEmpty() || !symbols[j].run.isEmpty() ||
+                    !sameBody(gray,s.base,symbols[j].base)) continue;
+                crop.matchedLetter = words[j].text.front();
+                break;
+            }
+            if (crop.matchedLetter.isNull()) continue;
+        }
+        crop.parent = parents[i];
+        crop.symbol = s;
+        crop.symbol.suffix = symbols[last].suffix;
+        for (int k=first; k<=last; ++k) {
+            crop.words.append(k);
+            crop.shape |= footprint(symbols[k]);
+            if ((k-first)%2==0)
+                crop.scriptMarks.append(symbols[k].run.isEmpty() ? QChar{} :
+                    QChar(symbols[k].position==ScriptPosition::Subscript ? '_' : '^'));
+        }
+        if (first==last && !s.run.isEmpty()) {
+            const auto scripts = words[i].inlineScripts();
+            if (scripts.size()==1 && scripts.front().start==1 && scripts.front().length==1 &&
+                scripts.front().position==s.position && words[i].text.size()==2+s.suffix.size() &&
+                (words[i].text[1].isDigit() || (s.dotted==0 && words[i].text[1]=='i')) && s.run.size()==1) continue;
+        }
+        crop.shape &= regions[crop.parent].shape();
+        crop.shape -= forbidden;
+        const auto box = crop.shape.boundingRect();
+        // Keep punctuation after the variable outside the math reading.
+        if (!crop.symbol.suffix.isEmpty()) {
+            const auto &tail = symbols[last];
+            const int right = (tail.run.isEmpty() ? tail.base : tail.run.last()).right();
+            crop.shape -= QRect(right+1,box.top(),box.right()-right,box.height());
+        }
+        for (int j=0; j<words.size(); ++j)
+            if ((j<first || j>last) && box.intersects(words[j].bounds)) crop.shape -= words[j].bounds;
+        if (crop.shape.isEmpty() || crop.shape.boundingRect()==regions[crop.parent].bounds ||
+            claimed.intersects(crop.shape) ||
+            std::ranges::any_of(crop.words,[&](int j) {
+                const auto &part = symbols[j];
+                return !(QRegion(part.base)-crop.shape).isEmpty() ||
+                    !(QRegion(part.accent)-crop.shape).isEmpty() ||
+                    std::ranges::any_of(part.run,[&](QRect b){return !(QRegion(b)-crop.shape).isEmpty();});
+            })) continue;
+        claimed |= crop.shape;
+        crops.append(std::move(crop));
+        i=last;
+    }
+    return crops;
+}
+
+bool preferSymbolReading(const SymbolCrop &crop, const core::OcrPage &page, const OcrWord &reading)
+{
+    const auto &native = page.words[crop.words.first()];
+    const auto &s = crop.symbol;
+    auto text = reading.text.simplified().remove(' ');
+    if (text.isEmpty() || text.size()>96 || (reading.confidence>=0 && reading.confidence<40)) return false;
+    text.remove(QStringLiteral("\\textstyle"));
+    static const QRegularExpression fonts(R"(\\(?:mathbf|mathrm|mathit|mathbb|boldsymbol)\{(\p{L})\})");
+    text.replace(fonts,"\\1");
+    if (crop.words.size()>1) {
+        static const QRegularExpression relation(R"(\\(?:subseteq|subset|supseteq|supset|in|leq|geq)|[=<>⊂⊃∈≤≥])");
+        const auto operands = text.split(relation);
+        if (operands.size()*2-1 != crop.words.size()) return false;
+        for (int j=0; j<operands.size(); ++j) {
+            const auto &part = operands[j];
+            if (!part.startsWith(page.words[crop.words[2*j]].text.front())) return false;
+            if (crop.scriptMarks[j] != (part.size()==1 ? QChar{} : part[1])) return false;
+            if (part.size()==1) continue;
+            static const QRegularExpression power(R"(^\p{L}(?:\^|_)(?:\{[\p{L}\d]+[+-]?\d*\}|[\p{L}\d])$)");
+            if (!power.match(part).hasMatch()) return false;
+        }
+        return true;
+    }
+    if (!s.accent.isEmpty()) {
+        static const QRegularExpression accent(R"(^\\(?:widehat|hat|bar|tilde|dot|vec)(?:\{(\p{L})\}|(\p{L}))$)");
+        const auto match = accent.match(text);
+        return match.hasMatch() && (native.text.front().isDigit() ||
+            match.captured(1)+match.captured(2)==native.text.front());
+    }
+    if (s.run.isEmpty()) return text==crop.matchedLetter;
+    if (!text.startsWith(native.text.front()) || text.size()<3 ||
+        text[1]!=(s.position==ScriptPosition::Subscript ? '_' : '^')) return false;
+    auto index = text.mid(2);
+    if (index.startsWith('{') && index.endsWith('}')) index = index.mid(1,index.size()-2);
+    else if (index.size()!=1) return false;
+    static const QRegularExpression expression(R"(^[+\-−]?[\p{L}\d]+(?:[+\-−][\p{L}\d]+)*$)");
+    if (!expression.match(index).hasMatch() || index.size()<s.run.size() || index.size()>s.run.size()+1 ||
+        (s.minus && !index.contains('-') && !index.contains(QChar(0x2212))) ||
+        (s.dotted>=0 && !QStringLiteral("ij").contains(index[s.dotted]))) return false;
+
+    // Prefer a complete confident native transcription when the model offers
+    // no new structural evidence. Punctuation inside a run signals a broken read.
+    const auto existing = native.inlineScripts();
+    const auto tail = native.text.mid(1,native.text.size()-1-s.suffix.size());
+    const bool complete = existing.size()==1 && existing.front().position==s.position &&
+        existing.front().start==1 && existing.front().length==tail.size() &&
+        tail.size()>=s.run.size() && expression.match(tail).hasMatch() &&
+        (s.dotted<0 || tail.contains('i') || tail.contains('j'));
+    return !complete || (tail!=index && (native.confidence<85 || reading.confidence>native.confidence));
+}
+}

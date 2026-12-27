@@ -761,7 +761,7 @@ void DocumentProcessor::startOcrImage(const QString &path, const QImage &image,
                     formulaEngine.get(), proseEngine.get(), token,options);
                 if (token.stop_requested()) result.outcome = std::unexpected(OcrError{{}, true});
             }
-            if (result.outcome && !tableService && !rawOutput && !splitOnly && engine->capabilities().supportsWordBoxes) {
+            if (result.outcome && !tableService && !rawOutput && !splitOnly) {
                 auto retries = collectSpellingFormulaReadings(page, input, token,options.progress,formulaRecognizer.get(),options);
                 if (!retries) result.outcome = std::unexpected(retries.error());
                 else result.warnings += *retries;

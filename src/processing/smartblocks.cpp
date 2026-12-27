@@ -5,6 +5,7 @@
 #include "mathsymbols.h"
 #include "recognitionrecorder.h"
 #include "formulagrowth.h"
+#include "inlinesymbols.h"
 #include "compactassignment.h"
 #include "mathocrengine.h"
 #include "tesseractengine.h"
@@ -1441,13 +1442,92 @@ static std::expected<core::OcrPage, OcrError> recognizeBlocks(const QImage &imag
     return page;
 }
 
+static void refineInlineSymbols(core::OcrPage &page, const QImage &image, IOcrEngine *provider,
+    const OcrOptions &options, std::stop_token stop, QStringList *warnings,
+    const QVector<core::ImageRegion> &previous)
+{
+    if (page.imageRegions.size() >= 1000 || std::ranges::none_of(page.imageRegions, [](const auto &r) {
+            return r.content == "mixed" && !r.notText;
+        })) return;
+    auto gray = image.convertToFormat(QImage::Format_Grayscale8);
+    auto crops = inlineSymbolCrops(gray,page,stop);
+    if (crops.isEmpty() || stop.stop_requested()) return;
+
+    // Mask all disjoint crops together so local formula OCR can batch them.
+    QList<QRect> boxes;
+    QRegion occupied;
+    {
+        QPainter mask(&gray);
+        for (const auto &crop : crops) {
+            const auto box = crop.shape.boundingRect();
+            if (occupied.intersects(box) || !gray.rect().contains(box)) continue;
+            occupied |= box;
+            boxes.append(box);
+            for (QRect part : QRegion(box)-crop.shape) mask.fillRect(part,Qt::white);
+            if (boxes.size()+page.imageRegions.size() >= 1000) break;
+        }
+    }
+    if (boxes.isEmpty()) return;
+    QStringList failures;
+    auto alternatives = recognizeFormulaBoxes(provider,gray,options,stop,boxes,&failures,
+                                               std::min(options.timeoutMs,30000));
+    if (warnings) *warnings += failures;
+    if (!alternatives) {
+        if (warnings && !stop.stop_requested()) warnings->append(alternatives.error().message);
+        return;
+    }
+    appendRecognitionEvidence(page,*alternatives);
+    QSet<int> removed;
+    for (auto &reading : alternatives->words) {
+        auto it = std::ranges::find(crops,reading.bounds,[](const auto &c){return c.shape.boundingRect();});
+        if (it==crops.end() || !preferSymbolReading(*it,page,reading)) continue;
+        const auto &crop = *it;
+        auto &anchor = page.words[crop.words.first()];
+        core::ImageRegion child;
+        child.setShape(crop.shape);
+        child.language = page.imageRegions[crop.parent].language;
+        child.content = "math";
+        child.detectedLabel = "inline_script";
+        child.autoDetected = true;
+        const auto old = std::ranges::find_if(previous,[&](const auto &r) {
+            return r.autoDetected && r.detectedLabel==child.detectedLabel && r.shape()==crop.shape;
+        });
+        child.id = old==previous.end() ? QUuid::createUuid().toString(QUuid::WithoutBraces) : old->id;
+        page.imageRegions.append(child);
+        reading.id = anchor.id;
+        reading.block = anchor.block;
+        reading.line = anchor.line;
+        reading.paragraph = anchor.paragraph;
+        reading.sourceWordIds.clear();
+        for (int j : crop.words) {
+            reading.sourceWordIds += page.words[j].sourceWordIds;
+            if (j!=crop.words.first()) removed.insert(j);
+        }
+        reading.sourceBoxes.clear();
+        for (auto part : crop.shape) reading.sourceBoxes.append(part);
+        reading.originalText = reading.text = "\\(" + reading.text + "\\)" + crop.symbol.suffix;
+        anchor = std::move(reading);
+    }
+    for (int j=page.words.size()-1; j>=0; --j)
+        if (removed.contains(j)) page.words.removeAt(j);
+    page.rebuildHierarchy();
+}
+
 std::expected<core::OcrPage, OcrError> recognizeSmartBlocks(const QImage &image, const OcrOptions &options,
-    const QVector<core::ImageRegion> &regions, bool splitOnly, std::stop_token stop, bool includeUnmarked,
+    const QVector<core::ImageRegion> &savedRegions, bool splitOnly, std::stop_token stop, bool includeUnmarked,
     const core::OcrPage *initialReading, QStringList *warnings, IOcrEngine *textProvider, IOcrEngine *formulaProvider,
     bool readBaseline, bool parallelFormulas)
 {
     // Page OCR may borrow ink from adjacent text or unmarked margins. Selected
     // block OCR has a fixed output coordinate frame and stays within that block.
+    auto regions = savedRegions;
+    const bool refine = !splitOnly && options.refineInlineScripts &&
+        (formulaProvider || !MathOcrEngine::pythonPath().isEmpty());
+    // Revalidate automatic children against the native line on each run.
+    // Edited outlines and explicitly selected children remain authoritative.
+    if (refine) regions.removeIf([&](const auto &r) {
+        return r.autoDetected && r.detectedLabel=="inline_script" && core::nestedFormula(r,savedRegions);
+    });
     auto crops = regions;
     bool adjusted = false;
     const bool detectFormulas = includeUnmarked && !splitOnly && !formulaProvider && MathOcrEngine::useUniMERNet() &&
@@ -1512,6 +1592,10 @@ std::expected<core::OcrPage, OcrError> recognizeSmartBlocks(const QImage &image,
         result->imageRegions = std::move(outlines);
     }
     if (result && splitOnly) refineLineShapes(image,result->imageRegions,stop);
+    if (result && refine) {
+        refineInlineSymbols(*result,image,formulaProvider,options,stop,warnings,savedRegions);
+        if (stop.stop_requested()) return std::unexpected(OcrError{{},true});
+    }
     return result;
 }
 }

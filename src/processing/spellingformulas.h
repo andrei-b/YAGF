@@ -3,6 +3,17 @@
 #include "iocrengine.h"
 
 namespace yagf::processing {
+struct SpellingCandidate {
+    int index;
+    QString language;
+    bool misspelled;
+    bool assignment;
+    bool mathNotation;
+    QRect ink;
+};
+// Check every text element locally, even when no formula service is installed.
+QVector<SpellingCandidate> spellingCandidates(const core::OcrPage &page, const QImage &image,
+    const QString &fallbackLanguage, std::stop_token stop);
 // Dictionary misses are candidates, not proof of mathematics. Keep native OCR
 // and attach math readings for source-linked review and explicit acceptance.
 std::expected<QStringList, OcrError> collectSpellingFormulaReadings(

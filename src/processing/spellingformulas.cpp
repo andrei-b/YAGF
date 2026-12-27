@@ -1,5 +1,7 @@
 #include "spellingformulas.h"
 #include "compactassignment.h"
+#include "formulatext.h"
+#include "inlinesymbols.h"
 #include "mathocrengine.h"
 #include "tesseractengine.h"
 #include "spellchecker.h"
@@ -17,8 +19,9 @@ bool mathematicalReading(const QString &text)
     // A model can transcribe prose as \\text{...}; that is not a formula.
     static const QRegularExpression prose(QStringLiteral("\\\\(?:text|textrm|textsf|textbf|textit|mbox)\\s*\\{[^{}]*\\}"));
     static const QRegularExpression structure(QStringLiteral(
-        "[=+*/^_<>×÷±∓∑∏∫√≤≥≠≈≡∞∂∇²³₀-₉−]|"
-        "\\\\(?:frac|dfrac|tfrac|sqrt|sum|prod|int|lim|sin|cos|tan|log|ln|exp|alpha|beta|gamma|delta|theta|lambda|mu|pi|sigma|omega)\\b"));
+        "[=+*/^_<>×÷±∓∑∏∫√≤≥≠≈≡∞∂∇²³₀-₉−⊂⊆∈∉∪∩→⇒∀∃]|"
+        "\\\\(?:hat|widehat|tilde|bar|vec|dot|overline|subset|subseteq|in|cup|cap|to|rightarrow|"
+        "frac|dfrac|tfrac|sqrt|sum|prod|int|lim|sin|cos|tan|log|ln|exp|alpha|beta|gamma|delta|theta|lambda|mu|pi|sigma|omega)\\b"));
     QString math = text;
     math.remove(prose);
     return math.contains(structure);
@@ -58,33 +61,76 @@ bool dictionaryText(const core::OcrPage &reading, core::SpellChecker &checker)
 }
 }
 
+QVector<SpellingCandidate> spellingCandidates(const core::OcrPage &page, const QImage &image,
+    const QString &fallbackLanguage, std::stop_token stop)
+{
+    core::SpellChecker checker;
+    // Some engines return a whole line as one plain-text layout item.
+    // Tokenize those items without changing the saved layout.
+    auto plain = page;
+    QSet<QString> excluded;
+    for (const auto &region : page.regions) {
+        if (region.type!="formula" && region.type!="equation" && region.type!="table") continue;
+        for (const auto &paragraph : region.paragraphs)
+            for (const auto &line : paragraph.lines)
+                for (const auto &id : line.wordIds) excluded.insert(id);
+    }
+    for (auto &word : plain.words) {
+        word.layoutBlock = excluded.contains(word.id) || !word.latexText.isEmpty() ||
+            word.readingEngine=="rapid-latex-ocr" || !core::mathTextSpans(word.text).isEmpty() ||
+            !word.inlineScripts().empty();
+    }
+    const auto spelling = core::wordSpelling(plain);
+    const auto assignments = compactAssignmentWords(page.words);
+    QVector<SpellingCandidate> result;
+    QImage gray;
+    for (int i=0; i<page.words.size(); ++i) {
+        if (stop.stop_requested()) return {};
+        const auto &word = page.words[i];
+        if (plain.words[i].layoutBlock || std::ranges::any_of(page.imageRegions, [&](const auto &r) {
+                return (r.notText || r.content=="picture" || r.content=="math") &&
+                    r.shape().contains(word.bounds.center());
+            })) continue;
+        const QString language = languageAt(page,word,fallbackLanguage);
+        bool miss = false;
+        if (!language.isEmpty() && language!="auto") {
+            checker.setLanguages({language});
+            for (const auto &token : spelling.tokens[i]) miss |= checker.isMisspelled(token);
+        }
+        if (!miss && !assignments.contains(i)) continue;
+        if (gray.isNull()) gray = image.convertToFormat(QImage::Format_Grayscale8);
+        const auto symbol = measureLineSymbol(gray,page.words,i);
+        QRect ink = symbol.accent;
+        for (QRect part : symbol.run) ink |= part;
+        if (!ink.isEmpty()) ink |= symbol.base;
+        result.append({i,language,miss,assignments.contains(i),mathematicalReading(word.text),ink});
+    }
+    return result;
+}
+
 std::expected<QStringList, OcrError> collectSpellingFormulaReadings(
     core::OcrPage &page, const QImage &image, std::stop_token stop, OcrProgress progress, IOcrEngine *formulaProvider, const OcrOptions &context)
 {
     if (stop.stop_requested()) return std::unexpected(OcrError{{}, true});
-    if (!formulaProvider && MathOcrEngine::pythonPath().isEmpty()) return QStringList{};
-    core::SpellChecker checker;
-    const auto spelling = core::wordSpelling(page);
-    const auto assignments = compactAssignmentWords(page.words);
+    if (progress) progress(QStringLiteral("Checking spelling and special symbols"),0,page.words.size());
+    const auto checked = spellingCandidates(page,image,context.language,stop);
+    if (stop.stop_requested()) return std::unexpected(OcrError{{},true});
+    if (checked.isEmpty() || (!formulaProvider && MathOcrEngine::pythonPath().isEmpty())) return QStringList{};
     QSet<int> existingReadings;
     for (int i = 0; i < page.words.size(); ++i)
         for (int covered : page.specialistSpan(i)) existingReadings.insert(covered);
-    struct Candidate { QVector<int> indices; QRect bounds; QString language; };
+    struct Candidate { QVector<int> indices; QRect bounds; QString language; bool hasMathEvidence; };
     QVector<Candidate> candidates;
-    for (int i = 0; i < page.words.size(); ++i) {
+    for (const auto &check : checked) {
         if (stop.stop_requested()) return std::unexpected(OcrError{{}, true});
+        const int i = check.index;
         const auto &word = page.words[i];
-        if (word.reviewed || word.layoutBlock || word.text.size() > 1024 || existingReadings.contains(i) ||
-            spelling.continuations.contains(i) || word.bounds.isEmpty() || !image.rect().contains(word.bounds)) continue;
-        if (std::ranges::any_of(page.imageRegions, [&](const auto &r) {
-            return (r.notText || (!r.autoDetected && r.content == "text")) && r.bounds.contains(word.bounds.center());
-        })) continue;
-        const QString language = languageAt(page, word);
-        // "auto" has no known source language. Do not guess from the UI locale.
-        const bool assignment = assignments.contains(i);
-        if (!assignment && (language.isEmpty() || language == "auto")) continue;
-        checker.setLanguages({language});
-        if (!assignment && !std::ranges::any_of(spelling.tokens[i], [&](const auto &token) { return checker.isMisspelled(token); })) continue;
+        if (word.reviewed || word.text!=word.originalText || word.text.size()>1024 ||
+            existingReadings.contains(i) || word.bounds.isEmpty() || !image.rect().contains(word.bounds) ||
+            (word.layoutBlock && (word.geometryInferred || word.text.contains(' ')))) continue;
+        const auto &language = check.language;
+        const auto bounds = word.bounds | check.ink;
+        const bool evidence = check.assignment || check.mathNotation || !check.ink.isEmpty();
         if (!candidates.isEmpty()) {
             auto &last = candidates.last();
             const auto &previous = page.words[last.indices.last()];
@@ -93,39 +139,48 @@ std::expected<QStringList, OcrError> collectSpellingFormulaReadings(
                 word.bounds.left() >= previous.bounds.left() &&
                 word.bounds.left()-previous.bounds.right() <= 2*std::max(word.bounds.height(), previous.bounds.height())) {
                 last.indices.append(i);
-                last.bounds |= word.bounds;
+                last.bounds |= bounds;
+                last.hasMathEvidence |= evidence;
                 continue;
             }
         }
-        candidates.append({{i}, word.bounds, language});
+        candidates.append({{i}, bounds, language, evidence});
     }
     if (candidates.isEmpty()) return QStringList{};
-    constexpr int limit = 128;
+    // When the model has a time limit, check the strongest visual and
+    // mathematical evidence first. Keep source order within each group.
+    std::stable_partition(candidates.begin(),candidates.end(),[](const auto &c){return c.hasMathEvidence;});
+    // Bound a single request without dropping the end of a noisy page.
+    constexpr int batchSize = 128;
     QStringList warnings;
-    if (candidates.size() > limit) {
-        candidates.resize(limit);
-        warnings.append(QStringLiteral("Formula retries were limited to 128 suspicious word spans; remaining words are available in the verification queue."));
-    }
-    QList<QRect> boxes;
-    for (const auto &candidate : candidates) boxes.append(candidate.bounds.adjusted(-2, -2, 2, 2).intersected(image.rect()));
-    if (progress) progress(QStringLiteral("Checking suspicious text for formulas"),0,boxes.size());
-    auto settings=context; settings.language="auto"; settings.pageNumber=page.number; settings.progress=progress; settings.historyRole="spelling-formula";
-    auto result = recognizeFormulaBoxes(formulaProvider,image,settings,stop,boxes,&warnings,30000);
-    if (!result) {
-        if (result.error().cancelled || stop.stop_requested()) return std::unexpected(result.error());
-        warnings.append(result.error().message + QStringLiteral(" Kept native OCR for suspicious words."));
-        return warnings;
-    }
-    appendRecognitionEvidence(page, *result);
-    for (const auto &reading : result->words) {
-        if (!mathematicalReading(reading.text)) continue;
-        const int index = boxes.indexOf(reading.bounds);
-        if (index < 0) continue;
-        const auto &candidate = candidates[index];
-        QStringList tokens;
-        for (int i : candidate.indices) tokens.append(page.words[i].text);
-        if (reading.text.simplified() == tokens.join(' ').simplified()) continue;
-        page.words[candidate.indices.first()].alternative = {reading.readingEngine, reading.text, tokens, true, [&]{QStringList ids;for(const auto &run:result->recognitionHistory.runs)ids.append(run.id);return ids;}()};
+    auto settings = context;
+    settings.language = "auto";
+    settings.pageNumber = page.number;
+    settings.historyRole = "spelling-formula";
+    for (int first=0; first<candidates.size(); first+=batchSize) {
+        if (stop.stop_requested()) return std::unexpected(OcrError{{},true});
+        QList<QRect> boxes;
+        for (int i=first; i<std::min(first+batchSize,int(candidates.size())); ++i)
+            boxes.append(candidates[i].bounds.adjusted(-2,-2,2,2).intersected(image.rect()));
+        if (progress) progress(QStringLiteral("Checking suspicious text for formulas"),first,candidates.size());
+        auto result = recognizeFormulaBoxes(formulaProvider,image,settings,stop,boxes,&warnings,30000);
+        if (!result) {
+            if (result.error().cancelled || stop.stop_requested()) return std::unexpected(result.error());
+            warnings.append(result.error().message + QStringLiteral(" Kept native OCR for suspicious words."));
+            return warnings;
+        }
+        appendRecognitionEvidence(page, *result);
+        for (const auto &reading : result->words) {
+            if (!mathematicalReading(reading.text)) continue;
+            const int index = boxes.indexOf(reading.bounds);
+            if (index < 0) continue;
+            const auto &candidate = candidates[first+index];
+            QStringList tokens, ids;
+            for (int i : candidate.indices) tokens.append(page.words[i].text);
+            if (reading.text.simplified() == tokens.join(' ').simplified()) continue;
+            for (const auto &run : result->recognitionHistory.runs) ids.append(run.id);
+            page.words[candidate.indices.first()].alternative = {reading.readingEngine,reading.text,tokens,true,ids};
+        }
     }
     return warnings;
 }

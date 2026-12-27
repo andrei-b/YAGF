@@ -148,6 +148,41 @@ void testInlineScriptMidline()
     assert(detect(tall, {70, 26, 9, 19}).scripts.size() == 1);
 }
 
+void testGroupedScriptRun()
+{
+    yagf::core::OcrPage page;
+    page.words.append({1,1,1,1,{0,20,40,20},"Text","Text",90});
+    page.words.append({1,1,1,1,{50,20,61,24},"P2;-1","P2;-1",80});
+    // The base and first digit overlap in hOCR, and i is split into dot and stem.
+    QByteArray xml = R"(<html>
+      <span class="ocrx_word" title="bbox 0 20 40 40">
+        <span class="ocrx_cinfo" title="x_bboxes 0 20 9 40">T</span>
+        <span class="ocrx_cinfo" title="x_bboxes 10 20 19 40">e</span>
+        <span class="ocrx_cinfo" title="x_bboxes 20 20 29 40">x</span>
+        <span class="ocrx_cinfo" title="x_bboxes 30 20 39 40">t</span>
+      </span>
+      <span class="ocrx_word" title="bbox 50 20 111 44">
+        <span class="ocrx_cinfo" title="x_bboxes 50 20 69 40">P</span>
+        <span class="ocrx_cinfo" title="x_bboxes 50 20 77 44">2</span>
+        <span class="ocrx_cinfo" title="x_bboxes 79 31 85 44">;</span>
+        <span class="ocrx_cinfo" title="x_bboxes 88 37 99 39">-</span>
+        <span class="ocrx_cinfo" title="x_bboxes 103 31 111 44">1</span>
+      </span></html>)";
+    QBuffer input(&xml);
+    assert(input.open(QIODevice::ReadOnly));
+    QImage image(120,60,QImage::Format_Grayscale8);
+    image.fill(Qt::white);
+    QPainter painter(&image);
+    for (QRect b : {QRect(50,20,16,20), QRect(68,31,9,13), QRect(79,35,6,9),
+                    QRect(82,31,3,2), QRect(88,37,11,2), QRect(103,31,8,13)})
+        painter.fillRect(b,Qt::black);
+    painter.end();
+    assert(applyHocrScripts(page,input,true,&image));
+    const auto &word = page.words.last();
+    assert(word.htmlText()=="P<sub>2i-1</sub>");
+    assert(word.scripts.first().imageBox(word.bounds).toRect()==QRect(68,31,43,13));
+}
+
 void testSplitNegativeExponent()
 {
     using yagf::core::ScriptPosition;
@@ -372,6 +407,7 @@ int main(int argc, char **argv)
     testInlineScriptEvidence(image);
     testInlineScriptContext();
     testInlineScriptMidline();
+    testGroupedScriptRun();
     testSplitNegativeExponent();
     testInlineScriptRefinement();
     TesseractEngine engine;

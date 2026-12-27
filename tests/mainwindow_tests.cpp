@@ -621,6 +621,24 @@ static void testRecognizedPageView()
     view.setPage(&page);
     view.setPage(nullptr);
     assert(view.toPlainText().isEmpty());
+    page.words = {{1,1,1,1,{20,10,75,25},"P2i−1,","P2i−1,"},
+                  {1,1,1,1,{105,10,30,25},"R3","R3"},
+                  {1,1,1,1,{145,10,50,25},"x2","edit"}};
+    page.words[0].scripts = {{1,4,{.25,.4,.6,.6},core::ScriptPosition::Subscript}};
+    page.words[1].scripts = page.words[2].scripts = {{1,1,{.5,0,.5,.5},core::ScriptPosition::Superscript}};
+    page.rebuildHierarchy();
+    view.setPage(&page);
+    doc = view.document();
+    assert(view.toPlainText().contains("P2i−1, R3 edit"));
+    for (QChar ch : QStringLiteral("2i−1"))
+        assert(doc->find(QString(ch)).charFormat().verticalAlignment() == QTextCharFormat::AlignSubScript);
+    assert(doc->find("3").charFormat().verticalAlignment() == QTextCharFormat::AlignSuperScript);
+    for (auto part : {"P", ",", "R", "edit"})
+        assert(doc->find(part).charFormat().verticalAlignment() == QTextCharFormat::AlignNormal);
+    view.selectAll();
+    view.copy();
+    const auto html = QApplication::clipboard()->mimeData()->html();
+    assert(html.contains("vertical-align:sub") && html.contains("vertical-align:super"));
 }
 
 static void testNewProject(const QTemporaryDir &directory, const QString &sourcePath)
