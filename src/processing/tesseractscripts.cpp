@@ -185,6 +185,17 @@ std::optional<ScriptPosition> inferPosition(const QVector<Glyph> &line, int i, c
     const auto &word = page.words[glyph.word].text;
     const auto ch = word[glyph.start];
     if (ch == '.' || ch.isSurrogate()) return {};
+    // The final OCR box in an abbreviation such as "Math.," can span both
+    // punctuation marks. Its width alone then looks like a lowered letter.
+    if (ch == ',' && glyph.start > 0 && word[glyph.start - 1] == '.') return {};
+    // Apostrophes in prose are naturally raised. Keep a possible prime
+    // after a single variable eligible for the geometry checks below.
+    if (ch == QChar(0x2019) || ch == QChar(0x27) || ch == QChar(0x201d)) {
+        const int start = glyph.start;
+        if (start >= 2 && word[start - 1].isLetter() && word[start - 2].isLetter()) return {};
+        if (start > 0 && start + 1 < word.size() && word[start - 1].isLetter() &&
+            word[start + 1].isLetter()) return {};
+    }
 
     const auto [height, baseline, midline, count] = lineScale(line, i, false);
     if (!count) return {};

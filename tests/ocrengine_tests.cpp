@@ -67,11 +67,11 @@ void testInlineScriptContext()
         auto xml = QString(R"(<span class="ocrx_word" title="bbox 0 10 70 50">
             <span class="ocrx_cinfo" title="x_bboxes 0 20 9 40">a</span>
             <span class="ocrx_cinfo" title="x_bboxes 10 20 19 40">b</span>
-            <span class="ocrx_cinfo" title="x_bboxes 20 20 29 40">c</span>
+            <span class="ocrx_cinfo" title="x_bboxes 20 20 29 40">%3</span>
             <span class="ocrx_cinfo" title="x_bboxes %1">%2</span>
             <span class="ocrx_cinfo" title="x_bboxes 46 20 55 40">e</span>
             <span class="ocrx_cinfo" title="x_bboxes 56 20 65 40">f</span>
-        </span>)").arg(box, candidate).toUtf8();
+        </span>)").arg(box, candidate, text.mid(2, 1)).toUtf8();
         QBuffer input(&xml);
         assert(input.open(QIODevice::ReadOnly));
         assert(applyHocrScripts(page, input, true));
@@ -81,6 +81,9 @@ void testInlineScriptContext()
     assert(wide.size() == 1 && wide.first().position == ScriptPosition::Subscript);
     assert(detect("abc,ef", "30 32 35 46").isEmpty());
     assert(detect("abc,ef", "30 29 39 46").isEmpty());
+    assert(detect("ab.,ef", "30 32 41 46").isEmpty());
+    assert(detect("abc’ef", "30 12 39 26").isEmpty());
+    assert(detect("abc’ef", "30 12 39 26", true).size() == 1);
     const auto dotted = detect("abc;ef", "30 26 37 46");
     assert(dotted.size() == 1 && dotted.first().position == ScriptPosition::Subscript);
     assert(detect("abc;ef", "35 26 42 46").isEmpty());
