@@ -2982,6 +2982,10 @@ void MainWindow::runOcr()
         QVector<ImageRegion> targets;
         for (const auto &region : page->imageRegions)
             if (selectedRegionIds.contains(region.id) && (!region.notText || region.layoutRole() == "table")) targets.append(region);
+        // The parent already dispatches its children, including when a
+        // remote provider processes the selection one region at a time.
+        const auto selected = targets;
+        targets.removeIf([&](const auto &r){return core::nestedFormula(r,selected);});
         if (targets.isEmpty()) {
             status->setText(tr("The selected regions are marked Not a text."));
             return;

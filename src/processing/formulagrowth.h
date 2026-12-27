@@ -11,9 +11,9 @@ namespace yagf::processing {
 // Give crossing strokes to one line while keeping both blocks editable.
 void refineLineShapes(const QImage &gray, QVector<core::ImageRegion> &blocks, std::stop_token stop = {});
 
-// Refine the OCR crop rectangles in displayed-page coordinates.
+// Selected-block OCR can grow a child within its parent only.
 QVector<core::ImageRegion> growFormulaBlocks(const QImage &image,
-    const QVector<core::ImageRegion> &blocks, std::stop_token stop = {});
+    const QVector<core::ImageRegion> &blocks, std::stop_token stop = {}, bool nestedOnly = false);
 
 // Bounding box of dark ink in a grayscale image, clipped to the image frame.
 QRect inkBox(const QImage &gray, QRect area);
@@ -33,6 +33,9 @@ QVector<InlinePart> partitionInlineFormulas(const QImage &gray, QRect parent,
                                           const QVector<QRect> &hints);
 QVector<QRect> paragraphFormulaWindows(const QImage &gray, QRect paragraph, std::stop_token stop = {});
 QVector<QRect> findInlineFormulaHints(const QImage &gray, QRect parent, std::stop_token stop = {});
+// Include stacked operands and adjacent damaged OCR tokens in a mixed line.
+QRegion inlineFormulaShape(const QImage &gray, QRect seed, QRect window,
+                           const QVector<core::OcrWord> &words = {});
 // Add editable formula crops without partitioning the enclosing mixed blocks.
 QVector<core::ImageRegion> reanalyzeMixedBlocks(const QImage &image,
     const QVector<core::ImageRegion> &regions, const QVector<core::OcrWord> &words = {},

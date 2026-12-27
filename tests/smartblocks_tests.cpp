@@ -127,6 +127,93 @@ class SmartBlocksTests : public QObject {
     }
 
 private slots:
+    void duplicateFormulaRowIsNeverDispatchedTwice()
+    {
+        // A second detected row extends one blank pixel past a multiline block.
+        const QRect big(12,9,180,69), small(48,54,80,25);
+        auto raw = reading({word(1,1,{30,14,100,24},"a=b"),
+                            word(1,2,{54,59,68,14},"(k=0,1)")},{230,100});
+        const auto image = scan(raw);
+        for (bool reverse : {true,false}) for (bool parallel : {true,false}) {
+            QVector<core::ImageRegion> blocks{{"whole",big,{},false,"math",true,"display_formula"},
+                {"row",small,{},false,"math",true,"display_formula"}};
+            if (reverse) std::reverse(blocks.begin(),blocks.end());
+            ConcurrentState state;
+            state.overlap = false;
+            state.expectedFormula = image.copy(big);
+            ConcurrentEngine engine(state,raw,true);
+            auto result = processing::recognizeSmartBlocks(image,{.language="rus"},blocks,false,{},false,
+                &raw,nullptr,nullptr,&engine,false,parallel);
+            QVERIFY(result);
+            QCOMPARE(state.formulaCalls.load(),1);
+            QCOMPARE(text(*result),QStringList{"x=1"});
+            QCOMPARE(result->imageRegions.size(),2);
+        }
+    }
+
+    void differentInkInOverlappingOutlinesIsKept()
+    {
+        const QRect big(12,9,180,69), small(48,54,80,22);
+        auto raw = reading({word(1,1,{30,14,100,24},"a=b"),
+                            word(1,2,{54,59,68,14},"k=0")},{230,100});
+        const auto image = scan(raw);
+        QVector<core::ImageRegion> blocks{{"whole",big,{},false,"math",true,"display_formula"},
+            {"row",small,{},false,"math",true,"display_formula"}};
+        blocks[0].setShape(QRegion(big)-small);
+        ConcurrentState state;
+        state.overlap = false;
+        ConcurrentEngine engine(state,raw,true);
+        auto result = processing::recognizeSmartBlocks(image,{.language="rus"},blocks,false,{},false,
+            &raw,nullptr,nullptr,&engine,false,true);
+        QVERIFY(result);
+        QCOMPARE(state.formulaCalls.load(),2);
+        QCOMPARE(result->words.size(),2);
+    }
+
+    void numeratorAndDamagedTailStayInReadingOrder()
+    {
+        // Geometry of the two problematic inline expressions on Klein p. 79.
+        auto raw = reading({word(1,1,{88,11,20,13},"21"),
+            word(1,2,{5,22,32,14},"через"),word(1,2,{39,23,72,22},"ф==-"),
+            word(1,2,{129,23,54,14},"угол"),
+            word(1,3,{8,75,31,12},"что"),word(1,3,{55,75,9,12},"2"),
+            word(1,3,{74,77,13,7},"="),word(1,3,{102,70,137,21},"созф"),
+            word(1,3,{169,65,42,31},"13"),word(1,3,{226,65,14,31},"ф"),
+            word(1,3,{256,75,10,12},"и"),word(1,3,{283,69,26,17},"21"),
+            word(1,3,{318,81,20,3},"="),word(1,3,{353,74,23,12},"05"),
+            word(1,3,{389,75,29,16},"ф—"),word(1,3,{426,70,84,21},"{5тф—")},{530,120});
+        for (int i : {7,8,9,13,15}) raw.words[i].confidence = 10;
+        QImage image(raw.width,raw.height,QImage::Format_RGB32);
+        image.fill(Qt::white);
+        QPainter ink(&image);
+        for (int i : {0,1,3,4,5,7,10,11,13}) ink.fillRect(raw.words[i].bounds,Qt::black);
+        for (QRect b : {QRect(39,25,12,15),QRect(57,27,21,2),QRect(57,31,21,2),
+                QRect(83,28,28,3),QRect(94,33,8,12),QRect(72,77,21,3),QRect(72,81,21,3),
+                QRect(318,76,21,3),QRect(318,81,21,3),QRect(383,75,12,16),
+                QRect(399,79,21,3),QRect(426,70,57,21),QRect(489,77,21,5)}) ink.fillRect(b,Qt::black);
+        ink.end();
+        for (bool nested : {false,true}) {
+            QVector<core::ImageRegion> regions{{"parent",image.rect(),{},false,"mixed"}};
+            if (nested) {
+                regions.append({"partial",{55,75,38,12},{},false,"math",false,"inline_formula_geometry"});
+                regions.append({"manual",{39,23,72,22},{},false,"math",false,"inline_formula"});
+            }
+            ConcurrentState state;
+            state.overlap=false;
+            ConcurrentEngine engine(state,raw,true);
+            auto result=processing::recognizeSmartBlocks(image,{.language="rus"},regions,false,{},false,
+                &raw,nullptr,nullptr,&engine,false,true);
+            QVERIFY(result);
+            QCOMPARE(state.formulaCalls.load(),3);
+            QCOMPARE(text(*result),(QStringList{"через","\\(x=1\\)","угол","что","\\(x=1\\)","и","\\(x=1\\)","—"}));
+            QVERIFY(result->words[1].bounds.contains(raw.words[0].bounds));
+            QVERIFY(result->words[1].sourceBoxes.size()>1);
+            if (nested) QCOMPARE(result->imageRegions[2].bounds,regions[2].bounds);
+            QVERIFY(result->words[4].bounds.contains(raw.words[7].bounds));
+            QCOMPARE(result->words[7].bounds,QRect(489,77,21,5));
+        }
+    }
+
     void nestedFormulaOverridesParentProposalOnce()
     {
         auto raw = reading({word(1,1,{10,20,43,12},"Before"), word(1,1,{75,20,20,12},"x=7"),

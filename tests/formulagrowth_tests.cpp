@@ -48,6 +48,60 @@ struct Sample {
 class FormulaGrowthTests : public QObject {
     Q_OBJECT
 private slots:
+    void fractionColumnStaysInsideItsOwnOutline()
+    {
+        QImage image(225,105,QImage::Format_Grayscale8);
+        image.fill(Qt::white);
+        QPainter ink(&image);
+        const QRect numerator(96,25,20,12), denominator(102,48,8,12), bar(92,43,28,2);
+        const QRect above(46,23,36,13), below(47,54,34,13);
+        for (QRect b : {above,below,numerator,bar,denominator,QRect(48,39,12,12),
+                        QRect(65,41,20,2),QRect(65,45,20,2)}) ink.fillRect(b,Qt::black);
+        ink.end();
+        const auto parent = block("parent",image.rect(),"mixed");
+        const auto child = block("child",{48,39,72,12},"math");
+        const auto grown = growFormulaBlocks(image,{parent,child});
+        QCOMPARE(grown.size(),2);
+        const auto shape = grown[1].shape();
+        QVERIFY(!grown[1].parts.isEmpty());
+        QVERIFY((QRegion(numerator) - shape).isEmpty() && (QRegion(denominator)-shape).isEmpty());
+        QVERIFY(!shape.intersects(above) && !shape.intersects(below));
+        QCOMPARE(grown[0].bounds, parent.bounds);
+        auto cut = grown[1].crop(image);
+        QCOMPARE(cut.pixelColor(above.center()-grown[1].bounds.topLeft()),QColor(Qt::white));
+        QCOMPARE(cut.pixelColor(numerator.center()-grown[1].bounds.topLeft()),QColor(Qt::black));
+        auto protectedBlock = block("other",numerator,"picture");
+        QCOMPARE(growFormulaBlocks(image,{parent,child,protectedBlock})[1].bounds,child.bounds);
+        const auto reanalyzed = yagf::processing::reanalyzeMixedBlocks(image,{parent});
+        QCOMPARE(std::ranges::count_if(reanalyzed,[&](const auto &r) {
+            return r.content == "math" && r.shape().contains(numerator.center()) &&
+                   r.shape().contains(denominator.center()) && !r.shape().intersects(above);
+        }),1);
+    }
+
+    void openOperatorAcceptsDamagedOperandButProtectsProse()
+    {
+        QImage image(240,60,QImage::Format_Grayscale8);
+        image.fill(Qt::white);
+        QPainter ink(&image);
+        const QRect seed(21,19,80,20), tail(107,19,84,20);
+        for (QRect b : {QRect(21,19,50,20),QRect(80,28,21,3),QRect(107,19,57,20),QRect(170,26,21,4)})
+            ink.fillRect(b,Qt::black);
+        ink.end();
+        using yagf::processing::inlineFormulaShape;
+        yagf::core::OcrWord token{1,1,1,1,tail,"{5тф—","{5тф—",20};
+        auto extended = inlineFormulaShape(image,seed,image.rect(),{token});
+        QCOMPARE(extended.boundingRect().right(),163);
+        token.reviewed = true;
+        QCOMPARE(inlineFormulaShape(image,seed,image.rect(),{token}),QRegion(seed));
+        token.reviewed = false;
+        token.confidence = 92;
+        QCOMPARE(inlineFormulaShape(image,seed,image.rect(),{token}),QRegion(seed));
+        token.confidence = 0;
+        token.text = "слово";
+        QCOMPARE(inlineFormulaShape(image,seed,image.rect(),{token}),QRegion(seed));
+    }
+
     void mixedReanalysisFindsDisplacedScripts()
     {
         QImage image(260,120,QImage::Format_Grayscale8);
@@ -71,10 +125,14 @@ private slots:
         QCOMPARE(top[2].content,"math");
         QCOMPARE(top[2].language,"rus");
         QVERIFY(top[2].bounds.contains(QRect(77,20,16,19)));
+        QVERIFY(top[2].shape().contains(QPoint(90,21)));
+        QVERIFY(!top[2].shape().contains(QPoint(78,21)));
         auto both = reanalyzeMixedBlocks(image,top);
         QCOMPARE(both.size(),4);
         QCOMPARE(both[2].id,top[2].id);
         QVERIFY(both[3].bounds.contains(QRect(77,81,16,18)));
+        QVERIFY(both[3].shape().contains(QPoint(90,98)));
+        QVERIFY(!both[3].shape().contains(QPoint(78,98)));
         QCOMPARE(reanalyzeMixedBlocks(image,both).size(),4);
         const auto refined = yagf::processing::refineFormulaRegions(image,both);
         QCOMPARE(refined.size(),4);

@@ -28,6 +28,10 @@ inline QSet<int> compactAssignmentWords(const QVector<core::OcrWord> &words)
                 word.paragraph != anchor.paragraph || word.line != anchor.line) break;
             if (end > first && (word.bounds.left() < words[end-1].bounds.left() ||
                 word.bounds.left()-words[end-1].bounds.right() > 2*std::max(word.bounds.height(), words[end-1].bounds.height()))) break;
+            // A standalone conjunction in prose can precede a misread
+            // variable and exponent. Keep it outside the assignment.
+            if (end == first+1 && anchor.text.size() == 1 && !word.text.isEmpty() && word.text.front().isDigit() &&
+                word.bounds.left()-anchor.bounds.right() > anchor.bounds.height()) break;
             tokens += word.text;
             if (!compactAssignment(tokens)) continue;
             for (int i = first; i <= end; ++i) result.insert(i);

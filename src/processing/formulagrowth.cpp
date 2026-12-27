@@ -335,13 +335,28 @@ QRect growSymbolCrop(const QImage &gray, QRect seed, QRect window,
 }
 
 QVector<core::ImageRegion> growFormulaBlocks(const QImage &image,
-    const QVector<core::ImageRegion> &blocks, std::stop_token stop)
+    const QVector<core::ImageRegion> &blocks, std::stop_token stop, bool nestedOnly)
 {
     auto result = blocks;
     const auto gray = image.convertToFormat(QImage::Format_Grayscale8);
-    for (int i = 0; i < blocks.size() && !stop.stop_requested(); ++i)
-        if (isFormula(blocks[i]) && result[i].parts.isEmpty() && !core::nestedFormula(blocks[i],blocks))
-            growOne(gray,result,i,stop);
+    for (int i = 0; i < blocks.size() && !stop.stop_requested(); ++i) {
+        const auto &child = blocks[i];
+        if (!isFormula(child) || !child.parts.isEmpty()) continue;
+        const auto parent = std::ranges::find_if(blocks,[&](const auto &r){return core::containsFormula(r,child);});
+        if (parent == blocks.end()) {
+            if (!nestedOnly) growOne(gray,result,i,stop);
+            continue;
+        }
+        // A nested line can lend the child its fraction column without
+        // moving the parent or taking a rectangular strip from another line.
+        const auto shape = inlineFormulaShape(gray,child.bounds,parent->bounds);
+        const auto extra = shape - child.bounds;
+        if (extra.isEmpty() || !(shape - parent->shape()).isEmpty()) continue;
+        if (std::ranges::any_of(blocks,[&](const auto &r) {
+                return &r != &*parent && &r != &child && r.shape().intersects(extra);
+            })) continue;
+        result[i].setShape(shape);
+    }
     if (stop.stop_requested()) return blocks;
     for (qsizetype i = result.size(); i-- > 0;)
         if (result[i].bounds.isEmpty() && !blocks[i].bounds.isEmpty()) result.removeAt(i);
@@ -485,6 +500,121 @@ QRect inkBox(const QImage &gray, QRect area)
         }
     }
     return right < left ? QRect{} : QRect(QPoint(left, top), QPoint(right, bottom));
+}
+
+// Look beyond the row break only in the columns belonging to a fraction.
+// A prose line just above the expression must stay out of the formula image.
+QRegion inlineFormulaShape(const QImage &gray, QRect seed, QRect window,
+                           const QVector<core::OcrWord> &words)
+{
+    window &= gray.rect();
+    if (gray.format() != QImage::Format_Grayscale8 || !window.contains(seed) || seed.height() < 5 ||
+        seed.height() > 400 || seed.width() > 8000) return seed;
+    const int h = seed.height();
+    const auto roi = seed.adjusted(-2*h,-2*h,2*h,2*h) & window;
+    if (qint64(roi.width())*roi.height() > 8000000) return seed;
+    const auto data = components(gray,roi);
+    const auto rule = [&](const Glyph &g) {
+        const QRect b = g.box;
+        return b.width() >= std::max(6,h/3) && b.width() >= 4*b.height() &&
+               g.ink >= .45*b.width()*b.height();
+    };
+    bool leftRule = false, rightRule = false;
+    for (const auto &g : data.glyphs) {
+        if (!rule(g) || !seed.contains(g.box.center())) continue;
+        leftRule |= g.box.left() <= seed.left()+2;
+        rightRule |= g.box.right() >= seed.right()-2;
+    }
+    QRect body = seed;
+    QRegion stacks;
+    for (const auto &g : data.glyphs) {
+        const auto bar = g.box;
+        if (!rule(g) || bar.width() > 9*h || bar.center().y() < seed.top() || bar.center().y() > seed.bottom()) continue;
+        if (!bar.intersects(seed) && !(rightRule && bar.left() > seed.right() && bar.left()-seed.right() <= h) &&
+            !(leftRule && bar.right() < seed.left() && seed.left()-bar.right() <= h)) continue;
+        QRect above, below;
+        for (const auto &other : data.glyphs) {
+            const auto b = other.box;
+            if (b.left() < bar.left()-1 || b.right() > bar.right()+1 || b.height() < std::max(3,h/5) ||
+                b.height() > 1.4*h || rule(other) || other.ink < 3) continue;
+            const int dy = gap(bar.top(),bar.bottom(),b.top(),b.bottom());
+            if (dy > .6*h) continue;
+            if (b.bottom() < bar.top()) above |= b;
+            if (b.top() > bar.bottom()) below |= b;
+        }
+        if (above.isEmpty() || below.isEmpty() ||
+            std::abs(above.center().x()-bar.center().x()) > .32*bar.width() ||
+            std::abs(below.center().x()-bar.center().x()) > .32*bar.width()) continue;
+        const QRect stack = above | bar | below;
+        if (std::ranges::any_of(words,[&](const auto &w) {
+                return w.bounds.intersects(stack) && (w.reviewed ||
+                    (!seed.contains(w.bounds.center()) && w.bounds.width() > 1.5*bar.width()));
+            })) continue;
+        stacks |= stack;
+        body |= bar;
+    }
+
+    // OCR sometimes reads a whole run of math as one damaged word, with
+    // overlapping tokens inside it. Only cross a short gap at an open operator.
+    const auto extend = [&](bool right) {
+        const core::OcrWord *next = nullptr;
+        int distance = h+1;
+        for (const auto &w : words) {
+            const auto b = w.bounds;
+            const int d = right ? b.left()-seed.right()-1 : seed.left()-b.right()-1;
+            if (d < 0 || d >= distance || b.top() > seed.center().y() || b.bottom() < seed.center().y()) continue;
+            next = &w;
+            distance = d;
+        }
+        if (!next || next->reviewed || next->geometryInferred || next->layoutBlock ||
+            next->confidence < 0 || next->confidence > 35 || !window.contains(next->bounds) ||
+            next->bounds.height() > 2*h || next->bounds.width() > 16*h) return;
+        const QRect token = next->bounds;
+        static const QRegularExpression damaged(QStringLiteral("[{}=+*/^]|\\p{L}\\d|\\d\\p{L}"));
+        const bool overlapping = std::ranges::any_of(words,[&](const auto &other) {
+            return &other != next && !other.reviewed && other.confidence >= 0 && other.confidence < 40 &&
+                token.contains(other.bounds.center()) && other.bounds.width() < token.width()/2;
+        });
+        if (!overlapping && !next->text.contains(damaged)) return;
+        QRect extra = inkBox(gray,token);
+        // Keep a trailing prose dash out of a joined OCR token.
+        if (right && next->text.endsWith(QChar(0x2014))) {
+            const auto tail = components(gray,token);
+            for (const auto &mark : tail.glyphs)
+                if (rule(mark) && mark.box.right() == extra.right() && mark.box.left() > token.center().x())
+                    extra.setRight(mark.box.left()-1);
+            extra = inkBox(gray,extra);
+        }
+        if (!extra.isEmpty()) body |= extra;
+    };
+    if (leftRule) extend(false);
+    if (rightRule) extend(true);
+    // Finish glyphs cut by a baseline split, including an exponent which
+    // straddles the top edge. Extend only through their own columns.
+    QRegion edges;
+    for (const auto &g : data.glyphs) {
+        const auto b = g.box;
+        if (b.height() > 1.5*h || b.width() > 2*h || !body.contains(b.center()) ||
+            b.left() < body.left() || b.right() > body.right() || body.contains(b)) continue;
+        edges |= b;
+    }
+    if (stacks.isEmpty()) return edges | body;
+
+    // When the detector already supplied a tall rectangle, narrow the parts
+    // above and below the line to the fraction columns. Preserve side operands.
+    QRect line;
+    for (const auto &g : data.glyphs) {
+        const auto b = g.box;
+        if (body.contains(b.center()) && !stacks.contains(b.center()) &&
+            b.top() <= stacks.boundingRect().center().y()+h/5 &&
+            b.bottom() >= stacks.boundingRect().center().y()-h/5)
+            line |= b & body;
+    }
+    if (!line.isEmpty() && line.height() >= h/3) {
+        body.setTop(line.top());
+        body.setBottom(line.bottom());
+    }
+    return stacks | edges | body;
 }
 
 // Snap one formula to clear gutters without cutting through a neighboring line.
@@ -678,7 +808,7 @@ namespace {
 // Find a short, displaced run immediately to the right of an isolated base.
 // Estimate the body height and baseline locally so neighboring lines, headings
 // and a small page skew don't determine the threshold for the entire block.
-QVector<QRect> scriptClusters(const QImage &gray, std::stop_token stop)
+QVector<QRegion> scriptClusters(const QImage &gray, std::stop_token stop)
 {
     auto [glyphs, threshold] = components(gray, gray.rect());
     std::ranges::sort(glyphs, {}, [](const Glyph &g) { return g.box.left(); });
@@ -687,7 +817,7 @@ QVector<QRect> scriptClusters(const QImage &gray, std::stop_token stop)
         std::nth_element(values.begin(), middle, values.end());
         return *middle;
     };
-    QVector<QRect> result;
+    QVector<QRegion> result;
     for (int i = 0; i < glyphs.size(); ++i) {
         if (stop.stop_requested()) return {};
         const QRect base = glyphs[i].box;
@@ -707,11 +837,11 @@ QVector<QRect> scriptClusters(const QImage &gray, std::stop_token stop)
         if (joined || heights.size() < 3) continue;
         const int em = median(heights), baseline = median(bottoms);
         if (std::abs(base.bottom()-baseline) > .2*em) continue;
-        QRect scripts;
+        QRegion scripts;
         for (int j = i+1; j < glyphs.size(); ++j) {
             const auto &g = glyphs[j];
             const QRect b = g.box;
-            const int right = std::max(base.right(), scripts.right());
+            const int right = std::max(base.right(), scripts.boundingRect().right());
             if (b.left()-right-1 > .35*em || b.left() > base.right()+1.6*em) break;
             if (b.left() < base.right() || b.height() < .38*em || b.height() > .83*em ||
                 b.width() < .14*em || b.width() > em || g.ink < .06*em*em) continue;
@@ -732,9 +862,9 @@ QVector<QRect> scriptClusters(const QImage &gray, std::stop_token stop)
         const bool attached = std::ranges::any_of(glyphs, [&](const Glyph &g) {
             const QRect b = g.box;
             return b != base && b.height() >= .65*em && std::abs(b.bottom()-baseline) <= .17*em &&
-                b.left() >= base.right() && b.left() <= scripts.right()+.2*em;
+                b.left() >= base.right() && b.left() <= scripts.boundingRect().right()+.2*em;
         });
-        if (!attached) result.append(base | scripts);
+        if (!attached) result.append(scripts | base);
     }
     return result;
 }
@@ -754,48 +884,62 @@ QVector<ImageRegion> reanalyzeMixedBlocks(const QImage &image, const QVector<Ima
         const auto pixels = parent.crop(gray).convertToFormat(QImage::Format_Grayscale8);
         const auto origin = parent.bounds.topLeft();
         auto hints = paragraphFormulaWindows(pixels, pixels.rect(), stop);
-        hints += scriptClusters(pixels, stop);
+        auto scriptsFound = scriptClusters(pixels, stop);
         QRegion protectedInk;
+        QVector<core::OcrWord> localWords;
         for (const auto &word : words) {
-            if (word.geometryInferred || word.bounds.isEmpty() || !parent.bounds.contains(word.bounds)) continue;
+            if (word.bounds.isEmpty() || !parent.bounds.contains(word.bounds)) continue;
             const auto local = word.bounds.translated(-origin);
             if (word.reviewed) { protectedInk |= local; continue; }
+            if (word.geometryInferred && !(word.layoutBlock && !word.readingEngine.isEmpty())) continue;
+            localWords.append(word);
+            localWords.last().bounds = local;
+            if (word.confidence > 70 && word.text.size() > 3 && word.inlineScripts().empty())
+                scriptsFound.removeIf([&](const QRegion &candidate){return local.contains(candidate.boundingRect().center());});
             const auto text = core::formulaSourceText(word).trimmed();
             const auto spans = core::mathTextSpans(text);
             const auto scripts = word.inlineScripts();
             if ((spans.size() == 1 && spans.front().length == text.size()) || compactAssignment(text) ||
+                (text.contains('=') && text.size() < 16 && !text.contains(' ') &&
+                 std::ranges::any_of(hints,[&](QRect hint){return hint.intersects(local);})) ||
                 (!scripts.empty() && scripts.front().start == 1 && !text.isEmpty() && text.size() <= 5 && text.front().isLetter()))
                 hints.append(local);
         }
-        // Combine independent evidence for the same expression before adding
-        // margins. Never overwrite an existing crop or a corrected word.
-        QVector<QRect> merged;
-        for (auto box : hints) {
+        // A fraction and the assignment beside it may arrive as separate
+        // hints. Combine their actual ink ownership, preserving any notches.
+        QVector<QRegion> merged;
+        const auto addCrop = [&](QRegion crop) {
             for (qsizetype j = merged.size(); j-- > 0;)
-                if (merged[j].intersects(box)) box |= merged.takeAt(j);
-            merged.append(box);
+                if (merged[j].intersects(crop)) crop |= merged.takeAt(j);
+            merged.append(crop);
+        };
+        for (auto box : hints) {
+            if (stop.stop_requested()) return regions;
+            if (box.isEmpty() || inkBox(pixels,box).isEmpty()) continue;
+            addCrop(inlineFormulaShape(pixels,box,pixels.rect(),localWords));
         }
+        for (const auto &cluster : scriptsFound) addCrop(cluster);
         const auto shape = parent.shape();
-        for (const auto &box : merged) {
+        for (auto crop : merged) {
             if (stop.stop_requested()) return regions;
             if (result.size() >= 1000) break;
-            if (box.isEmpty() || protectedInk.intersects(box) || inkBox(pixels, box).isEmpty()) continue;
-            const int pad = std::clamp(box.height()/10, 1, 5);
-            const auto padded = box.adjusted(-pad,-pad,pad,pad) & pixels.rect();
-            const auto clean = [&](QRect area) {
-                for (const auto &strip : QRegion(area) - box)
-                    if (!inkBox(pixels,strip).isEmpty()) return false;
-                return true;
-            };
-            const auto bounds = (clean(padded) ? padded : box).translated(origin);
-            if (bounds == parent.bounds || !(QRegion(bounds)-shape).isEmpty() ||
+            if (protectedInk.intersects(crop)) continue;
+            const int pad = std::clamp(crop.boundingRect().height()/10, 1, 5);
+            QRegion padded;
+            for (QRect part : crop) padded |= part.adjusted(-pad,-pad,pad,pad) & pixels.rect();
+            const auto margin = padded - crop;
+            if (std::ranges::none_of(margin,[&](QRect strip){return !inkBox(pixels,strip).isEmpty();}))
+                crop = padded;
+            crop.translate(origin);
+            if (crop.boundingRect() == parent.bounds || !(crop-shape).isEmpty() ||
                 std::ranges::any_of(result, [&](const auto &other) {
-                    return &other != &result.at(i) && other.bounds.intersects(bounds) && other.shape().intersects(bounds);
+                    return &other != &result.at(i) && other.bounds.intersects(crop.boundingRect()) &&
+                        other.shape().intersects(crop);
                 })) continue;
             result[i].autoDetected = false;
             ImageRegion child;
             child.id = QUuid::createUuid().toString(QUuid::WithoutBraces);
-            child.bounds = bounds;
+            child.setShape(crop);
             child.language = parent.language;
             child.content = "math";
             child.detectedLabel = "inline_formula_geometry";
