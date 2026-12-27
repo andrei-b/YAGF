@@ -232,6 +232,8 @@ On 36 Old Scans Math pages, this configuration recovered 93 of 458 complete refe
 
 Use the standalone formula tool to read selected equations as LaTeX, compare local readers on verified crops, or label page blocks locally. [Formula reader and page layout](benchmarks/formula-tool.md)
 
+The [timed transcription pilot](benchmarks/formula-tool.md#timed-transcription-pilot) compares manual entry with correcting UniMERNet and Paddle drafts in an offline browser page.
+
 For a doubtful exponent, subscript or arithmetic sign in a PDF, the command-line rereader compares the same formula at two scan resolutions and lists the symbols that changed. [Reread a formula and inspect its small symbols](benchmarks/formula-small-symbols.md#reread-a-formula)
 
 For a single doubtful subscript, select its base letter and the small mark together. The local glyph rereader can compare that mark with labeled examples from other pages of the book. [Reread an individual subscript](benchmarks/formula-small-symbols.md#reread-an-individual-subscript)

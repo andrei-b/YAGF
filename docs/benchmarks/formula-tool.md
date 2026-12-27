@@ -81,3 +81,47 @@ The run used 62 verified Old Scans Math crops and 44 verified crops from Bass, L
 | PP-FormulaNet_plus-L | 32/106 | 7/16 | 49/106 | 11/16 | 16.31 s |
 
 The punctuation diagnostic uses `--ignore-terminal-punctuation` to remove one final comma, period or semicolon before comparing. Both engines had a correct reading for 35 of 106 crops under that diagnostic, and at least one had a correct reading for 60. Identifying the right alternative required the reference. Fractions scored 14/39 for each reader, and multiline expressions scored 1/8 for UniMERNet and 0/8 for Paddle. The CPU runs used two threads per reader and overlapped for part of the run. The timings describe this machine and exclude explicit model loading.
+
+## Timed transcription pilot
+
+Use `tools/formula_pilot.py` to compare typing formulas from scratch with correcting OCR drafts. It builds one offline HTML file with the crops, saved readings and a KaTeX preview. The reference LaTeX stays with the scorer.
+
+### Prepare a pilot
+
+Use the [crop benchmark](#compare-formula-readers) to generate UniMERNet and Paddle predictions for the same dataset. Each rule needs a `book`, a `source_page` and a `kind` of `inline`, `display` or `multiline` in addition to the usual crop ID, type and reference. The tool checks the image hashes, books and references against both runs. Keep the dataset and predictions unchanged through scoring.
+
+Use Python 3.11 or newer with Pillow. The [scoring setup](old-scans-full-page.md#reproduce-the-page-run) supplies the KaTeX bundle and renderer. Set `SCANS` to the directory containing `official/`, `BENCH_PYTHON` to the Python interpreter with the renderer dependencies and `CHROME` to the browser executable.
+
+```sh
+run=build/formula-pilot
+python3 tools/formula_pilot.py prepare "$run/dataset" "$run/unimernet.json" \
+  "$run/paddle.json" "$run/pilot.html" --katex "$SCANS/official/katex.min.js"
+```
+
+### Run and score a session
+
+1. Give each reviewer `pilot.html` and assign **Group A** or **Group B**. Use a separate browser profile for each reviewer. Both groups see the same crops once each, with the manual and assisted assignments reversed.
+2. Choose **Start formula** when ready. Manual trials start blank. Assisted trials start with a UniMERNet draft and offer **Show Paddle reading** and **Use as draft**.
+3. Choose **Submit transcription** or **Could not finish**. Timing pauses while the tab is hidden. To resume after a completed trial, reopen the same file in the same browser profile and choose the same group. If browser storage is unavailable, download results before closing the page.
+4. Choose **Download results**. Pass one JSON export per session to the scorer. Replace the example filenames below with the downloaded paths.
+
+```sh
+"$BENCH_PYTHON" tools/formula_pilot.py report "$run/dataset" "$run/unimernet.json" \
+  "$run/paddle.json" "$run/report.json" --renderer "$SCANS/official/render.py" \
+  --chrome "$CHROME" --results group-a-results.json group-b-results.json
+```
+
+Omit `--results` to score just the readers. The report separates active editing time from editing time plus recorded model latency. The paired comparison includes only crops submitted in both modes. Positive seconds saved mean assisted transcription was faster.
+
+### Recorded automatic results
+
+The pilot used 15 crops from G. H. Hardy’s *A Course of Pure Mathematics* and 15 from Silvanus P. Thompson’s *Calculus Made Easy*. [Hardy scan](https://commons.wikimedia.org/wiki/File:A_course_of_pure_mathematics_(IA_courseofpuremath00hardrich).pdf) · [Thompson scan](https://en.wikisource.org/wiki/File:Calculus_Made_Easy.pdf)
+
+| Crop type | UniMERNet | Paddle | Correct from either reader |
+| --- | ---: | ---: | ---: |
+| Inline | 7/11 | 9/11 | 9/11 |
+| Single-row display | 11/15 | 11/15 | 13/15 |
+| Multiline | 0/4 | 1/4 | 1/4 |
+| All crops | 18/30 | 21/30 | 23/30 |
+
+The scorer compares rendered expressions after allowing one final punctuation mark to be removed. The last column counts crops where at least one draft matched the reference. Correcting UniMERNet drafts took an estimated minimum of 384 LaTeX token edits, compared with 1,009 tokens to enter the references from scratch. These figures measure automatic recognition and estimated editing work. Measuring reviewer speed and final accuracy requires timed submissions.
