@@ -35,6 +35,7 @@ InlineSymbol measureInlineSymbol(const QImage &gray, const OcrWord &word,
     if (base.isEmpty()) return {};
     // Descenders (especially Q) extend below the baseline of the line.
     const double h = std::clamp(baseline-base.y(), .76*base.height(), double(base.height()));
+    QVector<QRect> lowerRun;
     for (QRect b : boxes) {
         if (b == base) continue;
         if (b.bottom() < base.top() && base.top()-b.bottom() <= .32*h &&
@@ -52,35 +53,47 @@ InlineSymbol measureInlineSymbol(const QImage &gray, const OcrWord &word,
         }
         // Test detached dots together with their stems, regardless of x order.
         if (b.width() <= .22*h && b.height() <= .21*h) continue;
-        const QRect prev = result.run.isEmpty() ? base : result.run.last();
-        if (b.left()-prev.right()-1 > .44*h) return {};
         const double offset = (b.y()+b.height()*.5-midline)/h;
-        const bool dash = !result.run.isEmpty() && b.width() >= .34*h && b.width() >= 3*b.height();
+        const bool dash = b.width() >= .34*h && b.width() >= 3*b.height();
+        const bool star = text.contains('*') && b.width() >= .24*h && b.width() <= .78*h &&
+            b.height() >= .20*h && b.width() <= 1.65*b.height();
         const bool lower = offset >= .19 && b.top() >= base.top()+.33*h &&
-            (dash || (b.bottom()+1 >= baseline+.10*h && b.bottom()+1 <= baseline+.52*h));
+            ((dash && !lowerRun.isEmpty()) || (b.bottom()+1 >= baseline+.10*h && b.bottom()+1 <= baseline+.52*h));
         const bool upper = offset <= -.20 && b.bottom()+1 <= baseline-.36*h &&
-            (dash || b.top() <= base.top()+.04*h);
+            (dash || star || b.top() <= base.top()+.04*h);
         if (!lower && !upper) return {};
-        if (!dash && (b.height() < .32*h || b.height() > .83*h || b.width() > 1.12*h)) return {};
-        const auto position = lower ? ScriptPosition::Subscript : ScriptPosition::Superscript;
-        if (!result.run.isEmpty() && result.position != position) return {};
-        result.position = position;
+        if (!dash && !(upper && star) && (b.height() < .32*h || b.height() > .83*h || b.width() > 1.12*h)) return {};
+        auto &run = lower ? lowerRun : result.run;
+        const QRect prev = run.isEmpty() ? base : run.last();
+        if (b.left()-prev.right()-1 > .44*h) return {};
         if (!dash && b.height() <= .55*h && b.width() <= .43*h) {
             for (QRect dot : boxes) {
                 if (dot.width() <= .22*h && dot.height() <= .21*h && dot.bottom() < b.top()-1 &&
                     b.top()-dot.bottom() <= .32*h && dot.center().x() >= b.left() && dot.center().x() <= b.right()) {
-                    result.dotted = result.run.size();
+                    result.dotted = run.size();
                     b |= dot;
                     break;
                 }
             }
         }
         result.minus |= dash;
-        result.run.append(b);
+        run.append(b);
+    }
+    if (result.run.isEmpty()) {
+        result.run = lowerRun;
+    } else {
+        result.position = ScriptPosition::Superscript;
+        if (result.minus && result.run.size()==1) return {};
+        if (!lowerRun.isEmpty()) {
+            if (lowerRun.size()!=1 || lowerRun.first().top()<=result.run.first().bottom() ||
+                lowerRun.first().left()>result.run.first().right() ||
+                lowerRun.first().right()<result.run.first().left()) return {};
+            result.stackedLower = lowerRun.first();
+        }
     }
     if (text.endsWith('.') && result.suffix.isEmpty()) return {};
     if (result.run.isEmpty() && text.size() != 1+result.suffix.size()) return {};
-    if (!result.run.isEmpty() && (!text.front().isLetter() || !result.accent.isEmpty())) return {};
+    if (!result.run.isEmpty() && !text.front().isLetter()) return {};
     return result;
 }
 
@@ -158,6 +171,9 @@ QVector<SymbolCrop> inlineSymbolCrops(const QImage &gray, const core::OcrPage &p
         }
         if (parents[i] < 0) continue;
         symbols[i] = measureLineSymbol(gray,words,i);
+        // Keep both script slots in the native reading. A single-run
+        // specialist crop would discard the other slot.
+        if (!symbols[i].stackedLower.isEmpty()) symbols[i] = {};
         if (!symbols[i].accent.isEmpty()) accented.append(i);
     }
 
@@ -210,7 +226,7 @@ QVector<SymbolCrop> inlineSymbolCrops(const QImage &gray, const core::OcrPage &p
                 crop.scriptMarks.append(symbols[k].run.isEmpty() ? QChar{} :
                     QChar(symbols[k].position==ScriptPosition::Subscript ? '_' : '^'));
         }
-        if (first==last && !s.run.isEmpty()) {
+        if (first==last && !s.run.isEmpty() && s.accent.isEmpty()) {
             const auto scripts = words[i].inlineScripts();
             if (scripts.size()==1 && scripts.front().start==1 && scripts.front().length==1 &&
                 scripts.front().position==s.position && words[i].text.size()==2+s.suffix.size() &&
@@ -266,10 +282,14 @@ bool preferSymbolReading(const SymbolCrop &crop, const core::OcrPage &page, cons
         return true;
     }
     if (!s.accent.isEmpty()) {
-        static const QRegularExpression accent(R"(^\\(?:widehat|hat|bar|tilde|dot|vec)(?:\{(\p{L})\}|(\p{L}))$)");
+        static const QRegularExpression accent(R"(^\\(?:widehat|hat|bar|tilde|dot|vec)(?:\{(\p{L})\}|(\p{L})))");
         const auto match = accent.match(text);
-        return match.hasMatch() && (native.text.front().isDigit() ||
-            match.captured(1)+match.captured(2)==native.text.front());
+        if (!match.hasMatch()) return false;
+        const auto base = match.captured(1)+match.captured(2);
+        const QChar body = QString(native.text.front()).normalized(QString::NormalizationForm_D).front();
+        if (!body.isDigit() && base!=body) return false;
+        if (s.run.isEmpty()) return match.capturedLength()==text.size();
+        text.replace(0,match.capturedLength(),QString(native.text.front()));
     }
     if (s.run.isEmpty()) return text==crop.matchedLetter;
     if (!text.startsWith(native.text.front()) || text.size()<3 ||
@@ -277,6 +297,8 @@ bool preferSymbolReading(const SymbolCrop &crop, const core::OcrPage &page, cons
     auto index = text.mid(2);
     if (index.startsWith('{') && index.endsWith('}')) index = index.mid(1,index.size()-2);
     else if (index.size()!=1) return false;
+    if (s.position==ScriptPosition::Superscript && s.run.size()==1 && native.text.contains('*'))
+        return index=="*" || index=="\\ast" || index=="\\star";
     static const QRegularExpression expression(R"(^[+\-−]?[\p{L}\d]+(?:[+\-−][\p{L}\d]+)*$)");
     if (!expression.match(index).hasMatch() || index.size()<s.run.size() || index.size()>s.run.size()+1 ||
         (s.minus && !index.contains('-') && !index.contains(QChar(0x2212))) ||
@@ -290,6 +312,10 @@ bool preferSymbolReading(const SymbolCrop &crop, const core::OcrPage &page, cons
         existing.front().start==1 && existing.front().length==tail.size() &&
         tail.size()>=s.run.size() && expression.match(tail).hasMatch() &&
         (s.dotted<0 || tail.contains('i') || tail.contains('j'));
-    return !complete || (tail!=index && (native.confidence<85 || reading.confidence>native.confidence));
+    // Isolated small capitals and lowercase letters can look identical.
+    // Keep the contextual case if that is the only proposed change.
+    if (complete && s.accent.isEmpty() && s.position==ScriptPosition::Superscript &&
+        tail.compare(index,Qt::CaseInsensitive)==0) return false;
+    return !s.accent.isEmpty() || !complete || (tail!=index && (native.confidence<85 || reading.confidence>native.confidence));
 }
 }

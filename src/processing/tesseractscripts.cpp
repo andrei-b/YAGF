@@ -204,10 +204,15 @@ std::optional<ScriptPosition> inferPosition(const QVector<Glyph> &line, int i, c
     const auto &previous = line[i - 1].box;
     const double gap = (box.left() - previous.right() - 1) / height;
     const double size = box.height() / height;
-    if (gap < -0.25 || gap > 0.45 || size < 0.35) return {};
+    if (gap < -0.25 || gap > 0.45) return {};
     const double top = (box.top() - baseline) / height;
     const double bottom = (box.bottom() + 1 - baseline) / height;
     const double centerOffset = (box.y() + box.height() / 2. - midline) / height;
+    if (ch=='*' && glyph.start==1 && word.front().isLetter() && size>=.20 && size<=.75 &&
+        box.width()>=.24*height && box.width()<=1.65*box.height() &&
+        centerOffset<=-.25 && bottom<=-.45 && box.left()>=previous.right()-.15*height)
+        return ScriptPosition::Superscript;
+    if (size < .35) return {};
     const bool lowered = centerOffset >= .20 && size <= 0.95 && bottom >= 0.20 && top >= -0.60;
 
     // Tesseract often reads a lowered letter as a wide comma or a dotted i as
@@ -226,32 +231,45 @@ std::optional<ScriptPosition> inferPosition(const QVector<Glyph> &line, int i, c
     return {};
 }
 
-// A lowered expression can include a thin sign and touching characters.
+// A script expression can include a thin sign and touching characters.
 // Group its entire transcription before the isolated-glyph reread stage.
 void refineRun(core::OcrPage &page, const QVector<Glyph> &line, int first, int end, const QImage &gray)
 {
     auto &word = page.words[line[first].word];
-    if (word.text.size()<2 || word.text.size()>8 || !word.text.front().isLetter() ||
+    if (word.text.size()<2 || word.text.size()>8 || end-first!=word.text.size() || !word.text.front().isLetter() ||
         word.sourceBoxes.size()>1) return;
     for (int j=first; j<end; ++j) if (line[j].position || line[j].length!=1) return;
     const auto scale = lineScale(line,first,true);
     if (scale.count<3) return;
     const auto symbol = measureInlineSymbol(gray,word,scale.height,scale.baseline,scale.midline);
     const int count = symbol.run.size();
-    const int length = word.text.size()-1-symbol.suffix.size();
-    if (!count || length<count || length>count+1 || (count==1 && symbol.dotted<0) ||
+    const bool stacked = !symbol.stackedLower.isEmpty();
+    const int start = stacked ? 2 : 1;
+    const int length = word.text.size()-start-symbol.suffix.size();
+    const bool star = length==1 && word.text[start]=='*' && symbol.position==ScriptPosition::Superscript;
+    if (!count || length<count || length>count+1 || (count==1 && symbol.dotted<0 && !star && !stacked) ||
         (count==1 && length!=1)) return;
     QRect ink;
     for (auto part : symbol.run) ink |= part;
     if (!word.bounds.contains(ink) || !word.bounds.intersects(symbol.base)) return;
-    for (int j=1; j<=length; ++j)
-        if (!word.text[j].isLetterOrNumber() && !QStringLiteral(";,−-+").contains(word.text[j])) return;
-    if (symbol.dotted>=0 && count==length &&
+    for (int j=start; j<start+length; ++j)
+        if (!star && !word.text[j].isLetterOrNumber() && !QStringLiteral(";,−-+").contains(word.text[j])) return;
+    if (stacked && (!word.bounds.contains(symbol.stackedLower) || !word.text[1].isLetterOrNumber() ||
+        !line[first+1].box.intersects(symbol.stackedLower) || !line[first+2].box.intersects(ink))) return;
+    if (symbol.position==ScriptPosition::Superscript && symbol.minus) {
+        const auto sign = std::ranges::find_if(symbol.run,[](QRect b){return b.width()>=3*b.height();});
+        if (sign==symbol.run.end() || count!=length) return;
+        const auto signIndex = start + (sign-symbol.run.begin());
+        if (!QStringLiteral("-−").contains(word.text[signIndex])) return;
+    }
+    if (!stacked && symbol.dotted>=0 && count==length &&
         QStringLiteral(";,it").contains(word.text[symbol.dotted+1])) {
         word.text[symbol.dotted+1] = 'i';
         word.originalText = word.text;
     }
-    word.scripts = {scriptBox(1,length,ink,word.bounds,symbol.position)};
+    word.scripts.clear();
+    if (stacked) word.scripts.append(scriptBox(1,1,symbol.stackedLower,word.bounds,ScriptPosition::Subscript));
+    word.scripts.append(scriptBox(start,length,ink,word.bounds,symbol.position));
 }
 
 void markLine(core::OcrPage &page, const QVector<Glyph> &line, bool infer, const QImage &gray)
@@ -450,6 +468,31 @@ Exponent negativeExponent(const core::OcrWord &word, const core::OcrWord &next, 
     return {minus, digit, shared};
 }
 
+// In small print a raised digit can touch a slanted capital. Split only
+// at a thin bridge above the body midline. A real question mark has ink
+// down to the baseline on the right, usually a separate dot.
+QRect touchingPower(const QImage &gray, QRect bounds)
+{
+    const auto parts = inkComponents(gray,bounds);
+    if (parts.isEmpty() || parts.size()>2) return {};
+    const QRect body = *std::ranges::max_element(parts,{},&QRect::height);
+    const int h = body.height();
+    if (h<12 || h>180 || body.width()<.85*h || body.width()>1.75*h ||
+        body.left()!=bounds.left() || body.height()<.85*bounds.height()) return {};
+    for (QRect other : parts)
+        if (other!=body && (other.left()<=body.right() || other.width()>.28*h || other.height()>.3*h)) return {};
+    for (int x=body.right()-qRound(.28*h); x>=body.left()+qRound(.48*h); --x) {
+        const auto bridge = inkBox(gray,{x,body.top(),1,h});
+        if (bridge.isEmpty() || bridge.height()>.12*h || bridge.bottom()>body.top()+.38*h) continue;
+        const auto left = inkBox(gray,{body.left(),body.top(),x-body.left(),h});
+        const auto right = inkBox(gray,{x,body.top(),body.right()-x+1,h});
+        if (left.height()<.69*h || left.top()<right.top()+.10*h || right.height()<.40*h ||
+            right.height()>.67*h || right.width()>.65*h || right.bottom()>body.bottom()-.32*h) continue;
+        return right;
+    }
+    return {};
+}
+
 // Empty pages can disappear from text output. Require a numbered TSV page for every crop.
 QStringList batchReadings(const QByteArray &tsv, int count)
 {
@@ -475,7 +518,7 @@ bool rereadScripts(core::OcrPage &page, const QImage &image, const QString &exec
                    const QString &directory, const QProcessEnvironment &environment,
                    const std::function<bool()> &interrupted)
 {
-    struct Target { int word, start; Exponent exponent; };
+    struct Target { int word, start; Exponent exponent; QRect touching = {}; };
     QVector<Target> targets;
     const QDir dir(directory);
     QByteArray files;
@@ -492,6 +535,14 @@ bool rereadScripts(core::OcrPage &page, const QImage &image, const QString &exec
     for (int i = 0; i < page.words.size(); ++i) {
         const auto &word = page.words.at(i);
         if (word.reviewed || word.text != word.originalText) continue;
+        if (word.scripts.isEmpty() && !word.layoutBlock && word.text.size()>=2 && word.text.size()<=3 &&
+            word.text[0].isUpper() && word.text[1]=='?' &&
+            (word.text.size()==2 || QStringLiteral(".,").contains(word.text[2])) &&
+            word.bounds.width()<=360 && word.bounds.height()<=200) {
+            if (gray.isNull()) gray = image.convertToFormat(QImage::Format_Grayscale8);
+            const auto ink = touchingPower(gray,word.bounds);
+            if (!ink.isEmpty() && !queue(ink,{i,1,{},ink})) return false;
+        }
         for (const auto &glyph : word.scripts) {
             if (interrupted()) return false;
             if (glyph.length != 1 || word.text[glyph.start].isSurrogate()) continue;
@@ -502,6 +553,11 @@ bool rereadScripts(core::OcrPage &page, const QImage &image, const QString &exec
                 if (parts.size() == 2 && !parts[0].intersects(parts[1]) &&
                     std::min(parts[0].height(), parts[1].height()) <= .3*box.height()) continue;
             }
+            // Tesseract also uses '*' for damaged digits. Only protect
+            // compact stars high above the body of a single variable.
+            if (word.text[glyph.start]=='*' && glyph.position==ScriptPosition::Superscript &&
+                glyph.start==1 && word.text.front().isLetter() && box.width()<=1.25*box.height() &&
+                box.height()<=.42*word.bounds.height() && box.top()<=word.bounds.top()+.1*word.bounds.height()) continue;
             if (word.text[glyph.start] != QChar(0x2212) && !queue(box, {i, glyph.start, {}})) return false;
         }
         if (!word.scripts.isEmpty() && i+1 < page.words.size()) {
@@ -536,8 +592,12 @@ bool rereadScripts(core::OcrPage &page, const QImage &image, const QString &exec
     for (int i = 0; i < targets.size(); ++i) {
         const auto &text = readings[i];
         if (text.size() != 1 || !text[0].isLetterOrNumber() || text[0].unicode() > 127) continue;
-        const auto &[index, start, exponent] = targets[i];
+        const auto &[index, start, exponent, touching] = targets[i];
         auto &word = page.words[index];
+        if (!touching.isEmpty()) {
+            if (!text[0].isDigit() || !word.scripts.isEmpty()) continue;
+            word.scripts.append(scriptBox(start,1,touching,word.bounds,ScriptPosition::Superscript));
+        }
         if (start < 0) {
             if (!text[0].isDigit()) continue;
             const auto sub = word.scripts.first().imageBox(word.bounds).toRect();

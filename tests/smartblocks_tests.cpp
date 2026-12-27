@@ -132,6 +132,113 @@ class SmartBlocksTests : public QObject {
     }
 
 private slots:
+    void pagePowersRequireMatchingInk()
+    {
+        auto p = reading({word(1,1,{10,10,64,24},"\\(S^{1}\\times{\\cal D}^{2}\\)"),
+                          word(1,2,{10,50,24,24},"Sl"),
+                          word(1,3,{10,90,24,24},"S$1"),
+                          word(1,4,{10,130,24,24},"S2"),
+                          word(1,5,{10,170,24,24},"S'"),
+                          word(1,6,{10,210,24,24},"Sl"),
+                          word(1,7,{10,250,24,24},"S")},{90,290});
+        p.words[0].layoutBlock=true;
+        p.words[5].reviewed=true;
+        QImage image(90,290,QImage::Format_Grayscale8);
+        image.fill(Qt::white);
+        QPainter painter(&image);
+        painter.fillRect(50,14,15,20,Qt::black);
+        painter.fillRect(67,10,7,12,Qt::black);
+        for (int i=0; i<p.words.size(); ++i) {
+            const int y = p.words[i].bounds.y();
+            painter.fillRect(10,y+4,15,20,Qt::black);
+            painter.fillRect(27,y,i==4 ? 3 : 7,i==4 ? 7 : 12,Qt::black);
+        }
+        painter.end();
+        processing::refinePageSymbols(p,image);
+        for (int i : {1,2,6}) {
+            QCOMPARE(p.words[i].htmlText(),"S<sup>1</sup>");
+            QCOMPARE(p.words[i].scripts.first().imageBox(p.words[i].bounds).toRect(),QRect(27,10+40*i,7,12));
+        }
+        QCOMPARE(p.words[3].text,"S2");
+        QCOMPARE(p.words[4].text,"S'");
+        QCOMPARE(p.words[5].text,"Sl");
+        processing::refinePageSymbols(p,image);
+        QCOMPARE(p.words[2].scripts.size(),1);
+    }
+
+    void protectNativeStarWhenFormulaChangesBase()
+    {
+        auto native = word(1,1,{10,10,24,24},"r*");
+        native.scripts={{1,1,{.75,0,.25,.25},core::ScriptPosition::Superscript}};
+        auto formula = word(1,1,native.bounds,"\\(T^{*}\\)");
+        formula.confidence=-1;
+        QImage image(60,50,QImage::Format_Grayscale8);
+        image.fill(Qt::white);
+        QPainter painter(&image);
+        painter.fillRect(10,14,16,20,Qt::black);
+        painter.fillRect(28,10,6,6,Qt::black);
+        painter.end();
+        QVERIFY(processing::keepNativePower(image,native,formula));
+        native.confidence=30;
+        QVERIFY(!processing::keepNativePower(image,native,formula));
+        formula.bounds.setRight(55);
+        QVERIFY(!processing::keepNativePower(image,native,formula));
+    }
+
+    void conflictingPowerExamplesLeaveQuoteAlone()
+    {
+        auto p=reading({word(1,1,{10,10,24,24},"\\(\\Lambda^{m}\\)"),
+                        word(1,2,{10,50,24,24},"\\(\\Lambda^{n}\\)"),
+                        word(1,3,{10,90,24,24},"A”")},{60,140});
+        p.words[0].layoutBlock=p.words[1].layoutBlock=true;
+        QImage image(60,140,QImage::Format_Grayscale8);
+        image.fill(Qt::white);
+        QPainter painter(&image);
+        for (int y : {10,50,90}) {
+            painter.fillRect(10,y+4,15,20,Qt::black);
+            painter.fillRect(27,y,7,12,Qt::black);
+        }
+        painter.end();
+        processing::refinePageSymbols(p,image);
+        QCOMPARE(p.words[2].htmlText(),"A”");
+        p.words[0].confidence=20;
+        processing::refinePageSymbols(p,image);
+        QCOMPARE(p.words[2].htmlText(),"Λ<sup>n</sup>");
+    }
+
+    void accentAndStarOccupyDifferentSlots()
+    {
+        auto p=reading({word(1,1,{20,14,24,26},"x*")},{80,60});
+        QImage image(80,60,QImage::Format_Grayscale8);
+        image.fill(Qt::white);
+        QPainter painter(&image);
+        painter.fillRect(20,20,16,20,Qt::black);
+        painter.fillRect(24,14,9,4,Qt::black);
+        painter.fillRect(38,15,6,5,Qt::black);
+        painter.end();
+        processing::SymbolCrop crop;
+        crop.words={0};
+        crop.symbol=processing::measureInlineSymbol(image,p.words[0],20,40,30);
+        QCOMPARE(crop.symbol.accent,QRect(24,14,9,4));
+        QCOMPARE(crop.symbol.run,QVector<QRect>({QRect(38,15,6,5)}));
+        QVERIFY(processing::preferSymbolReading(crop,p,word(1,1,{},"\\hat{x}^{\\ast}")));
+        for (auto bad : {"x^{*}","\\hat{x}","\\hat{x}^{2}","\\hat{y}^{*}"})
+            QVERIFY(!processing::preferSymbolReading(crop,p,word(1,1,{},bad)));
+    }
+
+    void isolatedModelCannotOverrideCaseAlone()
+    {
+        auto p=reading({word(1,1,{10,10,20,20},"pc")},{60,60});
+        p.words[0].confidence=30;
+        p.words[0].scripts={{1,1,{.6,0,.4,.4},core::ScriptPosition::Superscript}};
+        processing::SymbolCrop crop;
+        crop.words={0};
+        crop.symbol.position=core::ScriptPosition::Superscript;
+        crop.symbol.run={{22,10,8,8}};
+        QVERIFY(!processing::preferSymbolReading(crop,p,word(1,1,{},"p^{C}")));
+        QVERIFY(processing::preferSymbolReading(crop,p,word(1,1,{},"p^{2}")));
+    }
+
     void pageExamplesSeparateIndicesAndRecoverMissingCharacters()
     {
         auto p = reading({word(1,1,{10,10,75,25},"\\(H_{1}(E_{\\gamma})\\)"),

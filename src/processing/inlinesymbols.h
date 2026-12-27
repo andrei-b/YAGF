@@ -8,6 +8,8 @@
 namespace yagf::processing {
 struct InlineSymbol {
     QRect base, accent;
+    // When both slots are occupied, run contains the exponent.
+    QRect stackedLower;
     QVector<QRect> run;
     core::ScriptPosition position = core::ScriptPosition::Subscript;
     QString suffix;

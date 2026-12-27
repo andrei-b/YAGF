@@ -1274,6 +1274,8 @@ static std::expected<core::OcrPage, OcrError> recognizeBlocks(const QImage &imag
                 }
             }
             const auto &anchor = original.words[position];
+            if (settings.refineInlineScripts && inlineMath[crop] && span.size()==1 &&
+                keepNativePower(gray,anchor,formula)) continue;
             formula.block = anchor.block;
             formula.paragraph = anchor.paragraph;
             formula.line = anchor.line;

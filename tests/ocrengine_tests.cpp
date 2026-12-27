@@ -183,6 +183,78 @@ void testGroupedScriptRun()
     assert(word.scripts.first().imageBox(word.bounds).toRect()==QRect(68,31,43,13));
 }
 
+void testRaisedRuns()
+{
+    const auto detect=[](QString text, QVector<QRect> parts) {
+        yagf::core::OcrPage page;
+        page.words.append({1,1,1,1,{0,20,40,20},"Text","Text",90});
+        page.words.append({1,1,1,1,{50,10,60,40},text,text,90});
+        QByteArray xml = R"(<html>
+            <span class="ocrx_word" title="bbox 0 20 40 40">
+                <span class="ocrx_cinfo" title="x_bboxes 0 20 9 40">T</span>
+                <span class="ocrx_cinfo" title="x_bboxes 10 20 19 40">e</span>
+                <span class="ocrx_cinfo" title="x_bboxes 20 20 29 40">x</span>
+                <span class="ocrx_cinfo" title="x_bboxes 30 20 39 40">t</span>
+            </span>
+            <span class="ocrx_word" title="bbox 50 10 110 50">)";
+        QImage image(120,60,QImage::Format_Grayscale8);
+        image.fill(Qt::white);
+        QPainter painter(&image);
+        parts.prepend({50,20,16,20});
+        for (int i=0; i<parts.size(); ++i) {
+            const auto b = parts[i];
+            painter.fillRect(b,Qt::black);
+            xml += QString(R"(<span class="ocrx_cinfo" title="x_bboxes %1 %2 %3 %4">%5</span>)")
+                .arg(b.x()).arg(b.y()).arg(b.right()+1).arg(b.bottom()+1).arg(text[i]).toUtf8();
+        }
+        painter.end();
+        xml += "</span></html>";
+        QBuffer input(&xml);
+        assert(input.open(QIODevice::ReadOnly));
+        assert(applyHocrScripts(page,input,true,&image));
+        return page.words.last();
+    };
+    const QRect minus(68,18,11,2), digit(81,13,7,13), lower(68,31,9,13);
+    const auto stacked = detect("wi−1",{lower,minus,digit});
+    assert(stacked.htmlText()=="w<sub>i</sub><sup>−1</sup>" && stacked.scripts.size()==2);
+    assert(stacked.scripts[0].imageBox(stacked.bounds).toRect()==lower);
+    assert(stacked.scripts[1].imageBox(stacked.bounds).toRect()==(minus|digit));
+    const auto raised = detect("xn+1",{{68,16,8,10},{78,15,10,10},{90,13,7,13}});
+    assert(raised.scripts.size()==1 && raised.htmlText()=="x<sup>n+1</sup>");
+    assert(detect("x*",{{68,16,6,5}}).htmlText()=="x<sup>*</sup>");
+    assert(detect("x*",{{68,28,6,5}}).scripts.isEmpty());
+}
+
+void testTouchingPower()
+{
+    yagf::core::OcrPage page;
+    page.words.append({1,1,1,1,{10,10,22,20},"S?","S?",70});
+    page.words.append({1,1,1,1,{10,40,22,20},"S?","S?",70});
+    QImage image(60,70,QImage::Format_Grayscale8);
+    image.fill(Qt::white);
+    QPainter painter(&image);
+    for (int y : {10,40}) {
+        painter.fillRect(10,y+3,13,17,Qt::black);
+        painter.fillRect(23,y+4,1,1,Qt::black);
+        painter.fillRect(24,y,8,11,Qt::black);
+    }
+    painter.fillRect(27,56,4,4,Qt::black); // Real punctuation has a dot.
+    painter.end();
+    QTemporaryDir bin;
+    QFile script(bin.filePath("tesseract"));
+    assert(script.open(QIODevice::WriteOnly));
+    script.write(R"SH(#!/bin/sh
+[ "$(wc -l < "$1")" -eq 1 ] || exit 1
+printf '1\t1\t0\t0\t0\t0\t0\t0\t50\t78\t-1\t\n5\t1\t1\t1\t1\t1\t18\t18\t14\t42\t90\t2\n'
+)SH");
+    script.close();
+    assert(script.setPermissions(QFileDevice::ReadOwner | QFileDevice::ExeOwner));
+    assert(rereadScripts(page,image,script.fileName(),bin.path(),QProcessEnvironment::systemEnvironment(),
+                         [] { return false; }));
+    assert(page.words[0].htmlText()=="S<sup>2</sup>");
+    assert(page.words[1].htmlText()=="S?");
+}
+
 void testSplitNegativeExponent()
 {
     using yagf::core::ScriptPosition;
@@ -408,6 +480,8 @@ int main(int argc, char **argv)
     testInlineScriptContext();
     testInlineScriptMidline();
     testGroupedScriptRun();
+    testRaisedRuns();
+    testTouchingPower();
     testSplitNegativeExponent();
     testInlineScriptRefinement();
     TesseractEngine engine;

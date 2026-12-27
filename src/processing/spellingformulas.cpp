@@ -103,6 +103,7 @@ QVector<SpellingCandidate> spellingCandidates(const core::OcrPage &page, const Q
         if (gray.isNull()) gray = image.convertToFormat(QImage::Format_Grayscale8);
         const auto symbol = measureLineSymbol(gray,page.words,i);
         QRect ink = symbol.accent;
+        ink |= symbol.stackedLower;
         for (QRect part : symbol.run) ink |= part;
         if (!ink.isEmpty()) ink |= symbol.base;
         result.append({i,language,miss,assignments.contains(i),suspect || mathematicalReading(word.text),ink});
