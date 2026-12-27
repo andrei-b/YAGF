@@ -10,6 +10,7 @@
 #include "mathocrengine.h"
 #include "spellingformulas.h"
 #include "smartblocks.h"
+#include "nestedformula.h"
 #include "symbolshape.h"
 #include "specialistocr.h"
 #include "pagesource.h"
@@ -495,6 +496,17 @@ void DocumentProcessor::startOcrImage(const QString &path, const QImage &image,
             blocks.append(block);
         }
     }
+    // A selected mixed block owns its formula crops. Publish only one
+    // merged reading for the selection, even if a child was selected too.
+    if (savedPage && (!selected.isEmpty() || !region.isEmpty()) && !rawOutput && !tableService) {
+        const auto &all = savedPage->imageRegions;
+        for (auto &block : blocks)
+            if (core::nestedFormula(block, all)) block.detectedLabel = "inline_formula";
+        for (const auto &child : all)
+            if (core::nestedFormula(child, blocks) && std::ranges::find(blocks, child.id, &core::ImageRegion::id) == blocks.end())
+                blocks.append(child);
+        selected.removeIf([&](const auto &block){ return core::nestedFormula(block, blocks); });
+    }
     const bool manuallyTyped = std::ranges::any_of(blocks, [](const auto &block) {
         return !block.notText && !block.autoDetected && !block.content.isEmpty();
     });
@@ -583,7 +595,7 @@ void DocumentProcessor::startOcrImage(const QString &path, const QImage &image,
             }
             result.offset = bounded.topLeft();
             result.region = bounded;
-            if (blocks.size() == 1) result.blockId = blocks.first().id;
+            if (!blocks.isEmpty()) result.blockId = blocks.first().id;
             options=croppedOcrOptions(options,bounded);
             const auto owner = std::ranges::find(blocks,bounded,&core::ImageRegion::bounds);
             input = owner == blocks.end() ? input.copy(bounded) : owner->crop(input);

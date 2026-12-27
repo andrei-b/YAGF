@@ -2921,6 +2921,63 @@ int main(int argc, char **argv)
             assert(sample.corrected.size() == 2);
     }
 
+    // Nested formulas survive project reload and can be added manually.
+    {
+        QImage scan(230,110,QImage::Format_RGB32);
+        scan.fill(Qt::white);
+        QPainter ink(&scan);
+        for (int x : {26,36,46,56,110,120,130,140}) ink.fillRect(x,50,8,14,Qt::black);
+        ink.fillRect(77,50,9,14,Qt::black);
+        ink.fillRect(88,45,5,8,Qt::black);
+        ink.end();
+        const auto scanPath = directory.filePath("nested.png");
+        assert(scan.save(scanPath));
+        yagf::core::OcrDocument book;
+        book.sourcePath = scanPath;
+        yagf::core::OcrPage page;
+        page.width = page.sourceWidth = scan.width();
+        page.height = page.sourceHeight = scan.height();
+        page.imageRegions = {{"parent",{10,15,200,80},"eng",false,"mixed"}};
+        page.words.append({1,1,1,1,{26,50,38,14},"test","test",99,true});
+        page.rebuildHierarchy();
+        book.replacePage(page);
+        const auto project = directory.filePath("nested.yagf.json");
+        assert(yagf::core::ProjectFile::save(project,book,&error));
+        yagf::ui::MainWindow window;
+        window.loadProject(project);
+        window.show();
+        auto *action = window.findChild<QAction *>("reanalyzeMixedBlocksAction");
+        auto *view = window.findChild<yagf::ui::PageView *>("pagePreview");
+        auto *list = window.findChild<QListWidget *>("imageRegions");
+        assert(action && view && list);
+        waitUi([&]{return action->isEnabled() && list->count()==1;});
+        action->trigger();
+        assert(list->count()==2 && list->item(1)->text().contains("Inline formula"));
+        for (auto *a : window.findChildren<QAction *>())
+            if (a->text()=="Save project") a->trigger();
+        yagf::core::OcrDocument saved;
+        assert(yagf::core::ProjectFile::load(project,&saved,&error));
+        assert(saved.page(1)->words[0].reviewed);
+        const auto &blocks = saved.page(1)->imageRegions;
+        assert(blocks.size()==2 && blocks[0].bounds==page.imageRegions[0].bounds);
+        assert(blocks[1].content=="math" && blocks[1].bounds.contains(QRect(77,45,16,19)));
+        for (auto *a : window.findChildren<QAction *>())
+            if (a->shortcut()==QKeySequence::Undo) a->trigger();
+        assert(list->count()==1);
+        view->findChild<QAction *>("selectWordsAction")->setChecked(false);
+        view->fitPage();
+        const auto from = view->mapFromScene(70,40), to = view->mapFromScene(100,70);
+        QTest::mousePress(view->viewport(),Qt::LeftButton,Qt::AltModifier,from);
+        QTest::mouseMove(view->viewport(),to);
+        QTest::mouseRelease(view->viewport(),Qt::LeftButton,Qt::AltModifier,to);
+        assert(list->count()==2 && list->item(1)->text().contains("Inline formula"));
+        assert(!action->isEnabled());
+        QTest::mouseClick(view->viewport(),Qt::LeftButton,{},view->mapFromScene(40,50));
+        assert(action->isEnabled());
+        action->trigger();
+        assert(list->count()==2);
+    }
+
     // Formula growth edits OCR crops as one undoable page edit.
     {
         QImage scan(160,100,QImage::Format_RGB32);

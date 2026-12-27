@@ -10,6 +10,7 @@
 #include "verifiedsampleexporter.h"
 #include "mainwindow.h"
 #include "overlapreading.h"
+#include "nestedformula.h"
 #include "regionoutline.h"
 #include <QScopeGuard>
 #include "blockminiaturelist.h"
@@ -514,7 +515,7 @@ void PageView::mousePressEvent(QMouseEvent *event)
             }
         }
         if (auto *item = qgraphicsitem_cast<QGraphicsRectItem *>(itemAt(event->pos()));
-            item && item->data(1).isValid()) {
+            item && item->data(1).isValid() && !event->modifiers().testFlag(Qt::AltModifier)) {
             const int index = item->data(1).toInt();
             const bool toggle = event->modifiers().testFlag(Qt::ShiftModifier) ||
                                 event->modifiers().testFlag(Qt::ControlModifier);
@@ -563,7 +564,11 @@ QRect PageView::constrainBlock(const QRectF &from,const QRectF &to) const
     for (auto *item : scene()->items()) {
         auto *other = dynamic_cast<RegionOutline *>(item);
         if (!other || other == moving || !from.united(to).intersects(other->rect())) continue;
-        const auto shape = other->blockAt(other->rect().toRect()).shape();
+        const auto block = other->blockAt(other->rect().toRect());
+        const auto shape = block.shape();
+        if (!moving && !block.notText && block.content == "mixed" && shape.contains(regionAnchor.toPoint())) continue;
+        if (moving && (core::containsFormula(block, moving->blockAt(start)) ||
+                       core::containsFormula(moving->blockAt(start), block))) continue;
         compound |= shape.rectCount()>1;
         boxes.append(other->rect());
         if (!ink.shapeConflicts(startShape,shape)) obstacles.append(shape);
@@ -814,10 +819,14 @@ MainWindow::MainWindow()
     aiPageAreasAction->setEnabled(false);
     aiSplitBlockAction=pageToolsMenu->addAction(aiPageAreasIcon(),tr("AI split selected block…"),this,&MainWindow::splitSelectedBlockWithAi);
     aiSplitBlockAction->setObjectName("aiSplitBlockAction");aiSplitBlockAction->setEnabled(false);
-    refineFormulaAction = pageToolsMenu->addAction(tr("Refine formula blocks"), this, &MainWindow::refineFormulaBlocks);
+    refineFormulaAction = pageToolsMenu->addAction(tr("Refine formula blocks"), this, [this] { refineFormulaBlocks(false); });
     refineFormulaAction->setObjectName("refineFormulaBlocksAction");
     refineFormulaAction->setStatusTip(tr("Fit neighboring line boundaries around tall characters and formula limits."));
     refineFormulaAction->setEnabled(false);
+    reanalyzeMixedAction = pageToolsMenu->addAction(tr("Reanalyze Text + math"), this, [this] { refineFormulaBlocks(true); });
+    reanalyzeMixedAction->setObjectName("reanalyzeMixedBlocksAction");
+    reanalyzeMixedAction->setStatusTip(tr("Find inline formulas inside selected Text + math blocks, or all mixed blocks if none are selected."));
+    reanalyzeMixedAction->setEnabled(false);
     verification = new VerificationController(this, document);
     auto *queueAction = reviewToolsMenu->addAction(tr("Document navigator"), verification, &VerificationController::show);
     queueAction->setShortcut(QKeySequence(QStringLiteral("Ctrl+Shift+J")));
@@ -1238,6 +1247,7 @@ MainWindow::MainWindow()
     splitMenu->addAction(aiPageAreasAction);
     splitMenu->addAction(aiSplitBlockAction);
     splitMenu->addAction(refineFormulaAction);
+    splitMenu->addAction(reanalyzeMixedAction);
     splitOptions->setMenu(splitMenu);
     splitRow->addWidget(splitOptions);
     blocksLayout->addLayout(splitRow);
@@ -1302,6 +1312,7 @@ MainWindow::MainWindow()
         menu->addAction(aiPageAreasAction);
         menu->addAction(aiSplitBlockAction);
         menu->addAction(refineFormulaAction);
+        menu->addAction(reanalyzeMixedAction);
         button->setMenu(menu);
         button->setPopupMode(QToolButton::MenuButtonPopup);
     }
@@ -1815,6 +1826,8 @@ MainWindow::MainWindow()
                 kept = std::move(before);
                 kept += newPage.words;
                 kept += after;
+            } else if (core::nestedFormula(selectedArea, merged.imageRegions)) {
+                for (auto word : newPage.words) core::insertOverlapWord(kept, std::move(word));
             } else {
                 for (const OcrWord &word : newPage.words) kept.insert(insertion++, word);
             }
@@ -3567,17 +3580,20 @@ void MainWindow::showDocument()
         box->setBrush(QColor(35,160,70,35));
         box->setData(1, i);
         box->setData(2, region.notText);
-        box->setZValue(4);
+        const bool nested = core::nestedFormula(region, page->imageRegions);
+        box->setZValue(nested ? 5 : 4);
         box->setAcceptedMouseButtons(Qt::NoButton);
         const auto role = region.layoutRole();
-        const auto label = !role.isEmpty() ? layoutRoleLabel(role) :
+        const auto label = nested ? tr("Inline formula") : !role.isEmpty() ? layoutRoleLabel(role) :
             region.content == "picture" ? tr("Picture") : region.notText ? tr("Not a text") : contentLabel(region.content);
-        box->setToolTip(tr("Region %1 · %2").arg(i + 1).arg(label));
+        auto tip = tr("Region %1 · %2").arg(i + 1).arg(label);
+        if (region.content == "mixed") tip += tr("\nAlt-drag inside this block to draw a Math block.");
+        box->setToolTip(tip);
         imageRegionBoxes.append(box);
         QString language = region.content == "picture" ? tr("Picture") : region.notText ? tr("Not a text") :
             region.language.isEmpty() ? tr("Page language") : region.language;
         if (!region.notText && !region.content.isEmpty())
-            language = contentLabel(region.content) + QStringLiteral(" · ") + language;
+            language = (nested ? tr("Inline formula") : contentLabel(region.content)) + QStringLiteral(" · ") + language;
         if (!role.isEmpty())
             language = layoutRoleLabel(role) + QStringLiteral(" · ") + language;
         auto *item = new QListWidgetItem(QIcon(QPixmap::fromImage(region.crop(regionPreview)
@@ -3657,11 +3673,22 @@ void MainWindow::selectRegion(const QRectF &bounds)
     const QRect area = bounds.toAlignedRect().intersected(scene->sceneRect().toAlignedRect());
     if (area.width() < 8 || area.height() < 8) return;
     OcrPage edited = document.page(currentPage) ? *document.page(currentPage) : OcrPage{};
-    for (const auto &region : edited.imageRegions)
-        if (view->pageInk().shapeConflicts(area, region.shape())) {
+    ImageRegion added;
+    added.id = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    added.bounds = area;
+    added.content = "math";
+    bool nested = false;
+    for (auto &region : edited.imageRegions) {
+        if (core::containsFormula(region, added)) {
+            nested = true;
+            added.language = region.language;
+            region.autoDetected = false;
+        } else if (view->pageInk().shapeConflicts(area, region.shape())) {
             statusBar()->showMessage(tr("Blocks may share a small blank margin. Move the edge away from the neighboring content."), 5000);
             return;
         }
+    }
+    if (!nested) added.content.clear();
     if (edited.imageRegions.size() >= 1000) { showError(tr("This page has too many regions.")); return; }
     if (edited.width == 0) {
         edited.id = QStringLiteral("page-%1").arg(currentPage);
@@ -3674,7 +3701,7 @@ void MainWindow::selectRegion(const QRectF &bounds)
         edited.preprocessing = displayedPreprocessing;
         edited.renderDpi = processing::isPagedSource(originalPath) ? processor.renderedDpi(currentPage) : 150;
     }
-    edited.imageRegions.append({QUuid::createUuid().toString(QUuid::WithoutBraces), area});
+    edited.imageRegions.append(added);
     selectedRegionIds = {edited.imageRegions.last().id};
     selectedImageRegion = static_cast<int>(edited.imageRegions.size()) - 1;
     commitBlockEdit(std::move(edited), tr("Add image region"));
@@ -3747,6 +3774,9 @@ void MainWindow::refreshImageToolbar()
     aiPageAreasAction->setEnabled(ready);
     const auto *page = document.page(currentPage);
     aiSplitBlockAction->setEnabled(ready && page && selectedRegionIds.size()==1);
+    reanalyzeMixedAction->setEnabled(ready && page && std::ranges::any_of(page->imageRegions, [&](const ImageRegion &r) {
+        return !r.notText && r.content == "mixed" && (!selected || selectedRegionIds.contains(r.id));
+    }));
     refineFormulaAction->setEnabled(ready && page && std::ranges::any_of(page->imageRegions, [](const ImageRegion &r) {
         return !r.notText && r.content != "picture";
     }));
@@ -3787,7 +3817,9 @@ void MainWindow::moveImageRegion(int index, const QRectF &bounds)
     auto moved = page->imageRegions[index];
     moved.resizeBounds(area);
     for (int i = 0; i < page->imageRegions.size(); ++i)
-        if (i != index && view->pageInk().shapeConflicts(moved.shape(), page->imageRegions[i].shape())) { showDocument(); return; }
+        if (i != index && !core::containsFormula(moved, page->imageRegions[i]) &&
+            !core::containsFormula(page->imageRegions[i], moved) &&
+            view->pageInk().shapeConflicts(moved.shape(), page->imageRegions[i].shape())) { showDocument(); return; }
     OcrPage edited = *page;
     edited.imageRegions[index] = std::move(moved);
     markBlockEdited(edited.imageRegions[index]);
@@ -3969,7 +4001,7 @@ void MainWindow::classifyPageAreas()
     status->setText(tr("Page areas updated. Review the blocks, then Recognize to refresh the OCR text."));
 }
 
-void MainWindow::refineFormulaBlocks()
+void MainWindow::refineFormulaBlocks(bool reanalyze)
 {
     if (processor.isBusy() || exportBusy || projectLoading || !maybeApplyEditor()) return;
     const auto *page = document.page(currentPage);
@@ -3978,12 +4010,15 @@ void MainWindow::refineFormulaBlocks()
     if (image.isNull()) { showError(tr("Could not read the page image for formula refinement.")); return; }
 
     std::stop_source cancellation;
-    QProgressDialog progress(tr("Finding inline formulas and refining adjacent line boundaries…"), tr("Cancel"), 0, 0, this);
+    QProgressDialog progress(reanalyze ? tr("Finding formulas inside Text + math blocks…") :
+        tr("Finding inline formulas and refining adjacent line boundaries…"), tr("Cancel"), 0, 0, this);
     progress.setWindowModality(Qt::WindowModal);
     QFutureWatcher<QVector<ImageRegion>> watcher;
     connect(&watcher, &QFutureWatcherBase::finished, &progress, &QDialog::accept);
     connect(&progress, &QProgressDialog::canceled, this, [&] { cancellation.request_stop(); });
-    watcher.setFuture(QtConcurrent::run(processing::refineFormulaRegions, image, page->imageRegions, page->words, cancellation.get_token()));
+    if (reanalyze)
+        watcher.setFuture(QtConcurrent::run(processing::reanalyzeMixedBlocks, image, page->imageRegions, page->words, selectedRegionIds, cancellation.get_token()));
+    else watcher.setFuture(QtConcurrent::run(processing::refineFormulaRegions, image, page->imageRegions, page->words, cancellation.get_token()));
     if (progress.exec() != QDialog::Accepted) cancellation.request_stop();
     watcher.waitForFinished();
     if (cancellation.stop_requested()) return;
@@ -3992,11 +4027,17 @@ void MainWindow::refineFormulaBlocks()
     const bool changed = regions.size() != page->imageRegions.size() ||
         !std::ranges::equal(regions, page->imageRegions, [](const auto &a,const auto &b){return a.bounds==b.bounds && a.parts==b.parts;});
     if (!changed) {
-        status->setText(tr("No inline formula splits or line boundary changes found."));
+        status->setText(reanalyze ? tr("No new inline formulas found.") : tr("No inline formula splits or line boundary changes found."));
         return;
     }
     OcrPage edited = *page;
     edited.imageRegions = std::move(regions);
+    if (reanalyze) {
+        const auto count = edited.imageRegions.size() - page->imageRegions.size();
+        commitBlockEdit(std::move(edited), tr("Reanalyze Text + math"));
+        status->setText(tr("Added %n inline formula(s). Review the outlines, then choose Recognize.", nullptr, count));
+        return;
+    }
     selectedRegionIds.clear();
     selectedImageRegion = -1;
     commitBlockEdit(std::move(edited), tr("Refine formula blocks"));
@@ -4201,6 +4242,7 @@ void MainWindow::showBlockContextMenu(int index, const QPoint &globalPosition)
     menu.addAction(intelligenceAction);
     menu.addAction(aiSplitBlockAction);
     menu.addAction(refineFormulaAction);
+    menu.addAction(reanalyzeMixedAction);
     auto *copy=menu.addAction(QIcon::fromTheme("edit-copy",style()->standardIcon(QStyle::SP_FileIcon)),tr("Copy block as image"));
     copy->setObjectName("copyBlockImageAction");
     copy->setIconVisibleInMenu(true);

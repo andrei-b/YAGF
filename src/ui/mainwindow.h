@@ -166,7 +166,7 @@ private:
     std::expected<processing::LayoutPage, QString> prepareCurrentLayoutPage(const QImage &image, core::OcrPage page);
     void classifyPageAreas();
     void splitSelectedBlockWithAi();
-    void refineFormulaBlocks();
+    void refineFormulaBlocks(bool reanalyze);
     QImage displayedPageImage() const;
     void commitBlockEdit(core::OcrPage edited, const QString &label);
     bool captureLayoutEdit(core::OcrPage &page, const QImage &image,
@@ -178,6 +178,7 @@ private:
     QAction *nativeTrainingAction = nullptr;
     QAction *aiPageAreasAction = nullptr;
     QAction *aiSplitBlockAction = nullptr;
+    QAction *reanalyzeMixedAction = nullptr;
     QAction *refineFormulaAction = nullptr;
     void configureOcrEngine();
     void configureOcrServices();

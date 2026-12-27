@@ -1,4 +1,5 @@
 #include "formulagrowth.h"
+#include "nestedformula.h"
 #include "compactassignment.h"
 #include "formulatext.h"
 
@@ -339,7 +340,8 @@ QVector<core::ImageRegion> growFormulaBlocks(const QImage &image,
     auto result = blocks;
     const auto gray = image.convertToFormat(QImage::Format_Grayscale8);
     for (int i = 0; i < blocks.size() && !stop.stop_requested(); ++i)
-        if (isFormula(blocks[i]) && result[i].parts.isEmpty()) growOne(gray,result,i,stop);
+        if (isFormula(blocks[i]) && result[i].parts.isEmpty() && !core::nestedFormula(blocks[i],blocks))
+            growOne(gray,result,i,stop);
     if (stop.stop_requested()) return blocks;
     for (qsizetype i = result.size(); i-- > 0;)
         if (result[i].bounds.isEmpty() && !blocks[i].bounds.isEmpty()) result.removeAt(i);
@@ -659,14 +661,148 @@ void refineLineShapes(const QImage &image, QVector<ImageRegion> &blocks, std::st
 {
     const auto gray = image.convertToFormat(QImage::Format_Grayscale8);
     if (gray.isNull()) return;
+    QSet<int> nested;
+    for (int i = 0; i < blocks.size(); ++i)
+        if (core::nestedFormula(blocks[i], blocks) || core::hasNestedFormulas(blocks[i], blocks)) nested.insert(i);
     for (int i=0; i<blocks.size() && !stop.stop_requested(); ++i) {
-        if (blocks[i].notText || blocks[i].content=="picture") continue;
+        if (nested.contains(i) || blocks[i].notText || blocks[i].content=="picture") continue;
         for (int j=i+1; j<blocks.size() && !stop.stop_requested(); ++j) {
-            if (blocks[j].notText || blocks[j].content=="picture") continue;
+            if (nested.contains(j) || blocks[j].notText || blocks[j].content=="picture") continue;
             const bool firstAbove = blocks[i].bounds.top() < blocks[j].bounds.top();
             refineLinePair(gray,blocks[firstAbove ? i : j],blocks[firstAbove ? j : i],blocks);
         }
     }
+}
+
+namespace {
+// Find a short, displaced run immediately to the right of an isolated base.
+// Estimate the body height and baseline locally so neighboring lines, headings
+// and a small page skew don't determine the threshold for the entire block.
+QVector<QRect> scriptClusters(const QImage &gray, std::stop_token stop)
+{
+    auto [glyphs, threshold] = components(gray, gray.rect());
+    std::ranges::sort(glyphs, {}, [](const Glyph &g) { return g.box.left(); });
+    const auto median = [](QVector<int> &values) {
+        auto middle = values.begin() + values.size()/2;
+        std::nth_element(values.begin(), middle, values.end());
+        return *middle;
+    };
+    QVector<QRect> result;
+    for (int i = 0; i < glyphs.size(); ++i) {
+        if (stop.stop_requested()) return {};
+        const QRect base = glyphs[i].box;
+        const int h = base.height();
+        if (h < 7 || base.width() < .18*h || base.width() > 1.5*h) continue;
+        QVector<int> heights, bottoms;
+        bool joined = false;
+        const auto first = std::ranges::lower_bound(glyphs, base.left()-8*h, {}, [](const Glyph &g){return g.box.left();});
+        for (auto it = first; it != glyphs.end() && it->box.left() <= base.right()+8*h; ++it) {
+            const QRect b = it->box;
+            if (b == base || b.height() < .65*h || b.height() > 1.55*h ||
+                std::abs(b.bottom()-base.bottom()) > .32*h) continue;
+            if (b.right() < base.left() && base.left()-b.right()-1 <= .22*h) joined = true;
+            heights.append(b.height());
+            bottoms.append(b.bottom());
+        }
+        if (joined || heights.size() < 3) continue;
+        const int em = median(heights), baseline = median(bottoms);
+        if (std::abs(base.bottom()-baseline) > .2*em) continue;
+        QRect scripts;
+        for (int j = i+1; j < glyphs.size(); ++j) {
+            const auto &g = glyphs[j];
+            const QRect b = g.box;
+            const int right = std::max(base.right(), scripts.right());
+            if (b.left()-right-1 > .35*em || b.left() > base.right()+1.6*em) break;
+            if (b.left() < base.right() || b.height() < .38*em || b.height() > .83*em ||
+                b.width() < .14*em || b.width() > em || g.ink < .06*em*em) continue;
+            // A comma starts near the baseline and tapers into a thin tail.
+            if (b.top() >= baseline-.35*em && b.height() <= .62*em && b.width() <= .4*em) {
+                int tail = 0;
+                const int rows = std::max(1, b.height()/3);
+                for (int y = b.bottom(); y > b.bottom()-rows; --y)
+                    for (int x = b.left(); x <= b.right(); ++x)
+                        tail += gray.constScanLine(y)[x] <= threshold;
+                if (tail*b.height() < g.ink*rows) continue;
+            }
+            const double shift = double(b.bottom()-baseline)/em;
+            if ((shift < -.43 && shift >= -1.05) || (shift > .18 && shift <= .55)) scripts |= b;
+        }
+        if (scripts.isEmpty()) continue;
+        // A dot or accent over a normal letter, or a footnote on a word.
+        const bool attached = std::ranges::any_of(glyphs, [&](const Glyph &g) {
+            const QRect b = g.box;
+            return b != base && b.height() >= .65*em && std::abs(b.bottom()-baseline) <= .17*em &&
+                b.left() >= base.right() && b.left() <= scripts.right()+.2*em;
+        });
+        if (!attached) result.append(base | scripts);
+    }
+    return result;
+}
+}
+
+QVector<ImageRegion> reanalyzeMixedBlocks(const QImage &image, const QVector<ImageRegion> &regions,
+    const QVector<core::OcrWord> &words, const QSet<QString> &selected, std::stop_token stop)
+{
+    auto result = regions;
+    const auto gray = image.convertToFormat(QImage::Format_Grayscale8);
+    for (int i = 0; i < regions.size() && result.size() < 1000; ++i) {
+        if (stop.stop_requested()) return regions;
+        const auto &parent = regions[i];
+        if (parent.notText || parent.content != "mixed" || (!selected.isEmpty() && !selected.contains(parent.id)) ||
+            !gray.rect().contains(parent.bounds) || parent.bounds.isEmpty() ||
+            qint64(parent.bounds.width())*parent.bounds.height() > 8000000) continue;
+        const auto pixels = parent.crop(gray).convertToFormat(QImage::Format_Grayscale8);
+        const auto origin = parent.bounds.topLeft();
+        auto hints = paragraphFormulaWindows(pixels, pixels.rect(), stop);
+        hints += scriptClusters(pixels, stop);
+        QRegion protectedInk;
+        for (const auto &word : words) {
+            if (word.geometryInferred || word.bounds.isEmpty() || !parent.bounds.contains(word.bounds)) continue;
+            const auto local = word.bounds.translated(-origin);
+            if (word.reviewed) { protectedInk |= local; continue; }
+            const auto text = core::formulaSourceText(word).trimmed();
+            const auto spans = core::mathTextSpans(text);
+            const auto scripts = word.inlineScripts();
+            if ((spans.size() == 1 && spans.front().length == text.size()) || compactAssignment(text) ||
+                (!scripts.empty() && scripts.front().start == 1 && !text.isEmpty() && text.size() <= 5 && text.front().isLetter()))
+                hints.append(local);
+        }
+        // Combine independent evidence for the same expression before adding
+        // margins. Never overwrite an existing crop or a corrected word.
+        QVector<QRect> merged;
+        for (auto box : hints) {
+            for (qsizetype j = merged.size(); j-- > 0;)
+                if (merged[j].intersects(box)) box |= merged.takeAt(j);
+            merged.append(box);
+        }
+        const auto shape = parent.shape();
+        for (const auto &box : merged) {
+            if (stop.stop_requested()) return regions;
+            if (result.size() >= 1000) break;
+            if (box.isEmpty() || protectedInk.intersects(box) || inkBox(pixels, box).isEmpty()) continue;
+            const int pad = std::clamp(box.height()/10, 1, 5);
+            const auto padded = box.adjusted(-pad,-pad,pad,pad) & pixels.rect();
+            const auto clean = [&](QRect area) {
+                for (const auto &strip : QRegion(area) - box)
+                    if (!inkBox(pixels,strip).isEmpty()) return false;
+                return true;
+            };
+            const auto bounds = (clean(padded) ? padded : box).translated(origin);
+            if (bounds == parent.bounds || !(QRegion(bounds)-shape).isEmpty() ||
+                std::ranges::any_of(result, [&](const auto &other) {
+                    return &other != &result.at(i) && other.bounds.intersects(bounds) && other.shape().intersects(bounds);
+                })) continue;
+            result[i].autoDetected = false;
+            ImageRegion child;
+            child.id = QUuid::createUuid().toString(QUuid::WithoutBraces);
+            child.bounds = bounds;
+            child.language = parent.language;
+            child.content = "math";
+            child.detectedLabel = "inline_formula_geometry";
+            result.append(std::move(child));
+        }
+    }
+    return stop.stop_requested() ? regions : result;
 }
 
 QVector<core::ImageRegion> refineFormulaRegions(const QImage &image,
@@ -689,7 +825,7 @@ QVector<core::ImageRegion> refineFormulaRegions(const QImage &image,
         if (stop.stop_requested()) return regions;
         const auto &parent = grown[i];
         QVector<InlinePart> parts;
-        if (!parent.notText && (parent.content.isEmpty() || parent.content=="text" || parent.content=="mixed")) {
+        if (!parent.notText && !core::hasNestedFormulas(parent, grown) && (parent.content.isEmpty() || parent.content=="text" || parent.content=="mixed")) {
             const bool compound = !parent.parts.isEmpty();
             const auto pixels = compound ? parent.crop(gray).convertToFormat(QImage::Format_Grayscale8) : gray;
             const auto offset = compound ? parent.bounds.topLeft() : QPoint();

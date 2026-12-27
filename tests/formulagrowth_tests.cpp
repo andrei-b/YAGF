@@ -48,6 +48,75 @@ struct Sample {
 class FormulaGrowthTests : public QObject {
     Q_OBJECT
 private slots:
+    void mixedReanalysisFindsDisplacedScripts()
+    {
+        QImage image(260,120,QImage::Format_Grayscale8);
+        image.fill(Qt::white);
+        QPainter ink(&image);
+        for (int y : {25,81}) {
+            for (int x : {26,36,46,56,110,120,130,140,150}) ink.fillRect(x,y,8,14,Qt::black);
+            ink.fillRect(77,y,9,14,Qt::black);
+            ink.fillRect(88,y == 25 ? y-5 : y+10,5,8,Qt::black);
+            ink.fillRect(160,y+11,3,3,Qt::black); // period
+            ink.fillRect(131,y-5,3,3,Qt::black);  // dot over a letter
+        }
+        ink.end();
+        const QVector<ImageRegion> original{block("top",{12,8,200,43},"mixed"),block("bottom",{12,66,200,45},"mixed")};
+        using yagf::processing::reanalyzeMixedBlocks;
+        auto top = reanalyzeMixedBlocks(image,original,{},{"top"});
+        QCOMPARE(top.size(),3);
+        QCOMPARE(top[0].bounds,original[0].bounds);
+        QCOMPARE(top[0].content,"mixed");
+        QVERIFY(!top[0].autoDetected && top[1].autoDetected);
+        QCOMPARE(top[2].content,"math");
+        QCOMPARE(top[2].language,"rus");
+        QVERIFY(top[2].bounds.contains(QRect(77,20,16,19)));
+        auto both = reanalyzeMixedBlocks(image,top);
+        QCOMPARE(both.size(),4);
+        QCOMPARE(both[2].id,top[2].id);
+        QVERIFY(both[3].bounds.contains(QRect(77,81,16,18)));
+        QCOMPARE(reanalyzeMixedBlocks(image,both).size(),4);
+        const auto refined = yagf::processing::refineFormulaRegions(image,both);
+        QCOMPARE(refined.size(),4);
+        for (int i=0; i<4; ++i) QCOMPARE(refined[i].bounds,both[i].bounds);
+        auto masked = original;
+        masked[0].setShape(masked[0].shape() - QRect(74,16,25,26));
+        masked[1].content = "text";
+        QCOMPARE(reanalyzeMixedBlocks(image,masked).size(),2);
+        QVector<yagf::core::OcrWord> corrected{{1,1,1,1,{77,20,16,19},"x2","x2",99,true}};
+        QCOMPARE(reanalyzeMixedBlocks(image,original,corrected,{"top"}).size(),2);
+        std::stop_source stop;
+        stop.request_stop();
+        QCOMPARE(reanalyzeMixedBlocks(image,original,{}, {}, stop.get_token()).size(),2);
+    }
+
+    void mixedReanalysisKeepsThreeCompleteExpressionsInScannedProse()
+    {
+        QImage image(QStringLiteral(MATH_FIXTURE_DIR "/regressions/context/calculus-inline-paragraph.png"));
+        QVERIFY(!image.isNull());
+        const auto regions = yagf::processing::reanalyzeMixedBlocks(image,{block("paragraph",image.rect(),"mixed")});
+        QCOMPARE(regions.size(),4);
+        QCOMPARE(regions.first().bounds,image.rect());
+        for (const QRect expected : {QRect(347,58,115,34),QRect(233,97,72,34),QRect(123,174,82,34)})
+            QCOMPARE(std::ranges::count_if(regions, [&](const auto &r) {
+                return r.content == "math" && r.bounds.contains(expected.adjusted(1,1,-1,-1)) &&
+                    expected.adjusted(-4,-4,4,4).contains(r.bounds);
+            }),1);
+    }
+
+    void mixedReanalysisIgnoresProseAndWordFootnotes()
+    {
+        QImage image(180,70,QImage::Format_Grayscale8);
+        image.fill(Qt::white);
+        QPainter ink(&image);
+        for (int x : {10,20,30,40,70,80,90,100}) ink.fillRect(x,25,8,14,Qt::black);
+        ink.fillRect(50,20,5,8,Qt::black);
+        ink.fillRect(110,35,3,6,Qt::black);
+        ink.end();
+        auto parent = block("prose",image.rect(),"mixed");
+        QCOMPARE(yagf::processing::reanalyzeMixedBlocks(image,{parent}).size(),1);
+    }
+
     void takesLimitsFromBothNeighbors()
     {
         Sample s;

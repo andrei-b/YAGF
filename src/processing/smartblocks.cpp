@@ -1,5 +1,6 @@
 #include "smartblocks.h"
 #include "overlapreading.h"
+#include "nestedformula.h"
 #include "regiongeometry.h"
 #include "mathsymbols.h"
 #include "recognitionrecorder.h"
@@ -655,7 +656,7 @@ static std::expected<core::OcrPage, OcrError> recognizeBlocks(const QImage &imag
     }
     const core::RegionInk ink(gray);
     QRegion seen, sharedAreas;
-    for (const auto &region : regions) if (!region.notText) {
+    for (const auto &region : regions) if (!region.notText && !core::nestedFormula(region, regions)) {
         const auto shape = region.shape();
         sharedAreas |= seen & shape;
         seen |= shape;
@@ -843,7 +844,7 @@ static std::expected<core::OcrPage, OcrError> recognizeBlocks(const QImage &imag
     };
     const auto analyzeRegion = [&](const core::ImageRegion &region) -> std::expected<QVector<Row>, OcrError> {
         const QRect box = region.bounds.intersected(gray.rect());
-        const bool inlineFormula = region.detectedLabel == "inline_formula" || region.detectedLabel == "inline_formula_geometry" ||
+        const bool inlineFormula = core::nestedFormula(region, regions) || region.detectedLabel == "inline_formula" || region.detectedLabel == "inline_formula_geometry" ||
                                    region.detectedLabel == "embedding";
         if (!box.isEmpty() && region.content == "math" && (inlineFormula || region.detectedLabel == "display_formula" || region.detectedLabel == "isolated" || !region.parts.isEmpty())) {
             // The accepted crop is one expression, even if native OCR gives
@@ -897,6 +898,16 @@ static std::expected<core::OcrPage, OcrError> recognizeBlocks(const QImage &imag
         std::expected<QVector<Row>, OcrError> found = earlyRows.contains(i) ? std::move(earlyRows.at(i)) :
             analyzeRegion(region);
         if (!found) return std::unexpected(found.error());
+        // An accepted inner crop takes priority over overlapping guesses in
+        // the parent. Keep the unmodified baseline for failed formula reads.
+        if (core::hasNestedFormulas(region, regions)) {
+            for (const auto &child : regions) if (core::containsFormula(region, child)) {
+                const auto shape = child.shape();
+                for (auto &row : *found) row.words.removeIf([&](const auto &w) {
+                    return w.layoutBlock ? shape.intersects(w.bounds) : shape.contains(w.bounds.center());
+                });
+            }
+        }
         if (region.content.isEmpty() && !found->isEmpty()) {
             region.content = found->first().content;
             for (const auto &row : *found) if (row.content != region.content) region.content = "mixed";
@@ -1174,6 +1185,22 @@ static std::expected<core::OcrPage, OcrError> recognizeBlocks(const QImage &imag
             warnings->append(failures.join('\n') + QStringLiteral(" Kept native OCR for failed equation crops."));
         appendRecognitionEvidence(original, formulas);
         return original;
+    }
+    // With multiple text languages there is no single page baseline. Insert
+    // each nested formula in its parent's line before emitting the rows.
+    for (auto &child : rows) {
+        if (child.sourceRegion < 0 || !core::nestedFormula(regions[child.sourceRegion], regions) ||
+            child.words.isEmpty()) continue;
+        auto line = std::ranges::find_if(rows, [&](const Row &row) {
+            return row.sourceRegion >= 0 && !row.words.isEmpty() &&
+                core::containsFormula(regions[row.sourceRegion], regions[child.sourceRegion]) &&
+                child.box.top() <= row.box.center().y() && row.box.center().y() <= child.box.bottom();
+        });
+        if (line == rows.end()) continue;
+        line->content = "mixed";
+        line->words += child.words;
+        std::ranges::stable_sort(line->words, {}, [](const auto &w){return w.bounds.left();});
+        child.words.clear();
     }
     std::ranges::stable_sort(rows, {}, [](const Row &row) { return std::pair(row.box.top(), row.box.left()); });
     for (const auto &[language, baseline] : baselines) appendRecognitionEvidence(page, baseline);

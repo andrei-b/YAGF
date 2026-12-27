@@ -1,3 +1,4 @@
+#include "nestedformula.h"
 #include "overlapreading.h"
 
 #include <QSet>
@@ -13,7 +14,8 @@ QRegion sharedReadingArea(const ImageRegion &block, const QVector<ImageRegion> &
     const auto shape = block.shape();
     QRegion shared;
     for (const auto &other : regions)
-        if (other.id != block.id && !other.notText && block.bounds.intersects(other.bounds))
+        if (other.id != block.id && !other.notText && block.bounds.intersects(other.bounds) &&
+            !containsFormula(block, other) && !containsFormula(other, block))
             shared |= shape & other.shape();
     return shared;
 }

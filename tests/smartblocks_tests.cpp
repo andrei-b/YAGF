@@ -127,6 +127,35 @@ class SmartBlocksTests : public QObject {
     }
 
 private slots:
+    void nestedFormulaOverridesParentProposalOnce()
+    {
+        auto raw = reading({word(1,1,{10,20,43,12},"Before"), word(1,1,{75,20,20,12},"x=7"),
+                            word(1,1,{120,20,40,12},"after")},{180,60});
+        auto image = scan(raw);
+        const QRect crop(70,13,35,26);
+        const QVector<core::ImageRegion> blocks{{"parent",image.rect(),{},false,"mixed"},
+                                                {"child",crop,{},false,"math"}};
+        QVERIFY(core::sharedReadingArea(blocks[0],blocks).isEmpty());
+        QVERIFY(core::sharedReadingArea(blocks[1],blocks).isEmpty());
+        for (bool full : {false,true}) for (bool fail : {false,true}) {
+            ConcurrentState state;
+            state.overlap = false;
+            state.failFormula = fail;
+            state.expectedFormula = image.copy(crop);
+            ConcurrentEngine prose(state,raw,false), formula(state,raw,true);
+            auto result = processing::recognizeSmartBlocks(image,{.language="rus"},blocks,false,{},full,
+                nullptr,nullptr,&prose,&formula,false,full);
+            QVERIFY2(result,qPrintable(result ? QString() : result.error().message));
+            QCOMPARE(state.formulaCalls.load(),1);
+            QCOMPARE(state.started.load(),2);
+            QCOMPARE(text(*result),(QStringList{"Before",fail ? "x=7" : "\\(x=1\\)","after"}));
+            QCOMPARE(result->words[1].line,result->words[0].line);
+            QCOMPARE(result->imageRegions.size(),2);
+            QCOMPARE(result->imageRegions[0].bounds,image.rect());
+            QCOMPARE(result->imageRegions[1].bounds,crop);
+        }
+    }
+
     void printedMathGlyphs_data()
     {
         QTest::addColumn<QString>("glyph");
