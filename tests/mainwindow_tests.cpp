@@ -703,6 +703,94 @@ static void testTextSearch()
     assert(changes.isEmpty() && editor->toHtml() == original);
 }
 
+static void testStartupAndFormulaNavigation(const QTemporaryDir &directory)
+{
+    using namespace yagf;
+    QSettings settings("YAGF", "YAGF Revival");
+    settings.remove("projects/recent");
+    core::OcrDocument book;
+    book.sourcePath = directory.filePath("formulas.png");
+    QImage scan(320, 100, QImage::Format_RGB32);
+    scan.fill(Qt::white);
+    assert(scan.save(book.sourcePath));
+    book.totalPages = 3;
+    book.pageSources.fill({book.sourcePath, 1}, book.totalPages);
+    core::OcrPage page;
+    page.width = page.sourceWidth = scan.width();
+    page.height = page.sourceHeight = scan.height();
+    const QString text = "Compare $x$ with $y+1$.";
+    page.words = {{1,1,1,1,{10,10,200,30},text,text,95,true}};
+    book.replacePage(page);
+    page.words.clear();
+    page.number = 3;
+    page.imageRegions = {{"empty-equation",{100,15,150,45},{},false,"math"}};
+    book.replacePage(page);
+    const auto path = directory.filePath("formulas.yagf.json");
+    QString error;
+    assert(core::ProjectFile::save(path, book, &error));
+    {
+        ui::MainWindow first;
+        first.restoreLastSession();
+        assert(!first.findChild<QAction *>("nextFormulaAction")->isEnabled());
+        first.loadProject(path);
+    }
+    {
+        ui::MainWindow w;
+        w.show();
+        w.restoreLastSession();
+        assert(w.windowTitle().contains("formulas.yagf.json"));
+        auto *next = w.findChild<QAction *>("nextFormulaAction");
+        auto *previous = w.findChild<QAction *>("previousFormulaAction");
+        auto *editor = w.findChild<QTextEdit *>("recognizedTextEditor");
+        auto *blocks = w.findChild<QListWidget *>("imageRegions");
+        auto *query = w.findChild<QLineEdit *>("navigatorSearch");
+        query->setText("no such result");
+        assert(next->isEnabled() && previous->isEnabled());
+        next->trigger();
+        assert(editor->textCursor().selectedText()=="x");
+        next->trigger();
+        assert(editor->textCursor().selectedText()=="y+1");
+        previous->trigger();
+        assert(editor->textCursor().selectedText()=="x");
+        previous->trigger();
+        assert(blocks->selectedItems().size()==1 && blocks->selectedItems().first()->data(Qt::UserRole)=="empty-equation");
+        previous->trigger();
+        assert(editor->textCursor().selectedText()=="y+1");
+        next->trigger();
+        assert(blocks->selectedItems().size()==1);
+        next->trigger();
+        assert(editor->textCursor().selectedText()=="x");
+        assert(query->text()=="no such result" && !query->isVisible());
+    }
+    const auto portable = directory.filePath("formulas.yagfproj");
+    assert(core::ProjectFile::savePortable(portable, book, &error));
+    settings.setValue("projects/recent", QStringList{portable, path});
+    {
+        ui::MainWindow w;
+        w.restoreLastSession();
+        assert(w.windowTitle().contains("formulas.yagfproj"));
+    }
+    {
+        ui::MainWindow w;
+        settings.setValue("projects/recent", QStringList{directory.filePath("missing.yagf.json"), path});
+        w.restoreLastSession();
+        assert(w.windowTitle().contains("Untitled"));
+    }
+    {
+        const QDir recovery(core::SessionRecovery::defaultDirectory());
+        assert(recovery.mkpath("."));
+        const auto snapshot = recovery.filePath("interrupted.yagf.json");
+        assert(core::ProjectFile::save(snapshot, book, &error));
+        settings.setValue("projects/recent", QStringList{path});
+        ui::MainWindow w;
+        w.restoreLastSession();
+        assert(w.windowTitle().contains("Untitled *"));
+        assert(w.findChild<QTextEdit *>("recognizedTextEditor")->toPlainText()==text);
+        assert(QTest::qWaitFor([&] { return !QFileInfo::exists(snapshot); }, 5000));
+    }
+    settings.remove("projects/recent");
+}
+
 static void testNewProject(const QTemporaryDir &directory, const QString &sourcePath)
 {
     using namespace yagf;
@@ -1101,6 +1189,9 @@ int main(int argc, char **argv)
     QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, directory.path());
     testTextSearch();
     if (app.arguments().contains("--text-search-only")) return 0;
+    if (app.arguments().size() == 1 || app.arguments().contains("--formula-navigation-only"))
+        testStartupAndFormulaNavigation(directory);
+    if (app.arguments().contains("--formula-navigation-only")) return 0;
     if (app.arguments().contains("--background-recovery-only")) {
         testBackgroundRecovery(directory);
         return 0;

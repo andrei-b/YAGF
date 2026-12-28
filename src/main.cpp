@@ -41,8 +41,7 @@ int main(int argc, char **argv)
         else window.loadSource(path);
     }
     window.show();
-    // Without a document to open, pick up work lost when an earlier session ended unexpectedly.
     if (parser.positionalArguments().isEmpty())
-        QTimer::singleShot(0, &window, [&window] { window.recoverUnsavedProject(); });
+        QTimer::singleShot(0, &window, &yagf::ui::MainWindow::restoreLastSession);
     return QApplication::exec();
 }

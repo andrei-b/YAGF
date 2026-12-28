@@ -127,6 +127,7 @@ public:
     ~MainWindow() override;
     void loadSource(const QString &path);
     void loadProject(const QString &path);
+    void restoreLastSession();
     // Restore the newest unsaved work left by a session that ended unexpectedly.
     bool recoverUnsavedProject();
     bool usePaddleVlService(const QUrl &url);
@@ -191,6 +192,7 @@ private:
     void configureRendering();
     void openExperiments();
     void activateVerification(core::VerificationItem item, int action = 0);
+    void navigateFormula(int direction);
     void finishVerification();
     void refreshRenderedPageIfNeeded();
     void configureSpecialists();
@@ -277,6 +279,9 @@ private:
     VerificationController *verification = nullptr;
     QAction *renderingAction = nullptr;
     std::optional<core::VerificationItem> verificationTarget;
+    QString selectedOcrBlock;
+    QAction *nextFormulaAction = nullptr;
+    QAction *previousFormulaAction = nullptr;
     int verificationAction = 0;
     QComboBox *spellLanguage = nullptr;
     QAction *spellCheckAction = nullptr;

@@ -35,5 +35,6 @@ struct VerificationQueue {
 };
 using SpellingCheck = std::function<bool(const OcrPage &, const OcrWord &, const QString &)>;
 VerificationQueue buildVerificationQueue(const OcrDocument &document, const SpellingCheck &unknown = {}, double confidenceThreshold = 80);
+QVector<VerificationItem> formulaTargets(const OcrPage &page);
 QString verificationReasons(unsigned reasons);
 }

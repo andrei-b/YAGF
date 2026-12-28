@@ -862,6 +862,12 @@ MainWindow::MainWindow()
     nextIssue->setShortcut(QKeySequence(Qt::Key_F4));
     auto *previousIssue = reviewToolsMenu->addAction(tr("Previous navigator result"), this, [this] { verification->navigate(-1); });
     previousIssue->setShortcut(QKeySequence(Qt::SHIFT | Qt::Key_F4));
+    nextFormulaAction = reviewToolsMenu->addAction(tr("Next formula"), this, [this] { navigateFormula(1); });
+    nextFormulaAction->setObjectName("nextFormulaAction");
+    nextFormulaAction->setShortcut(QKeySequence(Qt::Key_F6));
+    previousFormulaAction = reviewToolsMenu->addAction(tr("Previous formula"), this, [this] { navigateFormula(-1); });
+    previousFormulaAction->setObjectName("previousFormulaAction");
+    previousFormulaAction->setShortcut(QKeySequence(Qt::SHIFT | Qt::Key_F6));
     reviewToolsMenu->addSeparator();
     connect(verification, &VerificationController::activateRequested, this, [this](const auto &item) { activateVerification(item); });
     connect(verification, &VerificationController::reviewRequested, this, [this](const auto &item) { activateVerification(item, 1); });
@@ -888,6 +894,7 @@ MainWindow::MainWindow()
     searchAction->setObjectName("searchTextAction");
     searchAction->setShortcuts(QKeySequence::Find);
     searchAction->setStatusTip(tr("Search in the active recognized text tab"));
+    editMenu->addActions({nextFormulaAction, previousFormulaAction});
     auto *toolbar = addToolBar(tr("Document"));
     toolbar->setObjectName(QStringLiteral("mainToolbar"));
     toolbar->setMovable(false);
@@ -1407,6 +1414,7 @@ MainWindow::MainWindow()
     connect(searchAction, &QAction::triggered, searchBar, &TextSearchBar::openSearch);
     // The spelling suggestions menu also includes the editor's actions.
     selectionEditor->addAction(searchAction);
+    selectionEditor->addActions({nextFormulaAction, previousFormulaAction});
     selectionEditor->addAction(teachSymbolAction);
     connect(selectionEditor, &QTextEdit::cursorPositionChanged, this, &MainWindow::highlightEditorScript);
     connect(selectionEditor, &QTextEdit::selectionChanged, this, [this] {
@@ -1419,6 +1427,7 @@ MainWindow::MainWindow()
             std::unique_ptr<QMenu> menu(panel->createStandardContextMenu());
             menu->addSeparator();
             menu->addAction(searchAction);
+            menu->addActions({nextFormulaAction, previousFormulaAction});
             if (panel == selectionEditor) {
                 auto *mark = menu->addAction(tr("Mark as inline formula…"), this, [this] { markSelectedInlineFormula(); });
                 mark->setEnabled(!selectedWords.isEmpty() && !editorPending);
@@ -2102,6 +2111,8 @@ void MainWindow::updatePageControls()
         processing::pageSourceKind(originalPath) == processing::PageSourceKind::DjVu);
     previousButton->setEnabled(available && currentPage > 1);
     nextButton->setEnabled(available && currentPage < pageCount);
+    nextFormulaAction->setEnabled(available && !imagePath.isEmpty());
+    previousFormulaAction->setEnabled(available && !imagePath.isEmpty());
     pageSpin->setEnabled(available && pageCount > 1);
     if (pageList) {
         const QSignalBlocker listBlocker(pageList);
@@ -2417,6 +2428,20 @@ void MainWindow::openPortableProject()
 void MainWindow::loadProject(const QString &path)
 {
     loadProjectFile(path, false);
+}
+
+void MainWindow::restoreLastSession()
+{
+    if (!originalPath.isEmpty() || projectLoading || recoverUnsavedProject()) return;
+    const QSettings settings("YAGF", "YAGF Revival");
+    const auto path = settings.value("projects/recent").toStringList().value(0);
+    if (path.isEmpty()) return;
+    const QFileInfo project(path);
+    if (!project.isReadable() || (!project.isFile() && !project.isDir())) {
+        statusBar()->showMessage(tr("Last project is unavailable: %1").arg(path), 10000);
+        return;
+    }
+    loadProject(path);
 }
 
 bool MainWindow::recoverUnsavedProject()
@@ -4474,6 +4499,7 @@ void MainWindow::highlightEditorScript()
 
 void MainWindow::updateSelection(const QVector<int> &indices, bool openEditor)
 {
+    selectedOcrBlock.clear();
     editorWordRanges.clear();
     highlightEditorScript();
     selectedWords = indices;

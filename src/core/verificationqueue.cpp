@@ -158,6 +158,15 @@ void indexPageTargets(const OcrPage &page, const QHash<QString,unsigned> &issues
     }
 }
 }
+QVector<VerificationItem> formulaTargets(const OcrPage &page)
+{
+    // Direct navigation needs only the pages visited, without book-wide
+    // spelling and geometry checks or the navigator's active filters.
+    VerificationQueue targets;
+    indexPageTargets(page, {}, targets);
+    return std::move(targets.formulas);
+}
+
 VerificationQueue buildVerificationQueue(const OcrDocument &document, const SpellingCheck &unknown, double threshold)
 {
     VerificationQueue result;

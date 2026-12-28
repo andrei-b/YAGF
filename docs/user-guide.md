@@ -32,7 +32,7 @@ For shaded or speckled scans, open **Improve page…**, select the upright rotat
 
 Click **Recognize all** beside **Recognize** in the toolbar to OCR every page in the open document, including pages already recognized. This also works for a single image and processes the whole document regardless of selected blocks. For a PDF or DjVu document, pages run in sequence. The same command is available as **Tools → Recognition → Recognize all pages**. A progress dialog shows the number of pages recognized out of the total, and **Cancel** stops the queue. The dialog closes when recognition finishes or stops. Verified corrections are retained using source geometry and text alignment, including small OCR box shifts and token segmentation changes. Uncertain matches remain saved for explicit review in the verification queue; new OCR stays visible until a saved correction is restored. Source-linked deletions also survive reruns. Layout metadata still relies on compatible region IDs. To correct segmentation, select words on the preview and choose **Tools → Page & layout → Create region from selection**. **Tools → Page & layout → Edit layout…** lets you set each region's type and box and move regions up or down in reading order. The order controls plain-text and structured JSON export; layout HTML keeps words at their source coordinates. Region boxes are metadata and do not move individual word boxes.
 
-**File → Recent projects** reopens the ten most recently opened or saved projects, including portable folders.
+When you start YAGF without specifying a file, it reopens the most recent project, including portable folders. Recovery of unsaved work takes priority. If the last project is unavailable, YAGF leaves the workspace empty. **File → Recent projects** lists the ten most recently opened or saved projects. Choose **Clear recent projects** to forget the list and start with an empty workspace next time.
 
 To resume a partially recognized project, choose **Continue recognition** from the **Recognize** arrow menu or **Tools → Recognition**. YAGF starts with the first page that still needs full-page OCR and skips completed pages, even if they come later in the document. Save the project to keep your progress across sessions. A newly recognized region alone leaves its page in the queue. For older projects with no saved completion status, an existing OCR reading marks the page as complete.
 
@@ -71,6 +71,8 @@ Choose **Edit → Search…**, press **Ctrl+F**, or right-click in **Page layout
 Type to select a match. **Enter** moves to the next match and **Shift+Enter** moves to the previous one. Search ignores case and wraps at either end. Press **Esc** in the search bar to return to the text.
 
 ### Navigating formulas and OCR problems
+
+Press **F6** for **Next formula** or **Shift+F6** for **Previous formula**. Both commands are available under **Edit**, **Tools → Review**, and in the context menus for **Page layout** and **Edit text**. They select individual expressions and formula blocks across pages, wrap at either end of the project, and leave the Document navigator filters unchanged.
 
 Click **Navigate** beside the page controls, or press **Ctrl+Shift+J**. The **Document navigator** searches the open document across pages. Click a result to open its page and select the word, formula, or block in the editor. **F4** and **Shift+F4** move forward and backward through the active results and wrap at the ends. You can also search by text or reason, or check **Current page only**.
 

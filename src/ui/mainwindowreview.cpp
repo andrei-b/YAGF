@@ -17,6 +17,8 @@
 #include <QLabel>
 #include <QListWidget>
 #include <QMessageBox>
+#include <QStatusBar>
+#include <QTabWidget>
 #include <QTextEdit>
 #include <QTimer>
 
@@ -111,6 +113,64 @@ void MainWindow::configureRendering()
     if (applyCurrent->isChecked()) processor.renderDocumentPage(currentPage, dpi);
 }
 
+// Navigator offsets refer to the original LaTeX even when the editor
+// displays the equivalent Unicode text.
+static QPair<int, int> formulaEditorRange(const core::OcrWord &word, const core::VerificationItem &item)
+{
+    const auto source = core::formulaSourceText(word);
+    if (source == word.text) return {int(item.formulaStart), int(item.formulaLength)};
+    for (const auto &span : core::mathTextSpans(source)) {
+        const auto delimiter = (span.length - span.source.size()) / 2;
+        if (span.start + delimiter != item.formulaStart) continue;
+        const auto start = core::unicodeFormulaText(source.left(span.start)).text.size();
+        if (const auto converted = core::unicodeMath(span.source)) return {int(start), int(converted->size())};
+        return {int(start + delimiter), int(span.source.size())};
+    }
+    return {0, int(word.text.size())};
+}
+
+void MainWindow::navigateFormula(int direction)
+{
+    if (processor.isBusy() || exportBusy || projectLoading || imagePath.isEmpty() || !maybeApplyEditor()) return;
+    const auto *page = document.page(currentPage);
+    const auto here = page ? core::formulaTargets(*page) : QVector<core::VerificationItem>{};
+    const bool forward = direction > 0;
+    const auto cursor = selectionEditor->textCursor();
+    int next = forward ? 0 : int(here.size()) - 1;
+    for (int i = 0; i < here.size(); ++i) {
+        const auto &item = here[i];
+        if ((item.target == core::NavigationTarget::ImageBlock && selectedRegionIds.contains(item.blockId)) ||
+            (item.target == core::NavigationTarget::OcrBlock && selectedOcrBlock == item.blockId)) {
+            next = i + direction;
+            break;
+        }
+        if (item.formulaStart < 0 || textTabs->currentIndex() != 1) continue;
+        const auto word = std::ranges::find(page->words, item.wordId, &core::OcrWord::id);
+        if (word == page->words.end()) continue;
+        const int index = int(word - page->words.begin());
+        if (!editorWordRanges.contains(index)) continue;
+        const auto [offset, length] = formulaEditorRange(*word, item);
+        const int start = editorWordRanges.value(index).first + offset;
+        if (forward && start < cursor.selectionEnd()) next = i + 1;
+        if (!forward && start + length > cursor.selectionStart()) next = std::min(next, i - 1);
+    }
+    if (next >= 0 && next < here.size()) return activateVerification(here[next]);
+
+    // Skip pages without targets, wrapping once at the end of the book.
+    // Only the destination needs to be rendered.
+    QHash<int, const core::OcrPage *> pages;
+    for (const auto &p : std::as_const(document.pages)) pages.insert(p.number, &p);
+    for (int step = 1; step < pageCount; ++step) {
+        const int number = 1 + (currentPage - 1 + direction * step + pageCount) % pageCount;
+        const auto *candidate = pages.value(number);
+        if (!candidate) continue;
+        const auto targets = core::formulaTargets(*candidate);
+        if (!targets.isEmpty()) return activateVerification(forward ? targets.first() : targets.last());
+    }
+    if (!here.isEmpty()) return activateVerification(forward ? here.first() : here.last());
+    statusBar()->showMessage(tr("No formulas found in this project."), 5000);
+}
+
 void MainWindow::activateVerification(core::VerificationItem item, int action)
 {
     if (processor.isBusy() || exportBusy || !maybeApplyEditor()) return;
@@ -150,6 +210,7 @@ void MainWindow::finishVerification()
         selectedRegionIds.clear(); selectedImageRegion=-1;
         refreshImageRegionSelection(false);
         updateSelection(indicesForIds(ids));
+        selectedOcrBlock = item.blockId;
         focus(block->bounds);
         return;
     }
@@ -165,18 +226,7 @@ void MainWindow::finishVerification()
             const auto &word=page->words[index];
             const auto source=core::formulaSourceText(word);
             if (source.mid(item.formulaStart,item.formulaLength)!=item.text) return;
-            auto start=item.formulaStart, length=item.formulaLength;
-            if (source!=word.text) {
-                start=0; length=word.text.size();
-                for (const auto &span:core::mathTextSpans(source)) {
-                    const auto delimiter=(span.length-span.source.size())/2;
-                    if (span.start+delimiter!=item.formulaStart) continue;
-                    start=core::unicodeFormulaText(source.left(span.start)).text.size();
-                    if (const auto converted=core::unicodeMath(span.source)) length=converted->size();
-                    else {start+=delimiter; length=span.source.size();}
-                    break;
-                }
-            }
+            const auto [start, length] = formulaEditorRange(word, item);
             QTextCursor cursor(selectionEditor->document());
             cursor.setPosition(start); cursor.setPosition(start+length,QTextCursor::KeepAnchor);
             selectionEditor->setTextCursor(cursor);
