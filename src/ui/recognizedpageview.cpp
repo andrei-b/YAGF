@@ -299,6 +299,24 @@ void RecognizedPageView::setPage(const core::OcrPage *page)
     }));
 }
 
+QTextCursor RecognizedPageView::findText(const QString &query, int from, QTextDocument::FindFlags flags) const
+{
+    auto match = document()->find(query, from, flags);
+    // A rendered equation occupies one character. Compare its source match
+    // with the nearest visible text match in the same reading direction.
+    const bool backwards = flags.testFlag(QTextDocument::FindBackward);
+    visitFormulas(document(), [&](const QTextCursor &pos, const QTextCharFormat &style) {
+        if (backwards) {
+            if (pos.selectionEnd() > from || (!match.isNull() && pos.selectionEnd() <= match.selectionEnd())) return;
+        } else if (pos.selectionStart() < from || (!match.isNull() && pos.selectionStart() >= match.selectionStart())) return;
+        const auto source = style.toolTip();
+        if (source.contains(query, Qt::CaseInsensitive) ||
+            (style.isImageFormat() && core::unicodeMath(source).value_or(QString()).contains(query, Qt::CaseInsensitive)))
+            match = pos;
+    });
+    return match;
+}
+
 void RecognizedPageView::sizeFormulaImages()
 {
     if (formulaImages.isEmpty()) return;

@@ -610,8 +610,12 @@ static void testRecognizedPageView()
     assert(columns->cellAt(doc->find("Right")).column() == 1);
     assert(!doc->find("Title").currentTable() && !doc->find("Footer").currentTable());
     assert(view.toPlainText().contains(R"(\unknowncommand{x})"));
+    assert(view.findText("a_i", 0, {}).currentTable() == columns);
     if (!QStandardPaths::findExecutable("pdflatex").isEmpty() && !QStandardPaths::findExecutable("pdftoppm").isEmpty()) {
         assert(QTest::qWaitFor([&] { return view.toPlainText().contains(QChar::ObjectReplacementCharacter); }, 15000));
+        auto formula = view.findText("a_i", 0, {});
+        assert(formula.selectedText() == QString(QChar::ObjectReplacementCharacter));
+        assert(view.findText("a_i", formula.selectionEnd(), QTextDocument::FindBackward) == formula);
         view.selectAll();
         view.copy();
         assert(QApplication::clipboard()->text().contains(R"(\frac{a_i}{b^2})"));
@@ -639,6 +643,64 @@ static void testRecognizedPageView()
     view.copy();
     const auto html = QApplication::clipboard()->mimeData()->html();
     assert(html.contains("vertical-align:sub") && html.contains("vertical-align:super"));
+}
+
+static void testTextSearch()
+{
+    yagf::ui::MainWindow window;
+    window.show();
+    window.activateWindow();
+    QApplication::processEvents();
+    auto *tabs = window.findChild<QTabWidget *>("recognizedTextTabs");
+    auto *page = window.findChild<QTextEdit *>("recognizedPageView");
+    auto *editor = window.findChild<QTextEdit *>("recognizedTextEditor");
+    auto *action = window.findChild<QAction *>("searchTextAction");
+    auto *query = window.findChild<QLineEdit *>("textSearchQuery");
+    assert(tabs && page && editor && action && query && !query->isVisible());
+    auto *menu = qobject_cast<QMenu *>(action->parent());
+    assert(menu && menu->title() == "&Edit" && menu->actions().contains(action));
+    const auto checkMenu = [&](QTextEdit *panel) {
+        QTimer::singleShot(0, &window, [&] {
+            auto *popup = qobject_cast<QMenu *>(QApplication::activePopupWidget());
+            assert(popup && popup->actions().count(action) == 1);
+            popup->close();
+            action->trigger();
+        });
+        panel->customContextMenuRequested({});
+        // Offscreen Qt leaves no active window when the popup closes.
+        window.activateWindow();
+        assert(QTest::qWaitFor([&] { return query->isVisible() && query->hasFocus(); }, 1500));
+    };
+    page->setHtml("<p>First link, then <b>LINK</b>, then Link.</p>");
+    checkMenu(page);
+    QTest::keyClicks(query, "link");
+    assert(page->textCursor().selectedText() == "link");
+    QTest::keyClick(query, Qt::Key_Return);
+    assert(page->textCursor().selectedText() == "LINK");
+    QTest::keyClick(query, Qt::Key_Return);
+    assert(page->textCursor().selectedText() == "Link");
+    QTest::keyClick(query, Qt::Key_Return);
+    assert(page->textCursor().selectedText() == "link");
+    QTest::keyClick(query, Qt::Key_Return, Qt::ShiftModifier);
+    assert(page->textCursor().selectedText() == "Link");
+    QTest::keyClick(query, Qt::Key_Escape);
+    assert(!query->isVisible());
+    tabs->setCurrentIndex(1);
+    editor->setReadOnly(false);
+    editor->setHtml("<p>Pending <i>edit</i></p>");
+    editor->setTextCursor(editor->document()->find("Pending"));
+    const auto original = editor->toHtml();
+    QSignalSpy changes(editor, &QTextEdit::textChanged);
+    checkMenu(editor);
+    assert(query->selectedText() == "Pending");
+    QTest::keyClicks(query, "edit");
+    assert(editor->textCursor().selectedText() == "edit" && editor->textCursor().charFormat().fontItalic());
+    QTest::keyClick(query, Qt::Key_Escape);
+    QTest::keyClick(editor, Qt::Key_F, Qt::ControlModifier);
+    assert(query->isVisible() && query->selectedText() == "edit");
+    QTest::keyClicks(query, "absent");
+    assert(editor->textCursor().selectedText() == "edit" && page->textCursor().selectedText() == "Link");
+    assert(changes.isEmpty() && editor->toHtml() == original);
 }
 
 static void testNewProject(const QTemporaryDir &directory, const QString &sourcePath)
@@ -1037,6 +1099,8 @@ int main(int argc, char **argv)
     QSettings::setPath(QSettings::NativeFormat, QSettings::UserScope, directory.path());
     QSettings::setDefaultFormat(QSettings::IniFormat);
     QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, directory.path());
+    testTextSearch();
+    if (app.arguments().contains("--text-search-only")) return 0;
     if (app.arguments().contains("--background-recovery-only")) {
         testBackgroundRecovery(directory);
         return 0;

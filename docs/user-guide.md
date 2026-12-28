@@ -64,6 +64,12 @@ For a document with mixed languages, choose **Tools → Recognition → Choose O
 
 To review a doubtful word, select it in the image or word list and click **Review word…**. YAGF marks unreviewed words below 70% confidence in amber. The dialog shows the source letters at adjustable magnification in original, higher contrast, and black-and-white views. You can type a correction directly, or enter a vision model name and a complete OpenAI-compatible chat-completions endpoint, then click **Ask AI for readings**. A local [llama.cpp server with a vision model](https://github.com/ggml-org/llama.cpp/blob/master/tools/server/README.md#post-v1chatcompletions-openai-compatible-chat-completions-api) is one option. Only that explicit click sends the cropped image and nearby text. The model's suggestions are never applied automatically: choose a candidate, inspect its letters, and click **Use correction**. The correction uses the existing undo stack. Endpoint and model are saved in desktop settings; the optional bearer token stays in memory. No AI model is bundled with YAGF.
 
+### Searching recognized text
+
+Choose **Edit → Search…**, press **Ctrl+F**, or right-click in **Page layout** or **Edit text** and choose **Search…**. Select a word first to use it as the search term. **Page layout** searches the current page, including the LaTeX source of rendered formulas. **Edit text** searches the text in the editor, including unsaved edits.
+
+Type to select a match. **Enter** moves to the next match and **Shift+Enter** moves to the previous one. Search ignores case and wraps at either end. Press **Esc** in the search bar to return to the text.
+
 ### Navigating formulas and OCR problems
 
 Click **Navigate** beside the page controls, or press **Ctrl+Shift+J**. The **Document navigator** searches the open document across pages. Click a result to open its page and select the word, formula, or block in the editor. **F4** and **Shift+F4** move forward and backward through the active results and wrap at the ends. You can also search by text or reason, or check **Current page only**.

@@ -2,6 +2,7 @@
 #include "detail/pdfformulas.h"
 #include "formulaeditor.h"
 #include "recognizedpageview.h"
+#include "textsearchbar.h"
 #include "inlineformuladialog.h"
 #include "exportpage.h"
 #include "scientificbookexporter.h"
@@ -882,6 +883,11 @@ MainWindow::MainWindow()
     redoAction->setShortcut(QKeySequence::Redo);
     undoAction->setEnabled(false);
     redoAction->setEnabled(false);
+    editMenu->addSeparator();
+    auto *searchAction = editMenu->addAction(tr("&Search…"));
+    searchAction->setObjectName("searchTextAction");
+    searchAction->setShortcuts(QKeySequence::Find);
+    searchAction->setStatusTip(tr("Search in the active recognized text tab"));
     auto *toolbar = addToolBar(tr("Document"));
     toolbar->setObjectName(QStringLiteral("mainToolbar"));
     toolbar->setMovable(false);
@@ -1396,21 +1402,31 @@ MainWindow::MainWindow()
     selectionEditor->setAcceptRichText(true);
     selectionEditor->setMinimumHeight(120);
     spellHighlighter = new SpellHighlighter(selectionEditor);
+    auto *searchBar = new TextSearchBar(textTabs, recognizedPage, selectionEditor, textPanel);
+    textLayout->insertWidget(textLayout->indexOf(editorSplitter), searchBar);
+    connect(searchAction, &QAction::triggered, searchBar, &TextSearchBar::openSearch);
+    // The spelling suggestions menu also includes the editor's actions.
+    selectionEditor->addAction(searchAction);
     selectionEditor->addAction(teachSymbolAction);
-    selectionEditor->setContextMenuPolicy(Qt::CustomContextMenu);
     connect(selectionEditor, &QTextEdit::cursorPositionChanged, this, &MainWindow::highlightEditorScript);
     connect(selectionEditor, &QTextEdit::selectionChanged, this, [this] {
         teachSymbolAction->setEnabled(!processor.isBusy() && !exportBusy && !projectLoading &&
             !imagePath.isEmpty() && !editorPending && !selectedWords.isEmpty());
     });
-    connect(selectionEditor, &QTextEdit::customContextMenuRequested, this, [this](const QPoint &position) {
-        std::unique_ptr<QMenu> menu(selectionEditor->createStandardContextMenu());
-        menu->addSeparator();
-        auto *mark = menu->addAction(tr("Mark as inline formula…"), this, [this] { markSelectedInlineFormula(); });
-        mark->setEnabled(!selectedWords.isEmpty() && !editorPending);
-        menu->addAction(teachSymbolAction);
-        menu->exec(selectionEditor->viewport()->mapToGlobal(position));
-    });
+    for (QTextEdit *panel : {static_cast<QTextEdit *>(recognizedPage), selectionEditor}) {
+        panel->setContextMenuPolicy(Qt::CustomContextMenu);
+        connect(panel, &QTextEdit::customContextMenuRequested, this, [this, panel, searchAction](const QPoint &position) {
+            std::unique_ptr<QMenu> menu(panel->createStandardContextMenu());
+            menu->addSeparator();
+            menu->addAction(searchAction);
+            if (panel == selectionEditor) {
+                auto *mark = menu->addAction(tr("Mark as inline formula…"), this, [this] { markSelectedInlineFormula(); });
+                mark->setEnabled(!selectedWords.isEmpty() && !editorPending);
+                menu->addAction(teachSymbolAction);
+            }
+            menu->exec(panel->viewport()->mapToGlobal(position));
+        });
+    }
     auto *wordPanel = new QWidget(editorSplitter);
     auto *wordLayout = new QVBoxLayout(wordPanel);
     wordLayout->setContentsMargins(0, 8, 0, 0);

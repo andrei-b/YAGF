@@ -14,6 +14,7 @@ public:
     explicit RecognizedPageView(QWidget *parent = nullptr);
     ~RecognizedPageView() override;
     void setPage(const core::OcrPage *page);
+    QTextCursor findText(const QString &query, int from, QTextDocument::FindFlags flags) const;
 
 protected:
     QMimeData *createMimeDataFromSelection() const override;
