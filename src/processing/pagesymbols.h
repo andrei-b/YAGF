@@ -38,7 +38,18 @@ struct BookSubscripts {
         QVector<core::ScriptGlyph> scripts;
     };
     QVector<Run> runs;
+    // Keep only unresolved choices for the batch review. The
+    // printed examples above remain independent of these hypotheses.
+    struct PendingFormula {
+        int page;
+        QVector<QPair<QString,QString>> words; // stable word IDs and native text
+        QRect bounds;
+        QVector<core::OcrWord> readings;
+    };
+    QVector<PendingFormula> pending;
 };
+
+int formulaIndexSupport(const core::OcrWord &reading, const QImage &gray, const BookSubscripts &book);
 
 void refinePageSymbols(core::OcrPage &page, const QImage &image, std::stop_token stop = {},
                        BookSubscripts *book = nullptr);

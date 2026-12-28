@@ -32,8 +32,10 @@ struct SymbolCrop {
     int parent = -1;
     // A partial inline formula can supply the context for adjacent OCR words.
     int formula = -1;
+    bool nativePattern = false;
     int child = -1;
 };
 QVector<SymbolCrop> inlineSymbolCrops(const QImage &gray, const core::OcrPage &page, std::stop_token stop);
+QVector<SymbolCrop> inlinePatternCrops(const QImage &gray, const core::OcrPage &page, std::stop_token stop);
 bool preferSymbolReading(const SymbolCrop &crop, const core::OcrPage &page, const core::OcrWord &reading);
 }

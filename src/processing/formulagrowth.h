@@ -39,6 +39,8 @@ QVector<QRect> findInlineFormulaHints(const QImage &gray, QRect parent, std::sto
 // Include stacked operands and adjacent damaged OCR tokens in a mixed line.
 QRegion inlineFormulaShape(const QImage &gray, QRect seed, QRect window,
                            const QVector<core::OcrWord> &words = {});
+// Inclusive end of a plausible expression in native text, or -1.
+int inlinePatternEnd(const QVector<core::OcrWord> &words, int first);
 // Add editable formula crops without partitioning the enclosing mixed blocks.
 QVector<core::ImageRegion> reanalyzeMixedBlocks(const QImage &image,
     const QVector<core::ImageRegion> &regions, const QVector<core::OcrWord> &words = {},

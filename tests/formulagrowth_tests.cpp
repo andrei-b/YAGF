@@ -102,6 +102,45 @@ private slots:
         QCOMPARE(inlineFormulaShape(image,seed,image.rect(),{token}),QRegion(seed));
     }
 
+    void textPatternsAreLocalAndExcludeReferences()
+    {
+        using yagf::processing::inlinePatternEnd;
+        const auto words=[](const QStringList &tokens) {
+            QVector<yagf::core::OcrWord> result;
+            int x=5;
+            for (const auto &t : tokens) {
+                const int width=10*t.size();
+                result.append({1,1,1,1,{x,10,width,18},t,t,88});
+                x+=width+6;
+            }
+            return result;
+        };
+        for (const auto &token : QStringList{"H,(F)", "Hi(E7)", "f(x)", "rankH2(E)", "x∈A", "t1,...,tr."})
+            QCOMPARE(inlinePatternEnd(words({token,"is"}),0),0);
+        for (const auto &token : QStringList{"(2)", "7.2.7(2)", "1-12", "Smith(1974)", "x(example)", "well-known", "This", "Fig."})
+            QCOMPARE(inlinePatternEnd(words({token}),0),-1);
+        QCOMPARE(inlinePatternEnd(words({"a","(1)"}),0),-1);
+        QCOMPARE(inlinePatternEnd(words({"x","∈","A","and"}),0),2);
+        auto line=words({"Let","Link(K1,","K2),","be"});
+        QCOMPARE(inlinePatternEnd(line,1),2);
+        QImage scan(260,50,QImage::Format_Grayscale8);
+        scan.fill(Qt::white);
+        QPainter ink(&scan);
+        for (const auto &word : line) ink.fillRect(word.bounds,Qt::black);
+        ink.end();
+        auto blocks=yagf::processing::reanalyzeMixedBlocks(scan,{block("para",scan.rect(),"mixed")},line);
+        QCOMPARE(blocks.size(),2);
+        QVERIFY(blocks[1].shape().contains(line[1].bounds.center()));
+        QVERIFY(blocks[1].shape().contains(line[2].bounds.center()));
+        QVERIFY(!blocks[1].shape().intersects(line[0].bounds));
+        QVERIFY(!blocks[1].shape().intersects(line[3].bounds));
+        line[2].line=2;
+        QCOMPARE(inlinePatternEnd(line,1),-1);
+        line[2].line=1;
+        line[2].bounds.translate(50,0);
+        QCOMPARE(inlinePatternEnd(line,1),-1);
+    }
+
     void mixedReanalysisFindsDisplacedScripts()
     {
         QImage image(260,120,QImage::Format_Grayscale8);

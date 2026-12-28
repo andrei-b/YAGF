@@ -884,6 +884,60 @@ QVector<QRegion> scriptClusters(const QImage &gray, std::stop_token stop)
 }
 }
 
+int inlinePatternEnd(const QVector<core::OcrWord> &words, int first)
+{
+    if (first < 0 || first >= words.size()) return -1;
+    // A subscript is frequently read as a baseline letter, comma or
+    // semicolon. Require arguments, a relation or a repeated indexed list.
+    static const QRegularExpression function(
+        R"(^(?:\p{L}|[A-Z]{1,3}[a-z]?|rank[A-Z]|Ker|ker|dim|det|Im|Hom|Link|sin|cos|tan|log|exp)(?:[_^]?[0-9₀-₉]{1,3}|[,;’′']|[−-]\d)?$)");
+    static const QRegularExpression argument(R"(^[\p{L}\d₀-₉²³(),.;:…’′'_~^+×/=−—∂-]+$)");
+    static const QRegularExpression prose(R"(\p{Ll}{3,})");
+    static const QRegularExpression relation(
+        R"(^(?:\p{L}[\d₀-₉]*|[A-Z][ijklnmr]|\d+)[=≅≈≡≠≤≥∈∉⊂⊆∪∩→↦×±+−](?:\p{L}[\d₀-₉]*|[A-Z][ijklnmr]|\d+)$)");
+    static const QRegularExpression series(
+        R"(^(\p{L})[\dijklmnr,;]+,(?:\.{2,}|…|[-.]{3}),\1[\dijklmnr,;-]+$)");
+    static const QString operators = QStringLiteral("=≅≈≡≠≤≥∈∉⊂⊆∪∩→↦×±+−");
+    const auto &seed = words[first];
+    QString text;
+    int best = -1;
+    for (int j = first; j < words.size() && j < first+7; ++j) {
+        const auto &w = words[j];
+        if (w.block != seed.block || w.paragraph != seed.paragraph || w.line != seed.line ||
+            w.layoutBlock || w.reviewed || w.geometryInferred || w.text != w.originalText ||
+            !w.alternative.text.isEmpty() || !w.latexText.isEmpty() || w.text.isEmpty() ||
+            w.bounds.isEmpty() || w.bounds.height()>180 || text.size()+w.text.size()>80) break;
+        if (j > first) {
+            const auto &prev = words[j-1].bounds;
+            const int gap = w.bounds.left()-prev.right()-1;
+            const int h = std::max(seed.bounds.height(), w.bounds.height());
+            if (gap < -.15*h || gap > .85*h || std::abs(w.bounds.center().y()-seed.bounds.center().y()) > .6*h) break;
+            // A separate parenthesis after prose often starts a citation or
+            // equation number. Require an indexed head for a split call.
+            if (text.count('(')==text.count(')') && !text.endsWith(',') && !text.endsWith("...") &&
+                !operators.contains(text.back()) && !operators.contains(w.text.front()) &&
+                !(w.text.startsWith('(') && (text.back().isDigit() || !words[j-1].inlineScripts().empty()))) break;
+        }
+        text += w.text;
+        QString body = text;
+        if (QStringLiteral(".,;:").contains(body.back())) body.chop(1);
+        if (body.isEmpty()) break;
+        const auto open = body.indexOf('(');
+        if (open > 0) {
+            if (!function.match(body.left(open)).hasMatch()) break;
+            const auto args = body.mid(open+1);
+            if (prose.match(args).hasMatch() || args.startsWith("cf.") || args.startsWith("p.")) break;
+            if (body.endsWith(')') && body.count('(')==body.count(')') &&
+                args.size()>1 && argument.match(args).hasMatch()) return j;
+        } else if (series.match(body).hasMatch() ||
+                   (relation.match(body).hasMatch() && std::ranges::any_of(body, [](QChar c){return c.isLetter();}))) {
+            best = j;
+            if (body != text) break;
+        } else if (prose.match(body).hasMatch() && !function.match(body).hasMatch()) break;
+    }
+    return best;
+}
+
 QVector<ImageRegion> reanalyzeMixedBlocks(const QImage &image, const QVector<ImageRegion> &regions,
     const QVector<core::OcrWord> &words, const QSet<QString> &selected, std::stop_token stop)
 {
@@ -918,6 +972,14 @@ QVector<ImageRegion> reanalyzeMixedBlocks(const QImage &image, const QVector<Ima
                  std::ranges::any_of(hints,[&](QRect hint){return hint.intersects(local);})) ||
                 (!scripts.empty() && scripts.front().start == 1 && !text.isEmpty() && text.size() <= 5 && text.front().isLetter()))
                 hints.append(local);
+        }
+        for (int first=0; first<localWords.size(); ++first) {
+            const int last = inlinePatternEnd(localWords, first);
+            if (last < first) continue;
+            QRect box;
+            for (int j=first; j<=last; ++j) box |= localWords[j].bounds;
+            hints.append(box);
+            first = last;
         }
         // A fraction and the assignment beside it may arrive as separate
         // hints. Combine their actual ink ownership, preserving any notches.

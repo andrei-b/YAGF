@@ -919,7 +919,7 @@ void DocumentProcessor::reviewNextBatchPage()
         const auto path=isPagedSource(sourcePath(number)) ? pageFile(number) : sourcePath(number);
         job=Job::BatchReview;
         ocrStop=std::stop_source{};
-        auto review=[page=*saved, path, expected=batchScans.value(number), dictionary=bookSubscripts,
+        auto review=[page=*saved, path, expected=batchScans.value(number), dictionary=bookSubscripts, unicode=book->unicodeFormulas,
                      token=ocrStop.get_token()]() mutable {
             OcrJobResult result;
             QImageReader reader(path);
@@ -929,7 +929,8 @@ void DocumentProcessor::reviewNextBatchPage()
             const auto image=ImageProcessor::apply(source,page.preprocessing);
             if (!image || image->size()!=QSize(page.width,page.height) || scanHash(*image)!=expected) return result;
             const auto original=page;
-            if (revisitSubscripts(page,*image,dictionary,token)) {
+            const bool patterns=revisitInlinePatterns(page,*image,dictionary,unicode,token);
+            if (revisitSubscripts(page,*image,dictionary,token) || patterns) {
                 core::attachRecognitionCoordinates(page);
                 result.beforeReview=original;
                 result.outcome=std::move(page);

@@ -4,6 +4,8 @@
 
 namespace yagf::processing {
 struct BookSubscripts;
+bool revisitInlinePatterns(core::OcrPage &page, const QImage &image, const BookSubscripts &book,
+                           bool unicode, std::stop_token stop = {});
 
 // A split-only pass returns editable image regions. Recognition also returns the
 // words, running formula inference once for all isolated math spans on the page.

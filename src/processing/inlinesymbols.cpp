@@ -1,5 +1,6 @@
 #include "inlinesymbols.h"
 #include "formulagrowth.h"
+#include "formulatext.h"
 #include "nestedformula.h"
 
 #include <QRegularExpression>
@@ -233,7 +234,7 @@ QString seedMath(const OcrWord &seed)
     return seed.layoutBlock ? compactMath(seed.text.mid(2,seed.text.size()-4)) : seed.text;
 }
 
-QVector<SymbolCrop> contextCrops(const QImage &gray, const core::OcrPage &page, std::stop_token stop)
+QVector<SymbolCrop> contextCrops(const QImage &gray, const core::OcrPage &page, std::stop_token stop, bool pattern)
 {
     const auto &words=page.words;
     const auto &regions=page.imageRegions;
@@ -247,13 +248,16 @@ QVector<SymbolCrop> contextCrops(const QImage &gray, const core::OcrPage &page, 
         const bool separate=!seed.layoutBlock && seed.text=="=" && !seed.geometryInferred &&
             i>0 && i+1<words.size() &&
             (!words[i-1].inlineScripts().empty() || !words[i+1].inlineScripts().empty());
-        if ((!separate && (!seed.layoutBlock || !seed.text.startsWith("\\(") || !seed.text.endsWith("\\)"))) ||
+        const int end = pattern ? inlinePatternEnd(words,i) : -1;
+        if (pattern && (end<0 || claimed.intersects(seed.bounds))) continue;
+        if ((!pattern && !separate && (!seed.layoutBlock || !seed.text.startsWith("\\(") || !seed.text.endsWith("\\)"))) ||
             seed.reviewed || seed.text!=seed.originalText || !seed.alternative.text.isEmpty() || !seed.latexText.isEmpty() ||
             seed.text.size()>256 || seed.bounds.height()>180 || seed.bounds.isEmpty()) continue;
         const auto math=seedMath(seed);
         if (math.isEmpty()) continue;
         SymbolCrop crop;
         crop.formula=i;
+        crop.nativePattern=pattern;
         for (int p=0; p<regions.size(); ++p) {
             const auto &r=regions[p];
             if (r.content=="mixed" && !r.notText && r.bounds.contains(seed.bounds) &&
@@ -268,7 +272,7 @@ QVector<SymbolCrop> contextCrops(const QImage &gray, const core::OcrPage &page, 
         for (int p=0; p<regions.size(); ++p) {
             const auto &r=regions[p];
             if (p==crop.parent || !r.bounds.intersects(parent.bounds)) continue;
-            if (r.autoDetected && core::containsFormula(parent,r) && r.shape().contains(seed.bounds.center())) {
+            if (!pattern && r.autoDetected && core::containsFormula(parent,r) && r.shape().contains(seed.bounds.center())) {
                 crop.child=p;
                 continue;
             }
@@ -343,17 +347,19 @@ QVector<SymbolCrop> contextCrops(const QImage &gray, const core::OcrPage &page, 
             }
             return best;
         };
-        const int first=limit(-1), last=limit(1);
-        if (first==last || (math=="=" && (first==i || last==i))) continue;
+        const int first=pattern ? i : limit(-1), last=pattern ? end : limit(1);
+        if (!pattern && (first==last || (math=="=" && (first==i || last==i)))) continue;
         QRegion ink;
         for (int j=first; j<=last; ++j) {
             crop.words.append(j);
-            if (j==i && !seed.sourceBoxes.isEmpty()) {
+            if (pattern && (inkBox(gray,words[j].bounds).isEmpty() ||
+                words[j].bounds.width()>24*words[j].bounds.height())) { ink={}; break; }
+            if (!pattern && j==i && !seed.sourceBoxes.isEmpty()) {
                 for (auto part : seed.sourceBoxes) ink |= part & seed.bounds;
             } else ink |= words[j].bounds;
         }
         if (crop.child>=0) ink |= regions[crop.child].shape();
-        if (!(ink-allowed).isEmpty() || claimed.intersects(ink)) continue;
+        if (ink.isEmpty() || !(ink-allowed).isEmpty() || claimed.intersects(ink)) continue;
         const int pad=std::clamp(ink.boundingRect().height()/12,1,3);
         for (QRect part : ink) crop.shape |= part.adjusted(-pad,-pad,pad,pad);
         crop.shape &= allowed;
@@ -373,7 +379,7 @@ QVector<SymbolCrop> contextCrops(const QImage &gray, const core::OcrPage &page, 
                 return !inkBox(gray,piece & inner).isEmpty();
             }) || box==parent.bounds ||
             !gray.rect().contains(box)) continue;
-        if (last!=i && QStringLiteral(".,;:").contains(words[last].text.back()))
+        if ((pattern || last!=i) && QStringLiteral(".,;:").contains(words[last].text.back()))
             crop.symbol.suffix=words[last].text.right(1);
         claimed |= crop.shape;
         result.append(std::move(crop));
@@ -402,11 +408,64 @@ bool preservesEquation(const QString &native, const QString &after)
     return true;
 }
 
+bool confirmsPattern(const SymbolCrop &crop, const core::OcrPage &page, QString after)
+{
+    QString native;
+    for (int i : crop.words) native += page.words[i].text;
+    if (!crop.symbol.suffix.isEmpty()) native.chop(1);
+    if (after.isEmpty()) return false;
+    if (QStringLiteral(".,;:").contains(after.back())) {
+        if (!after.endsWith(crop.symbol.suffix) || crop.symbol.suffix.isEmpty()) return false;
+        after.chop(1);
+    }
+    if (native.count('(')!=after.count('(') || native.count('=')!=after.count('=') ||
+        after.count('{')!=after.count('}') || after.isEmpty()) return false;
+    int subs=0, supers=0;
+    for (int i : crop.words) for (const auto &glyph : page.words[i].inlineScripts()) {
+        if (glyph.position == ScriptPosition::Subscript) ++subs;
+        else ++supers;
+    }
+    if (after.count('_')<subs || after.count('^')<supers) return false;
+    // Compare visible characters after removing typesetting differences.
+    // Never trade a known operand, operator or index for a different one.
+    // Remove script markup for identity comparison, including indices
+    // without Unicode equivalents such as a lowered q.
+    const auto visible = core::unicodeMath(QString(after).remove('_').remove('^'));
+    if (!visible) return false;
+    const auto normalize=[](QString s) {
+        static const QRegularExpression space(R"(\s+)");
+        return s.normalized(QString::NormalizationForm_KC).remove(space).remove('_').remove('^')
+            .replace("—","-").replace("−","-").replace("’","′").replace("'","′").replace("⋯","...");
+    };
+    auto expected = normalize(native);
+    auto actual = normalize(*visible);
+    if (expected==actual) return true;
+    if (!after.contains('_')) return false;
+    // OCR often turns a lowered character into punctuation. Only allow
+    // a single replacement in that slot, not a rewritten expression.
+    static const QRegularExpression damaged(R"((\p{L})[,;](?=\())");
+    static const QRegularExpression index(R"((\p{L})[0-9ijklmndqr](?=\())");
+    if (damaged.match(expected).hasMatch()) {
+        expected.replace(damaged,"\\1");
+        actual.replace(index,"\\1");
+    }
+    if (expected.contains("...") && QStringLiteral(",;-").contains(expected.back()) &&
+        !actual.isEmpty() && actual.back().isLetterOrNumber()) expected.back()=actual.back();
+    if (after.contains("\\gamma") && expected.contains('(') && !subs) {
+        static const QRegularExpression gamma(R"((?<=\p{Lu})7(?=[,) ]))");
+        expected.replace(gamma,"γ");
+    }
+    return expected==actual;
+}
+
 bool completeReading(const SymbolCrop &crop, const core::OcrPage &page, const QString &text)
 {
     const auto &seed=page.words[crop.formula];
     const auto before=seedMath(seed);
     const auto after=compactMath(text);
+    if (crop.nativePattern)
+        return !text.contains('\n') && !text.contains("\\begin") && !text.contains("\\text") &&
+            after.count('(')==after.count(')') && confirmsPattern(crop,page,after);
     if (after.isEmpty() || before==after || after.contains("\\begin") || text.contains('\n') ||
         after.count('(')!=after.count(')')) return false;
     QString native;
@@ -446,11 +505,16 @@ bool completeReading(const SymbolCrop &crop, const core::OcrPage &page, const QS
 }
 }
 
+QVector<SymbolCrop> inlinePatternCrops(const QImage &gray, const core::OcrPage &page, std::stop_token stop)
+{
+    return contextCrops(gray,page,stop,true);
+}
+
 QVector<SymbolCrop> inlineSymbolCrops(const QImage &gray, const core::OcrPage &page, std::stop_token stop)
 {
     const auto &words = page.words;
     const auto &regions = page.imageRegions;
-    auto crops=contextCrops(gray,page,stop);
+    auto crops=contextCrops(gray,page,stop,false);
     QVector<InlineSymbol> symbols(words.size());
     QVector<int> parents(words.size(), -1);
     QRegion forbidden;

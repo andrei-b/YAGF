@@ -25,6 +25,7 @@ struct ConcurrentState {
     std::atomic_int started = 0, active = 0, peak = 0, formulaCalls = 0;
     QImage expectedFormula;
     QString formulaText = "x=1";
+    QString secondFormulaText;
     double confidence = 95;
     bool overlap = true, failText = false, failFormula = false, stallFormula = false, stallText = false;
 };
@@ -61,7 +62,9 @@ public:
         if (!formula) return yagf::processing::recognitionFromPage(raw);
         core::OcrPage result;
         result.width = image.width(); result.height = image.height();
-        result.words.append({1, 1, 1, 1, image.rect(), state.formulaText, state.formulaText, state.confidence});
+        const auto text=state.formulaCalls.load()==2 && !state.secondFormulaText.isEmpty()
+            ? state.secondFormulaText : state.formulaText;
+        result.words.append({1, 1, 1, 1, image.rect(), text, text, state.confidence});
         result.rebuildHierarchy();
         return yagf::processing::recognitionFromPage(result);
     }
@@ -698,6 +701,98 @@ private slots:
         QCOMPARE(weak->imageRegions.size(),1);
         raw.words[1].reviewed = true;
         QVERIFY(processing::inlineSymbolCrops(image,raw,{}).isEmpty());
+    }
+
+    void nativeCallBecomesOneEditableFormula()
+    {
+        auto raw=reading({word(1,1,{6,15,28,16},"the"),word(1,1,{43,12,72,21},"H1(E7,"),
+                          word(1,1,{121,12,54,21},"p(b)),"),
+                          word(1,1,{185,15,39,16},"acts")},{235,50});
+        raw.imageRegions={{"parent",{0,0,235,50},{},false,"mixed"}};
+        const auto image=scan(raw);
+        ConcurrentState state;
+        state.overlap=false;
+        state.formulaText="H_{1}(E_{\\gamma},p(b))";
+        ConcurrentEngine engine(state,{},true);
+        const auto run=[&] {
+            return processing::recognizeSmartBlocks(image,{.language="eng"},raw.imageRegions,false,{},false,
+                                                    &raw,nullptr,nullptr,&engine);
+        };
+        auto result=run();
+        QVERIFY(result);
+        QCOMPARE(state.formulaCalls.load(),2);
+        QCOMPARE(text(*result),(QStringList{"the","\\("+state.formulaText+"\\),","acts"}));
+        QCOMPARE(result->words[1].sourceWordIds,raw.words[1].sourceWordIds+raw.words[2].sourceWordIds);
+        QCOMPARE(result->imageRegions.size(),2);
+        QVERIFY(core::nestedFormula(result->imageRegions.last(),result->imageRegions));
+        for (const auto &bad : QStringList{"H_{1}(E)","x=1","H_{1}(X,p(b))","H_{2}(E_{\\gamma},p(b))",
+                                           "H_{1}(E_{\\gamma},z(b))","\\text{H1(E7,p(b))}"}) {
+            state.formulaText=bad;
+            result=run();
+            QVERIFY(result);
+            QCOMPARE(text(*result),text(raw));
+        }
+        raw.words[2].reviewed=true;
+        QVERIFY(processing::inlinePatternCrops(image.convertToFormat(QImage::Format_Grayscale8),raw,{}).isEmpty());
+        raw.words[2].reviewed=false;
+        raw.imageRegions[0].content="text";
+        result=run();
+        QVERIFY(result);
+        QCOMPARE(result->imageRegions.size(),1);
+    }
+
+    void laterPageResolvesAmbiguousFormulaWithoutAnotherOcrCall_data()
+    {
+        QTest::addColumn<bool>("split");
+        QTest::newRow("one word") << false;
+        QTest::newRow("split arguments") << true;
+    }
+
+    void laterPageResolvesAmbiguousFormulaWithoutAnotherOcrCall()
+    {
+        QFETCH(bool,split);
+        const auto start=word(1,1,{5,12,25,16},"in"), end=word(1,1,{110,12,32,16},"and");
+        auto raw=split ? reading({start,word(1,1,{40,10,36,20},"H,("),
+                                 word(1,1,{78,10,22,20},"E)"),end},{150,45})
+                       : reading({start,word(1,1,{40,10,60,20},"H,(E)"),end},{150,45});
+        raw.imageRegions={{"parent",{0,0,150,45},{},false,"mixed"}};
+        auto image=scan(raw).convertToFormat(QImage::Format_Grayscale8);
+        QPainter ink(&image);
+        ink.fillRect(raw.words[1].bounds,Qt::white);
+        ink.fillRect(40,10,15,16,Qt::black);
+        ink.fillRect(57,20,6,10,Qt::black);
+        ink.fillRect(66,10,34,16,Qt::black);
+        ink.end();
+        ConcurrentState state;
+        state.overlap=false;
+        state.formulaText="H_{2}(E)";
+        state.secondFormulaText="H_{1}(E)";
+        ConcurrentEngine engine(state,{},true);
+        processing::BookSubscripts book;
+        auto result=processing::recognizeSmartBlocks(image,{.language="eng"},raw.imageRegions,false,{},false,
+                                                    &raw,nullptr,nullptr,&engine,false,false,&book);
+        QVERIFY(result);
+        QCOMPARE(state.formulaCalls.load(),2);
+        QCOMPARE(book.pending.size(),1);
+        QVERIFY(book.examples.isEmpty());
+        QCOMPARE(text(*result),text(raw));
+        auto reference=reading({word(1,1,{40,10,23,20},"\\(H_{1}\\)")},image.size());
+        reference.number=2;
+        reference.words.first().layoutBlock=true;
+        processing::refinePageSymbols(reference,image,{},&book);
+        QCOMPARE(book.examples.size(),1);
+        auto edited=*result;
+        edited.words[split ? 2 : 1].reviewed=true;
+        QVERIFY(!processing::revisitInlinePatterns(edited,image,book,false));
+        auto unicode=*result;
+        QVERIFY(processing::revisitInlinePatterns(unicode,image,book,true));
+        QCOMPARE(unicode.words[1].text,"H₁(E)");
+        QCOMPARE(unicode.words[1].latexText,"\\(H_{1}(E)\\)");
+        QVERIFY(processing::revisitInlinePatterns(*result,image,book,false));
+        QCOMPARE(text(*result),(QStringList{"in","\\(H_{1}(E)\\)","and"}));
+        QCOMPARE(result->imageRegions.size(),2);
+        QVERIFY(!processing::revisitInlinePatterns(*result,image,book,false));
+        QCOMPARE(state.formulaCalls.load(),2);
     }
 
     void partialFormulaRetriesWithSplitFunctionArguments()

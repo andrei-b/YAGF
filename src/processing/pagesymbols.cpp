@@ -768,6 +768,7 @@ void verifyFormulaIndices(core::OcrPage &page, const QImage &gray, const BookSub
 
 void collectSubscripts(core::OcrPage &page, const QImage &gray, BookSubscripts &book, std::stop_token stop)
 {
+    book.pending.removeIf([&](const auto &s){return s.page==page.number;});
     book.examples.removeIf([&](const auto &s){return s.page==page.number;});
     book.sequences.removeIf([&](const auto &s){return s.first().page==page.number;});
     for (const auto &word : std::as_const(page.words)) {
@@ -878,6 +879,28 @@ void refineNegativePower(const QImage &gray, OcrWord &word, const QSet<QChar> &i
         }
     }
 }
+}
+
+int formulaIndexSupport(const core::OcrWord &reading, const QImage &gray, const BookSubscripts &book)
+{
+    if (book.examples.isEmpty() || !reading.text.contains('_')) return 0;
+    BookSubscripts candidate;
+    collectExamples(candidate,gray,reading,reading.page);
+    int support=0;
+    for (const auto &glyph : std::as_const(candidate.examples)) {
+        double agree=100, disagree=100;
+        for (const auto &ref : book.examples) {
+            if (ref.base!=glyph.base || !compatible(glyph,ref) || !indexSizeMatches(glyph,ref)) continue;
+            const double body=difference(glyph.body,ref.body);
+            if (body>43) continue;
+            const double error=difference(glyph.mark,ref.mark)+.25*body+(ref.confirmed ? 0 : 5);
+            auto &best=ref.index==glyph.index ? agree : disagree;
+            best=std::min(best,error);
+        }
+        if (disagree<40 && disagree+8<agree) return -1;
+        if (agree<40 && agree+8<disagree) ++support;
+    }
+    return support;
 }
 
 bool suspiciousRelation(const core::OcrPage &page, int index)

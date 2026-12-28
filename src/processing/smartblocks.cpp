@@ -7,6 +7,7 @@
 #include "formulagrowth.h"
 #include "inlinesymbols.h"
 #include "pagesymbols.h"
+#include "formulatext.h"
 #include "compactassignment.h"
 #include "mathocrengine.h"
 #include "tesseractengine.h"
@@ -1445,15 +1446,134 @@ static std::expected<core::OcrPage, OcrError> recognizeBlocks(const QImage &imag
     return page;
 }
 
+static void acceptInlineReading(core::OcrPage &page, const SymbolCrop &crop, OcrWord reading,
+    const QVector<core::ImageRegion> &previous, QSet<int> &removed, bool unicode=false)
+{
+    auto &anchor = page.words[crop.words.first()];
+    if (crop.child>=0) {
+        page.imageRegions[crop.child].setShape(crop.shape);
+    } else {
+        core::ImageRegion child;
+        child.setShape(crop.shape);
+        child.language = page.imageRegions[crop.parent].language;
+        child.content = "math";
+        child.detectedLabel = "inline_script";
+        child.autoDetected = true;
+        const auto old = std::ranges::find_if(previous,[&](const auto &r) {
+            return r.autoDetected && r.detectedLabel==child.detectedLabel && r.shape()==crop.shape;
+        });
+        child.id = old==previous.end() ? QUuid::createUuid().toString(QUuid::WithoutBraces) : old->id;
+        page.imageRegions.append(child);
+    }
+    reading.id = anchor.id;
+    reading.block = anchor.block;
+    reading.line = anchor.line;
+    reading.paragraph = anchor.paragraph;
+    reading.sourceWordIds.clear();
+    for (int j : crop.words) {
+        reading.sourceWordIds += page.words[j].sourceWordIds;
+        if (j!=crop.words.first()) removed.insert(j);
+    }
+    reading.sourceBoxes.clear();
+    for (auto part : crop.shape) reading.sourceBoxes.append(part);
+    if (!crop.symbol.suffix.isEmpty() && reading.text.endsWith(crop.symbol.suffix)) reading.text.chop(1);
+    reading.originalText = reading.text = "\\(" + reading.text + "\\)" + crop.symbol.suffix;
+    if (unicode) {
+        const auto converted=core::unicodeFormulaText(reading.text);
+        if (converted.converted) {
+            reading.latexText=reading.text;
+            reading.text=converted.text;
+        }
+    }
+    anchor = std::move(reading);
+}
+
+// Compare candidates only after all the crops have returned. Repeated
+// readings of one crop are not independent dictionary examples.
+static std::optional<OcrWord> choosePattern(const core::OcrPage &page, const SymbolCrop &crop,
+    const QVector<OcrWord> &variants, const QImage &gray, const BookSubscripts &dictionary,
+    bool &ambiguous)
+{
+    std::optional<OcrWord> best;
+    int bestSupport=-1;
+    QString bestKey;
+    const auto &native=page.words[crop.words.first()];
+    ambiguous=false;
+    for (auto reading : variants) {
+        // The surrounding inline expression already determines the size.
+        static const QRegularExpression sizeCommand(R"(^\s*\\scriptstyle\b\s*)");
+        reading.text.remove(sizeCommand);
+        if (!preferSymbolReading(crop,page,reading)) continue;
+        reading.bounds=crop.shape.boundingRect();
+        reading.fontFamily=native.fontFamily;
+        reading.italic=native.italic;
+        reading.bold=native.bold;
+        const int support=formulaIndexSupport(reading,gray,dictionary);
+        if (support<0 || support<bestSupport) continue;
+        auto key=core::unicodeMath(reading.text).value_or(reading.text).simplified().remove(' ');
+        if (!crop.symbol.suffix.isEmpty() && key.endsWith(crop.symbol.suffix)) key.chop(1);
+        if (support==bestSupport && key!=bestKey) {
+            ambiguous=true;
+            continue;
+        }
+        if (support>bestSupport) ambiguous=false;
+        // With identical evidence prefer the simpler equivalent markup.
+        if (support==bestSupport && best && (best->confidence>reading.confidence ||
+            (best->confidence==reading.confidence && best->text.size()<=reading.text.size()))) continue;
+        best=std::move(reading);
+        bestKey=key;
+        bestSupport=support;
+    }
+    return ambiguous ? std::nullopt : best;
+}
+
+static QVector<QPair<QString,QString>> patternWords(const core::OcrPage &page, const SymbolCrop &crop)
+{
+    QVector<QPair<QString,QString>> words;
+    for (int i : crop.words) words.append({page.words[i].id,page.words[i].text});
+    return words;
+}
+
+bool revisitInlinePatterns(core::OcrPage &page, const QImage &image, const BookSubscripts &book,
+                           bool unicode, std::stop_token stop)
+{
+    if (book.examples.isEmpty() || page.imageRegions.size()>=1000 ||
+        std::ranges::none_of(book.pending,[&](const auto &p){return p.page==page.number;})) return false;
+    const auto gray=image.convertToFormat(QImage::Format_Grayscale8);
+    const auto crops=inlinePatternCrops(gray,page,stop);
+    bool changed=false;
+    QSet<int> removed;
+    for (const auto &crop : crops) {
+        if (stop.stop_requested() || page.imageRegions.size()>=1000) break;
+        const auto words=patternWords(page,crop);
+        for (const auto &p : book.pending) {
+            if (p.page!=page.number || p.words!=words ||
+                p.bounds!=crop.shape.boundingRect()) continue;
+            bool ambiguous;
+            auto best=choosePattern(page,crop,p.readings,gray,book,ambiguous);
+            if (!best || formulaIndexSupport(*best,gray,book)<=0) continue;
+            acceptInlineReading(page,crop,std::move(*best),{},removed,unicode);
+            changed=true;
+            break;
+        }
+    }
+    if (changed) {
+        for (int j=page.words.size()-1; j>=0; --j)
+            if (removed.contains(j)) page.words.removeAt(j);
+        page.rebuildHierarchy();
+    }
+    return changed;
+}
+
 static void refineInlineSymbols(core::OcrPage &page, const QImage &image, IOcrEngine *provider,
     const OcrOptions &options, std::stop_token stop, QStringList *warnings,
-    const QVector<core::ImageRegion> &previous)
+    const QVector<core::ImageRegion> &previous, BookSubscripts *dictionary=nullptr)
 {
     if (page.imageRegions.size() >= 1000 || std::ranges::none_of(page.imageRegions, [](const auto &r) {
             return r.content == "mixed" && !r.notText;
         })) return;
     auto gray = image.convertToFormat(QImage::Format_Grayscale8);
-    auto crops = inlineSymbolCrops(gray,page,stop);
+    auto crops = dictionary ? inlinePatternCrops(gray,page,stop) : inlineSymbolCrops(gray,page,stop);
     if (crops.isEmpty() || stop.stop_requested()) return;
 
     // Mask all disjoint crops together so local formula OCR can batch them.
@@ -1471,6 +1591,20 @@ static void refineInlineSymbols(core::OcrPage &page, const QImage &image, IOcrEn
         }
     }
     if (boxes.isEmpty()) return;
+    // Request a second reading of the same pixels with the white margins
+    // removed. Put variants last so every original gets the first chance
+    // within the existing time budget. Keep the original ownership mask.
+    QHash<QRect,QRect> owners;
+    if (dictionary) {
+        const auto originals=boxes;
+        for (const auto &box : originals) {
+            if (stop.stop_requested()) return;
+            const auto tight=inkBox(gray,box);
+            if (tight.isEmpty() || tight==box || boxes.contains(tight)) continue;
+            owners.insert(tight,box);
+            boxes.append(tight);
+        }
+    }
     QStringList failures;
     auto alternatives = recognizeFormulaBoxes(provider,gray,options,stop,boxes,&failures,
                                                std::min(options.timeoutMs,30000));
@@ -1480,41 +1614,25 @@ static void refineInlineSymbols(core::OcrPage &page, const QImage &image, IOcrEn
         return;
     }
     appendRecognitionEvidence(page,*alternatives);
+    QHash<QRect,QVector<OcrWord>> readings;
+    for (const auto &word : std::as_const(alternatives->words))
+        readings[owners.value(word.bounds,word.bounds)].append(word);
     QSet<int> removed;
-    for (auto &reading : alternatives->words) {
-        auto it = std::ranges::find(crops,reading.bounds,[](const auto &c){return c.shape.boundingRect();});
-        if (it==crops.end() || !preferSymbolReading(*it,page,reading)) continue;
-        const auto &crop = *it;
-        auto &anchor = page.words[crop.words.first()];
-        if (crop.child>=0) {
-            page.imageRegions[crop.child].setShape(crop.shape);
-        } else {
-            core::ImageRegion child;
-            child.setShape(crop.shape);
-            child.language = page.imageRegions[crop.parent].language;
-            child.content = "math";
-            child.detectedLabel = "inline_script";
-            child.autoDetected = true;
-            const auto old = std::ranges::find_if(previous,[&](const auto &r) {
-                return r.autoDetected && r.detectedLabel==child.detectedLabel && r.shape()==crop.shape;
-            });
-            child.id = old==previous.end() ? QUuid::createUuid().toString(QUuid::WithoutBraces) : old->id;
-            page.imageRegions.append(child);
+    for (const auto &crop : crops) {
+        if (stop.stop_requested()) return;
+        const auto box=crop.shape.boundingRect();
+        const auto variants=readings.value(box);
+        if (variants.isEmpty()) continue;
+        if (!dictionary) {
+            if (preferSymbolReading(crop,page,variants.first()))
+                acceptInlineReading(page,crop,variants.first(),previous,removed);
+            continue;
         }
-        reading.id = anchor.id;
-        reading.block = anchor.block;
-        reading.line = anchor.line;
-        reading.paragraph = anchor.paragraph;
-        reading.sourceWordIds.clear();
-        for (int j : crop.words) {
-            reading.sourceWordIds += page.words[j].sourceWordIds;
-            if (j!=crop.words.first()) removed.insert(j);
-        }
-        reading.sourceBoxes.clear();
-        for (auto part : crop.shape) reading.sourceBoxes.append(part);
-        if (!crop.symbol.suffix.isEmpty() && reading.text.endsWith(crop.symbol.suffix)) reading.text.chop(1);
-        reading.originalText = reading.text = "\\(" + reading.text + "\\)" + crop.symbol.suffix;
-        anchor = std::move(reading);
+        bool ambiguous;
+        auto best=choosePattern(page,crop,variants,gray,*dictionary,ambiguous);
+        if (best) acceptInlineReading(page,crop,std::move(*best),previous,removed);
+        else if (ambiguous && dictionary->pending.size()<256)
+            dictionary->pending.append({page.number,patternWords(page,crop),box,variants});
     }
     for (int j=page.words.size()-1; j>=0; --j)
         if (removed.contains(j)) page.words.removeAt(j);
@@ -1602,7 +1720,13 @@ std::expected<core::OcrPage, OcrError> recognizeSmartBlocks(const QImage &image,
     if (result && splitOnly) refineLineShapes(image,result->imageRegions,stop);
     if (result && !splitOnly && options.refineInlineScripts) {
         if (refine) refineInlineSymbols(*result,image,formulaProvider,options,stop,warnings,savedRegions);
-        refinePageSymbols(*result,image,stop,book);
+        BookSubscripts local;
+        auto *dictionary=book ? book : &local;
+        refinePageSymbols(*result,image,stop,dictionary);
+        // Check the remaining text after the page dictionary has corrected
+        // scripts. Speculative readings must not train that dictionary.
+        if (refine && !stop.stop_requested())
+            refineInlineSymbols(*result,image,formulaProvider,options,stop,warnings,savedRegions,dictionary);
         if (stop.stop_requested()) return std::unexpected(OcrError{{},true});
     }
     return result;
