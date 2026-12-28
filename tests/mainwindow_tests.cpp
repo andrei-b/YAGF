@@ -2556,6 +2556,20 @@ int main(int argc, char **argv)
     assert(yagf::core::ProjectFile::load(resolutionProject, &resolutionLoaded, &error));
     assert(resolutionLoaded.page(2)->renderDpi == 300 && !resolutionLoaded.page(2)->words[0].reviewed);
 
+    // Clearing this project's undo history after the renderer has reset must
+    // not start a fresh render of page two at its non-default resolution.
+    const auto nextProject = directory.filePath("switch-project.yagf.json");
+    auto nextBook = resolutionBook;
+    nextBook.pages[0].words[0].text = nextBook.pages[0].words[0].originalText = "replacement";
+    assert(yagf::core::ProjectFile::save(nextProject, nextBook, &error));
+    resolutionWindow.loadProject(nextProject);
+    waitUi([&] { return !projectProgress->isVisible() && resolutionView->isEnabled(); });
+    assert(resolutionView->scene()->sceneRect().width() == 600);
+    assert(resolutionWords->count() == 1 && resolutionWords->item(0)->text().contains("replacement"));
+    for (auto *action : resolutionWindow.findChildren<QAction *>())
+        if (action->shortcut() == QKeySequence::Undo || action->shortcut() == QKeySequence::Redo)
+            assert(!action->isEnabled());
+
     {
         auto book=resolutionBook;
         book.pages[0].imageRegions={{"empty-math",{12,90,120,40},{},false,"math"}};

@@ -2515,7 +2515,12 @@ bool MainWindow::loadProjectFile(const QString &path, bool recovered, const QStr
         }
     }
     processor.resetSource();
-    undoStack.clear();
+    {
+        // clear() emits indexChanged. After the DPI cache reset, its handler
+        // could render the old page and leave openDocument() busy.
+        const QSignalBlocker blocker(undoStack);
+        undoStack.clear();
+    }
     originalPath = loaded.sourcePath;
     // A recovered copy saves back to the project it came from, or stays Untitled.
     projectPath = recovered ? originalProject : path;
