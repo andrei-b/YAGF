@@ -70,6 +70,7 @@ signals:
     void recognized(core::OcrPage page, const QPoint &offset, const QRect &region, const QString &blockId);
     void recognitionHistoryReady(core::OcrPage page);
     void batchPageRecognized(core::OcrPage page, const QSize &sourceSize);
+    void batchPageRefined(core::OcrPage page);
     void batchProgress(qsizetype completed, qsizetype total);
     void batchFinished();
     void cancelled();
@@ -77,7 +78,7 @@ signals:
     void specialistWarning(const QString &message);
     void recognitionStage(int page, const QString &stage, int complete, int total);
 private:
-    enum class Job : quint8 { None, DocumentInfo, DocumentRender, Ocr, SplitBlocks, BatchRender, BatchOcr };
+    enum class Job : quint8 { None, DocumentInfo, DocumentRender, Ocr, SplitBlocks, BatchRender, BatchOcr, BatchReview };
     void discardRenderedPage(Job finishedJob);
     int selectedRenderDpi(int number) const;
     QString pagePrefix(int number) const;
@@ -89,6 +90,7 @@ private:
     void start(Job job, const QString &program, const QStringList &arguments);
     void startNextThumbnail();
     void startNextBatchPage();
+    void reviewNextBatchPage();
     void prepareBatchImage(const QString &path);
     void finishBatchError(const QString &message);
     void startOcrImage(const QString &path, const QImage &image, OcrOptions options,
@@ -103,6 +105,8 @@ private:
         QString blockId;
         QVector<core::ImageRegion> selected;
         std::optional<BookSubscripts> subscripts;
+        QByteArray scanHash;
+        std::optional<core::OcrPage> beforeReview;
     };
 
     const core::OcrDocument *book; // Read only on the owning thread, before starting an OCR job.
@@ -132,6 +136,8 @@ private:
     int thumbnailCount = 0;
     QVector<BatchPageOptions> batchPages;
     qsizetype batchIndex = 0;
+    qsizetype reviewIndex = 0;
+    QHash<int,QByteArray> batchScans;
     QSize batchSourceSize;
     core::CoordinatePipeline batchCoordinates;
     QHash<int, int> renderedDpis;

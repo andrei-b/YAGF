@@ -1,4 +1,5 @@
 #include "pagesymbols.h"
+#include "scriptanalysis.h"
 #include "formulagrowth.h"
 #include "formulatext.h"
 
@@ -19,18 +20,79 @@ bool mathOperand(const OcrWord &word)
     return notation.match(word.text).hasMatch();
 }
 
-bool betweenOperands(const core::OcrPage &page, int i)
+bool sameLine(const OcrWord &a, const OcrWord &b)
+{
+    return a.block==b.block && a.paragraph==b.paragraph && a.line==b.line;
+}
+
+bool betweenOperands(const core::OcrPage &page, int i, bool membership=false)
 {
     if (i<=0 || i+1>=page.words.size()) return false;
     const auto &word = page.words[i];
     for (int j : {i-1,i+1}) {
         const auto &other = page.words[j];
-        if (other.block!=word.block || other.paragraph!=word.paragraph || other.line!=word.line ||
-            !mathOperand(other)) return false;
+        if (!sameLine(word,other)) return false;
+        if (!mathOperand(other)) {
+            // A set-builder expression may end in a brace or a misread
+            // single symbol. A following amount is never a set name.
+            static const QRegularExpression setEnd(R"(^\p{L}\}[\.,;]?$)");
+            static const QRegularExpression symbol(R"(^\d[,;]$)");
+            if (!membership) return false;
+            if (j>i) {
+                if (!setEnd.match(other.text).hasMatch() &&
+                    !(symbol.match(other.text).hasMatch() && i>=2 &&
+                      page.words[i-2].text.compare("element",Qt::CaseInsensitive)==0)) return false;
+            } else if (!setEnd.match(page.words[i+1].text).hasMatch()) return false;
+        }
         const int gap = j<i ? word.bounds.left()-other.bounds.right() : other.bounds.left()-word.bounds.right();
         if (gap<0 || gap>2*word.bounds.height()) return false;
     }
     return true;
+}
+
+// On the open side of ∈ there are three bands, with one at mid-height.
+// A euro has two crossbars, and a solid or broken blob lacks the left arc.
+bool membershipInk(const QImage &gray, QRect box)
+{
+    box=inkBox(gray,box);
+    const int w=box.width(), h=box.height();
+    if (w<7 || h<9 || w<.55*h || w>1.3*h) return false;
+    for (int threshold : {145,195}) {
+        QVector<int> bands;
+        int last=-2, spine=0;
+        for (int y=0;y<h;++y) {
+            const auto *row=gray.constScanLine(box.top()+y)+box.left();
+            if (std::any_of(row,row+w/3+1,[&](uchar c){return c<threshold;})) ++spine;
+            const int start=w/2;
+            if (std::count_if(row+start,row+w,[&](uchar c){return c<threshold;})<.6*(w-start)) continue;
+            if (y>last+1) bands.append(y);
+            last=y;
+        }
+        if (spine>=.65*h && bands.size()==3 && bands[0]<.2*h &&
+            bands[1]>=.32*h && bands[1]<=.6*h && bands[2]>=.73*h) return true;
+    }
+    return false;
+}
+
+void checkMembership(const core::OcrPage &page, int i, OcrWord &word, const QImage &gray)
+{
+    const int pos=word.text.indexOf(QChar(0x20ac));
+    if (pos<0 || !word.scripts.isEmpty()) return;
+    auto box=word.bounds;
+    if (word.text.size()==1) {
+        if (!betweenOperands(page,i,true)) return;
+    } else {
+        static const QRegularExpression compact(R"(^\p{L}€\p{L}[.,;]?$)");
+        if (!compact.match(word.text).hasMatch()) return;
+        auto parts=inkComponents(gray,box);
+        if (parts.size()!=word.text.size()) return;
+        std::ranges::sort(parts,{},&QRect::left);
+        box=parts[pos];
+    }
+    if (membershipInk(gray,box)) {
+        word.text[pos]=QChar(0x2208);
+        word.originalText=word.text;
+    }
 }
 
 // The wave above an equals sign forms a taller top band. A real currency
@@ -54,7 +116,8 @@ struct Pair {
     bool dotted;
 };
 
-QVector<Pair> loweredPairs(const QImage &gray, QRect bounds, bool includeShortBases = false)
+QVector<Pair> loweredPairs(const QImage &gray, QRect bounds, bool includeShortBases = false,
+                           bool checkBoundIndex = false)
 {
     if (!gray.rect().contains(bounds) || bounds.height()<9 || bounds.height()>300 ||
         bounds.width()>4096) return {};
@@ -78,7 +141,6 @@ QVector<Pair> loweredPairs(const QImage &gray, QRect bounds, bool includeShortBa
                 index.width()<.15*h || index.width()>(includeShortBases ? 1.25 : .9)*h ||
                 index.top()<base.top()+(includeShortBases ? .15 : .35)*h ||
                 index.center().y()<base.center().y()+(includeShortBases ? .13 : .2)*h) continue;
-            if (includeShortBases && index.top()>=base.top()+.68*h && index.width()<=.32*h) continue;
             const auto stem = index;
             bool dotted = false;
             if (index.height()<=(includeShortBases ? .78 : .55)*h && index.width()<=.45*h) {
@@ -91,6 +153,10 @@ QVector<Pair> loweredPairs(const QImage &gray, QRect bounds, bool includeShortBa
                     break;
                 }
             }
+            // A comma can resemble a short, dotless i. Only include it
+            // when the formula supplies a bound variable to check.
+            if (includeShortBases && !checkBoundIndex && !dotted &&
+                stem.top()>=base.top()+.68*h && stem.width()<=.32*h) continue;
             result.append({base,index,stem,dotted});
             break;
         }
@@ -394,6 +460,13 @@ bool compatible(const Example &a, const Example &b)
         std::abs(a.bodySize.width()-scale*b.bodySize.width())<=.32*a.bodySize.width()+1;
 }
 
+const QRegularExpression &boundIndexPattern()
+{
+    static const QRegularExpression pattern(
+        R"((?:\\[a-zA-Z]+|\p{L})_\{(1)\}(?=\s*(?:\(\s*i\s*=\s*1\s*,|(?:\\,)?\s*=\s*(?:\\,)?(?:\\[a-zA-Z]+|\p{L})_\{i\})))");
+    return pattern;
+}
+
 void collectExamples(BookSubscripts &book, const QImage &gray, const OcrWord &word, int page)
 {
     if (!word.layoutBlock && word.latexText.isEmpty()) {
@@ -432,6 +505,8 @@ void collectExamples(BookSubscripts &book, const QImage &gray, const OcrWord &wo
         if (!base || base->size()!=1 || !base->front().isLetter() ||
             !index || index->size()!=1 || !index->front().isLetterOrNumber()) break;
         if (pairs[aligned.size()].dotted && index->front().isDigit()) break;
+        if (index->front()=='1' && boundIndexPattern().match(source,m.capturedStart(),
+            QRegularExpression::NormalMatch,QRegularExpression::AnchorAtOffsetMatchOption).hasMatch()) break;
         separators.append(between.remove(' '));
         aligned.append(example(gray,pairs[aligned.size()],word,page,base->front(),index->front()));
         previous=m.capturedEnd();
@@ -649,7 +724,45 @@ bool matchSequence(core::OcrPage &page, int first, int last, const QImage &gray,
     return true;
 }
 
-void refineSubscripts(core::OcrPage &page, const QImage &gray, BookSubscripts &book, std::stop_token stop)
+// A damaged dot can make a short italic i look like a 1 even to the
+// formula recognizer. Require both a binding context and a matching
+// dotted stem in an independently aligned expression on the same page.
+void verifyFormulaIndices(core::OcrPage &page, const QImage &gray, const BookSubscripts &book,
+                          std::stop_token stop)
+{
+    QVector<BookSubscripts::Run::Letter> stems;
+    for (const auto &run : book.runs) {
+        if (run.page!=page.number) continue;
+        for (const auto &s : run.scripts) {
+            if (s.length!=1 || run.text[s.start]!='i') continue;
+            if (run.letters[s.start].dotted) stems.append(run.letters[s.start]);
+        }
+    }
+    if (stems.isEmpty()) return;
+    for (auto &word : page.words) {
+        if (stop.stop_requested()) return;
+        if (!word.layoutBlock || word.reviewed || word.text!=word.originalText || !word.latexText.isEmpty() ||
+            !word.alternative.text.isEmpty() || word.text.size()>1024 || word.text.contains("\\frac") ||
+            word.text.contains("\\begin") || word.text.contains('\n')) continue;
+        const auto m=boundIndexPattern().match(word.text);
+        if (!m.hasMatch()) continue;
+        const int pos=m.capturedStart(1);
+        const int index=word.text.left(pos).count('_')-1;
+        const auto pairs=loweredPairs(gray,word.bounds,true,true);
+        if (index<0 || index>=pairs.size()) continue;
+        const auto &p=pairs[index];
+        if (p.stem.height()>.75*p.base.height() || p.stem.width()>.8*p.stem.height()) continue;
+        const auto ink=gray.copy(p.stem).scaled(12,12,Qt::IgnoreAspectRatio,Qt::SmoothTransformation);
+        if (std::ranges::none_of(stems,[&](const auto &ref){
+                return std::abs(ref.size.height()-p.stem.height())<=1 && std::abs(ref.size.width()-p.stem.width())<=1 &&
+                    difference(ink,ref.shape)<41;
+            })) continue;
+        word.text[pos]='i';
+        word.originalText=word.text;
+    }
+}
+
+void collectSubscripts(core::OcrPage &page, const QImage &gray, BookSubscripts &book, std::stop_token stop)
 {
     book.examples.removeIf([&](const auto &s){return s.page==page.number;});
     book.sequences.removeIf([&](const auto &s){return s.first().page==page.number;});
@@ -657,9 +770,14 @@ void refineSubscripts(core::OcrPage &page, const QImage &gray, BookSubscripts &b
         if (stop.stop_requested()) return;
         collectExamples(book,gray,word,page.number);
     }
+    collectScriptRuns(page,gray,book,stop);
     // Bound the in-memory dictionary even for a book with hundreds of pages.
     if (book.examples.size()>512) book.examples.remove(0,book.examples.size()-512);
     if (book.sequences.size()>64) book.sequences.remove(0,book.sequences.size()-64);
+}
+
+void matchSubscripts(core::OcrPage &page, const QImage &gray, const BookSubscripts &book, std::stop_token stop)
+{
     if (book.examples.isEmpty()) return;
     bool matchedList=false;
     for (int i=0; i<page.words.size(); ++i) {
@@ -746,13 +864,34 @@ bool keepNativePower(const QImage &gray, const OcrWord &word, const OcrWord &for
         !reading.mid(2).contains(word.text[1]);
 }
 
+bool revisitSubscripts(core::OcrPage &page, const QImage &image, const BookSubscripts &book, std::stop_token stop)
+{
+    const auto gray=image.convertToFormat(QImage::Format_Grayscale8);
+    const auto before=page.words;
+    matchSubscripts(page,gray,book,stop);
+    checkScriptLayout(page,gray,book,stop);
+    if (stop.stop_requested()) return false;
+    for (int i=0; i<before.size(); ++i) {
+        const auto &a=before[i], &b=page.words.at(i);
+        if (a.text!=b.text || a.bounds!=b.bounds || a.scripts.size()!=b.scripts.size()) return true;
+        for (int j=0; j<a.scripts.size(); ++j)
+            if (a.scripts[j].start!=b.scripts[j].start || a.scripts[j].length!=b.scripts[j].length ||
+                a.scripts[j].position!=b.scripts[j].position || a.scripts[j].relativeBox!=b.scripts[j].relativeBox)
+                return true;
+    }
+    return false;
+}
+
 void refinePageSymbols(core::OcrPage &page, const QImage &image, std::stop_token stop, BookSubscripts *book)
 {
     if (page.words.isEmpty() || image.isNull()) return;
     const auto gray = image.convertToFormat(QImage::Format_Grayscale8);
 
     BookSubscripts local;
-    refineSubscripts(page,gray,book ? *book : local,stop);
+    auto &dictionary=book ? *book : local;
+    collectSubscripts(page,gray,dictionary,stop);
+    matchSubscripts(page,gray,dictionary,stop);
+    checkScriptLayout(page,gray,dictionary,stop);
     Examples examples;
     Examples powers;
     QVector<QImage> stems;
@@ -781,9 +920,10 @@ void refinePageSymbols(core::OcrPage &page, const QImage &image, std::stop_token
         auto inverses = inverse.globalMatch(source);
         while (inverses.hasNext()) inverseBases.insert(inverses.next().captured(1).front());
         congruence |= source.contains("\\cong") || source.contains(QChar(0x2245));
-        learnFormula(gray,word,source,examples);
+        if (!boundIndexPattern().match(source).hasMatch()) learnFormula(gray,word,source,examples);
         learnPowers(gray,word,source,powers);
     }
+    verifyFormulaIndices(page,gray,dictionary,stop);
     for (int i=0; i<page.words.size(); ++i) {
         if (stop.stop_requested()) return;
         auto &word = page.words[i];
@@ -793,6 +933,7 @@ void refinePageSymbols(core::OcrPage &page, const QImage &image, std::stop_token
         if (!examples.isEmpty()) refineIndices(gray,word,examples,stems);
         if (!powers.isEmpty()) refinePower(gray,word,powers);
         refineNegativePower(gray,word,inverseBases);
+        checkMembership(page,i,word,gray);
         const bool candidate = suspiciousRelation(page,i) ||
             (congruence && (word.text=="=" || word.text=="&" || word.text=="12") && betweenOperands(page,i));
         if (candidate && congruenceSign(gray,word.bounds)) {

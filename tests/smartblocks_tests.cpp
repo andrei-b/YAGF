@@ -132,6 +132,175 @@ class SmartBlocksTests : public QObject {
     }
 
 private slots:
+    void membershipNeedsMathContextAndOneCrossbar()
+    {
+        auto p=reading({word(1,1,{5,8,12,16},"x"),word(1,1,{22,10,12,13},"€"),
+                        word(1,1,{41,8,13,16},"A"),word(1,2,{5,40,47,17},"x€A")},{80,70});
+        auto image=scan(p);
+        image.fill(Qt::white);
+        QPainter ink(&image);
+        for (int y : {10,42}) {
+            ink.fillRect(22,y,2,13,Qt::black);
+            for (int dy : {0,6,11}) ink.fillRect(22,y+dy,12,2,Qt::black);
+        }
+        ink.fillRect(5,40,12,17,Qt::black);
+        ink.fillRect(41,40,11,17,Qt::black);
+        ink.end();
+        const auto raw=p;
+        processing::refinePageSymbols(p,image);
+        QCOMPARE(p.words[1].text,"∈");
+        QCOMPARE(p.words[3].text,"x∈A");
+        p=raw;
+        p.words[2].text=p.words[2].originalText="20";
+        p.words[3].reviewed=true;
+        processing::refinePageSymbols(p,image);
+        QCOMPARE(p.words[1].text,"€");
+        QCOMPARE(p.words[3].text,"x€A");
+        p=raw;
+        ink.begin(&image);
+        ink.fillRect(22,14,12,1,Qt::black);
+        ink.end();
+        processing::refinePageSymbols(p,image);
+        QCOMPARE(p.words[1].text,"€");
+    }
+
+    void currencyInMathArgumentRequiresPrintedLetter()
+    {
+        auto p=reading({word(1,1,{5,8,21,20},"\\(E_{1}\\)"),
+                        word(1,2,{5,40,52,21},"H(£)"),word(1,3,{5,70,52,21},"H(£)")},{80,100});
+        p.words[0].layoutBlock=true;
+        auto image=scan(p);
+        image.fill(Qt::white);
+        QPainter ink(&image);
+        ink.fillRect(5,8,13,16,Qt::black);
+        ink.fillRect(20,17,6,11,Qt::black);
+        for (int y : {40,70}) {
+            ink.fillRect(5,y+1,15,16,Qt::black);
+            ink.fillRect(23,y,5,21,Qt::black);
+            ink.fillRect(31,y+1,y==40 ? 13 : 7,16,Qt::black);
+            ink.fillRect(48,y,5,21,Qt::black);
+        }
+        ink.end();
+        processing::refinePageSymbols(p,image);
+        QCOMPARE(p.words[1].text,"H(E)");
+        QCOMPARE(p.words[2].text,"H(£)");
+    }
+
+    void repeatedOperandNeedsThePrintedOffsetAndDottedIndex()
+    {
+        auto p=reading({word(1,1,{5,10,20,20},"\\(x_{i}\\)"),
+                        word(1,2,{5,40,20,20},"\\(x_{1}\\)"),
+                        word(1,3,{5,70,68,20},";41|A1"),word(1,4,{5,100,68,20},";41|A1")},{80,135});
+        p.words[0].layoutBlock=p.words[1].layoutBlock=true;
+        p.words[2].confidence=p.words[3].confidence=10;
+        auto image=scan(p);
+        image.fill(Qt::white);
+        QPainter ink(&image);
+        for (int y : {10,40,70,100}) {
+            ink.fillRect(5,y,12,16,Qt::black);
+            if (y==40) ink.fillRect(19,y+9,5,11,Qt::black);
+            else {
+                ink.fillRect(19,y+13,5,7,Qt::black);
+                ink.fillRect(21,y+9,2,2,y>=70 ? QColor(185,185,185) : QColor(Qt::black));
+            }
+            if (y<70) continue;
+            ink.fillRect(26,y+14,11,2,Qt::black);
+            if (y==70) ink.fillRect(31,y+9,2,11,Qt::black);
+            ink.fillRect(39,y+9,5,11,Qt::black);
+            ink.fillRect(47,y,2,20,Qt::black);
+            ink.fillRect(52,y,12,16,Qt::black);
+            ink.fillRect(66,y+13,5,7,Qt::black);
+            ink.fillRect(68,y+9,2,2,Qt::black);
+        }
+        ink.end();
+        processing::refinePageSymbols(p,image);
+        QCOMPARE(p.words[2].htmlText(),"x<sub>i+1</sub>|x<sub>i</sub>");
+        QCOMPARE(p.words[3].htmlText(),";41|A1");
+    }
+
+    void compoundIndicesUseTheLineAndKeepOneSpan()
+    {
+        auto p=reading({word(1,1,{1,10,32,16},"some"),word(1,1,{40,10,75,20},"xd-s+1"),
+                        word(1,1,{120,10,28,16},"text"),word(1,2,{40,45,75,20},"xd-s+1"),
+                        word(1,3,{40,80,54,22},"xp(i)"),word(1,4,{40,115,75,20},"xd-s+1")},
+                       {160,145});
+        QImage image(160,145,QImage::Format_Grayscale8);
+        image.fill(Qt::white);
+        QPainter ink(&image);
+        for (int y : {10,45,115}) {
+            ink.fillRect(40,y,14,16,Qt::black);
+            const int shift=y==45 ? 5 : 9;
+            ink.fillRect(56,y+shift,7,11,Qt::black);
+            ink.fillRect(66,y+shift+5,10,2,Qt::black);
+            ink.fillRect(79,y+shift+3,7,8,Qt::black);
+            ink.fillRect(89,y+shift+5,11,2,Qt::black);
+            ink.fillRect(94,y+shift,2,11,Qt::black);
+            ink.fillRect(104,y+shift,6,11,Qt::black);
+        }
+        // A light bridge joins x to d at the automatic threshold.
+        ink.fillRect(54,128,2,2,QColor(110,110,110));
+        ink.fillRect(40,80,14,16,Qt::black);
+        ink.fillRect(56,90,8,12,Qt::black);
+        for (int x : {67,84}) ink.fillRect(x,87,4,15,Qt::black);
+        ink.fillRect(75,93,4,7,Qt::black);
+        ink.fillRect(76,89,2,2,QColor(185,185,185));
+        ink.end();
+        processing::refinePageSymbols(p,image);
+        QCOMPARE(p.words[1].htmlText(),"x<sub>d-s+1</sub>");
+        QCOMPARE(p.words[1].scripts.first().imageBox(p.words[1].bounds).toRect(),QRect(56,19,54,11));
+        QCOMPARE(p.words[3].htmlText(),"xd-s+1");
+        QCOMPARE(p.words[4].htmlText(),"x<sub>p(i)</sub>");
+        QCOMPARE(p.words[5].htmlText(),"x<sub>d-s+1</sub>");
+    }
+
+    void splitIndexUsesBothWordsAndRespectsTheirLine()
+    {
+        auto p=reading({word(1,1,{5,10,14,16},"x"), word(1,1,{21,19,6,11},"1"),
+                        word(1,2,{5,45,14,16},"x"), word(1,3,{21,54,6,11},"1"),
+                        word(1,4,{5,80,22,20},"\\(x_{1}\\)")},{90,120});
+        p.words.last().layoutBlock=true;
+        auto image=scan(p);
+        QPainter ink(&image);
+        ink.fillRect(p.words.last().bounds,Qt::white);
+        ink.fillRect(5,80,14,16,Qt::black);
+        ink.fillRect(21,89,6,11,Qt::black);
+        ink.end();
+        processing::refinePageSymbols(p,image);
+        QCOMPARE(p.words.size(),5);
+        QCOMPARE(p.words[1].htmlText(),"<sub>1</sub>");
+        QCOMPARE(p.words[3].htmlText(),"1");
+    }
+
+    void repeatedProductAndBoundIndexNeedMatchingInk()
+    {
+        auto p=reading({word(1,1,{5,10,52,20},"\\(w_{i}x_{2}\\)"),
+                        word(1,2,{5,45,52,20},"wixZ"),
+                        word(1,3,{5,80,90,20},"\\(w_{1}(i=1,2,n)\\)"),
+                        word(1,4,{5,115,90,20},"\\(w_{1}(i=1,2,n)\\)")},{110,150});
+        for (int i : {0,2,3}) p.words[i].layoutBlock=true;
+        p.words[1].confidence=20;
+        QImage image(110,150,QImage::Format_Grayscale8);
+        image.fill(Qt::white);
+        QPainter ink(&image);
+        for (int y : {10,45,80,115}) {
+            ink.fillRect(5,y,14,16,Qt::black);
+            ink.fillRect(21,y+12,5,8,Qt::black);
+            if (y==115) ink.fillRect(21,y+7,5,6,Qt::black);
+            if (y>=80) continue;
+            ink.fillRect(23,y+8,2,2,Qt::black);
+            ink.fillRect(30,y,14,16,Qt::black);
+            ink.fillRect(46,y+9,8,11,Qt::black);
+        }
+        ink.end();
+        processing::BookSubscripts book;
+        processing::refinePageSymbols(p,image,{},&book);
+        QCOMPARE(book.runs.size(),1);
+        QCOMPARE(p.words[1].htmlText(),"w<sub>i</sub>x<sub>2</sub>");
+        QCOMPARE(p.words[2].text,"\\(w_{i}(i=1,2,n)\\)");
+        QCOMPARE(p.words[3].text,"\\(w_{1}(i=1,2,n)\\)");
+        QVERIFY(!processing::revisitSubscripts(p,image,book));
+    }
+
     void bookSubscriptsStayWithinTheDocumentAndFont()
     {
         processing::BookSubscripts book;

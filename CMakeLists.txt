@@ -107,6 +107,7 @@ add_library(yagf_ocr STATIC
     src/processing/smartblocks.cpp src/processing/smartblocks.h
     src/processing/inlinesymbols.cpp src/processing/inlinesymbols.h
     src/processing/pagesymbols.cpp src/processing/pagesymbols.h
+    src/processing/scriptanalysis.cpp src/processing/scriptanalysis.h
     src/processing/mathocrengine.cpp src/processing/mathocrengine.h
     src/processing/iocrengine.h
     src/processing/tesseractengine.cpp src/processing/tesseractengine.h

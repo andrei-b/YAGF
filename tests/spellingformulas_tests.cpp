@@ -457,6 +457,57 @@ private slots:
         QVERIFY(p.words[0].layoutBlock);
     }
 
+    void laterPageRefinesEarlierPageOnceWithoutAnotherOcrCall()
+    {
+        class BatchEngine : public FixtureTextEngine {
+        public:
+            using FixtureTextEngine::FixtureTextEngine;
+            int calls=0;
+            std::expected<core::RecognitionResult, processing::OcrError> recognizeResult(
+                const QImage &, const processing::OcrOptions &options, std::stop_token) override
+            {
+                ++calls;
+                const bool formula=options.pageNumber==2;
+                auto result=page({word(formula ? "\\pi_{1}" : "7",10)},"eng");
+                result.number=result.words[0].page=options.pageNumber;
+                result.words[0].layoutBlock=formula;
+                result.words[0].bounds={10,10,23,20};
+                if (formula) result.regions[0].type="equation";
+                result.rebuildHierarchy();
+                return processing::recognitionFromPage(result);
+            }
+        };
+        core::OcrDocument document;
+        document.totalPages=2;
+        document.sourcePath=temporary.filePath("batch-script.png");
+        QImage scan(500,160,QImage::Format_RGB32);
+        scan.fill(Qt::white);
+        QPainter ink(&scan);
+        ink.fillRect(10,10,15,16,Qt::black);
+        ink.fillRect(27,20,6,10,Qt::black);
+        ink.end();
+        QVERIFY(scan.save(document.sourcePath));
+        processing::DocumentProcessor processor(nullptr,&document);
+        auto engine=std::make_unique<BatchEngine>(core::OcrPage{},"fixture");
+        const auto *fixture=engine.get();
+        processor.setEngine(std::move(engine));
+        QStringList results;
+        connect(&processor,&processing::DocumentProcessor::batchPageRecognized,this,
+            [&](const core::OcrPage &p){document.pages.append(p);});
+        connect(&processor,&processing::DocumentProcessor::batchPageRefined,this,
+            [&](const core::OcrPage &p){results.append(p.words.first().htmlText());});
+        QSignalSpy finished(&processor,&processing::DocumentProcessor::batchFinished);
+        QSignalSpy failed(&processor,&processing::DocumentProcessor::failed);
+        processor.recognizePages({{1,"eng",{}},{2,"eng",{}}});
+        QTRY_VERIFY_WITH_TIMEOUT(!processor.isBusy(),5000);
+        QVERIFY(failed.isEmpty());
+        QCOMPARE(finished.size(),1);
+        QCOMPARE(fixture->calls,2);
+        QCOMPARE(document.pages.size(),2);
+        QCOMPARE(document.pages[0].words[0].text,"7");
+        QCOMPARE(results,QStringList{"π<sub>1</sub>"});
+    }
+
     void documentProcessorResetsSubscriptsOnSourceChange()
     {
         const QString path=temporary.filePath("indexed-letter.png");

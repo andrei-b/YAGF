@@ -1914,6 +1914,11 @@ MainWindow::MainWindow()
         document.totalPages = pageCount;
         if (number == currentPage) showDocument();
     });
+    connect(&processor, &DocumentProcessor::batchPageRefined, this, [this](OcrPage page) {
+        const int number = page.number;
+        undoStack.push(new ReplacePageCommand(document, number, std::move(page), tr("Refine subscripts")));
+        if (number == currentPage) showDocument();
+    });
     connect(&processor, &DocumentProcessor::batchProgress, this, [this](qsizetype completed, qsizetype total) {
         status->setText(tr("Batch OCR: %1 of %2 pages complete").arg(completed).arg(total));
         updateRecognitionProgress(completed, total);

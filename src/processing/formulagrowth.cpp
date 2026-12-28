@@ -47,13 +47,16 @@ struct Neighborhood {
     int threshold;
 };
 
-Neighborhood components(const QImage &gray, const QRect &roi)
+Neighborhood components(const QImage &gray, const QRect &roi, int threshold = -1)
 {
     const cv::Mat pixels(roi.height(), roi.width(), CV_8UC1,
         const_cast<uchar *>(gray.constScanLine(roi.top()) + roi.left()), gray.bytesPerLine());
     cv::Mat mask, labels, stats, centers;
-    const auto otsu = cv::threshold(pixels, mask, 0, 255, cv::THRESH_BINARY_INV | cv::THRESH_OTSU);
-    Neighborhood data{{}, std::clamp(qRound(otsu), 60, 200)};
+    if (threshold<0) {
+        const auto otsu = cv::threshold(pixels, mask, 0, 255, cv::THRESH_BINARY_INV | cv::THRESH_OTSU);
+        threshold = std::clamp(qRound(otsu), 60, 200);
+    }
+    Neighborhood data{{}, threshold};
     cv::threshold(pixels, mask, data.threshold, 255, cv::THRESH_BINARY_INV);
     const int count = cv::connectedComponentsWithStats(mask, labels, stats, centers);
     if (count > 3501) return data;
@@ -487,11 +490,11 @@ QVector<QRect> paragraphFormulaWindows(const QImage &gray, QRect paragraph, std:
     return found;
 }
 
-QVector<QRect> inkComponents(const QImage &gray, QRect area)
+QVector<QRect> inkComponents(const QImage &gray, QRect area, int threshold)
 {
     area &= gray.rect();
     if (area.isEmpty() || gray.format() != QImage::Format_Grayscale8) return {};
-    const auto data = components(gray, area);
+    const auto data = components(gray, area, threshold);
     QVector<QRect> boxes;
     for (const auto &glyph : data.glyphs)
         if (glyph.ink >= 2) boxes.append(glyph.box);
