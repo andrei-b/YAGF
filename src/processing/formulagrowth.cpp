@@ -1,4 +1,5 @@
 #include "formulagrowth.h"
+#include "pageformulas.h"
 #include "nestedformula.h"
 #include "compactassignment.h"
 #include "formulatext.h"
@@ -344,7 +345,7 @@ QVector<core::ImageRegion> growFormulaBlocks(const QImage &image,
     const auto gray = image.convertToFormat(QImage::Format_Grayscale8);
     for (int i = 0; i < blocks.size() && !stop.stop_requested(); ++i) {
         const auto &child = blocks[i];
-        if (!isFormula(child) || !child.parts.isEmpty()) continue;
+        if (!isFormula(child) || !child.parts.isEmpty() || isScannedFormula(child)) continue;
         const auto parent = std::ranges::find_if(blocks,[&](const auto &r){return core::containsFormula(r,child);});
         if (parent == blocks.end()) {
             if (!nestedOnly) growOne(gray,result,i,stop);
@@ -807,7 +808,8 @@ void refineLineShapes(const QImage &image, QVector<ImageRegion> &blocks, std::st
     if (gray.isNull()) return;
     QSet<int> nested;
     for (int i = 0; i < blocks.size(); ++i)
-        if (core::nestedFormula(blocks[i], blocks) || core::hasNestedFormulas(blocks[i], blocks)) nested.insert(i);
+        if (core::nestedFormula(blocks[i], blocks) || core::hasNestedFormulas(blocks[i], blocks) ||
+            isScannedFormula(blocks[i])) nested.insert(i);
     for (int i=0; i<blocks.size() && !stop.stop_requested(); ++i) {
         if (nested.contains(i) || blocks[i].notText || blocks[i].content=="picture") continue;
         for (int j=i+1; j<blocks.size() && !stop.stop_requested(); ++j) {

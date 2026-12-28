@@ -7,6 +7,7 @@
 #include "formulagrowth.h"
 #include "inlinesymbols.h"
 #include "pagesymbols.h"
+#include "pageformulas.h"
 #include "formulatext.h"
 #include "compactassignment.h"
 #include "mathocrengine.h"
@@ -47,6 +48,28 @@ class FormulaPrefetch {
     {
         if (std::ranges::none_of(boxes,[&](QRect b){return masks.contains(b);}))
             return recognizeFormulaBoxes(provider,image,options,stop,boxes,warnings,budget);
+        // A stepped outline can usually share one masked page with the
+        // other formulas. Only overlapping crops need independent masks.
+        QRegion excluded, owned;
+        for (const auto &box : boxes) {
+            const auto shape=masks.value(box,box);
+            owned |= shape;
+            excluded |= QRegion(box)-shape;
+        }
+        if (!excluded.intersects(owned)) {
+            auto input=image.convertToFormat(QImage::Format_RGB32);
+            {
+                QPainter painter(&input);
+                for (QRect part : excluded) painter.fillRect(part,Qt::white);
+            }
+            auto result=recognizeFormulaBoxes(provider,input,options,stop,boxes,warnings,budget);
+            if (result) for (auto &word : result->words) {
+                if (!masks.contains(word.bounds)) continue;
+                word.sourceBoxes.clear();
+                for (QRect part : masks.value(word.bounds).intersected(word.bounds)) word.sourceBoxes.append(part);
+            }
+            return result;
+        }
         QElapsedTimer timer; timer.start();
         core::OcrPage result;
         for (QRect box : boxes) {
@@ -550,6 +573,9 @@ void routeMathSymbols(QVector<Row> &rows, const QImage &gray, QRect area, const 
     });
     for (const auto &region : regions) {
         if (owner != regions.end() && &region == &*owner) continue;
+        // Compare competing automatic windows after the parent has proposed
+        // complete expressions. Otherwise even blank padding can stop growth.
+        if (isScannedFormula(region) && owner!=regions.end() && core::containsFormula(*owner,region)) continue;
         const bool neighboringText = fullPage && mode == "mixed" && owner != regions.end() &&
             !region.notText && region.content == "text" && region.language == owner->language;
         if (!neighboringText) for (QRect part : region.shape()) protectedBoxes.append(part);
@@ -750,6 +776,7 @@ static std::expected<core::OcrPage, OcrError> recognizeBlocks(const QImage &imag
     TesseractEngine tesseract;
     IOcrEngine &prose = textProvider ? *textProvider : tesseract;
     QSet<QRect> inlineCrops;
+    QSet<QRect> scannedCrops;
     QHash<QRect,QRegion> extensions;
     const auto analyze = [&](const QImage &pixels, QRect area, const QString &mode, QString language,
                              const QVector<core::ImageRegion> &excluded, const QRegion *owner=nullptr, const QRegion &shared={})
@@ -871,8 +898,8 @@ static std::expected<core::OcrPage, OcrError> recognizeBlocks(const QImage &imag
                     if (owner) shape &= *owner;
                     const auto extra = shape - seed;
                     const bool blocked = std::ranges::any_of(regions, [&](const auto &other) {
-                        if (other.detectedLabel == "inline_formula_geometry" && other.bounds.intersects(seed) &&
-                            area.contains(other.bounds)) return false;
+                        if ((other.detectedLabel == "inline_formula_geometry" || isScannedFormula(other)) &&
+                            other.bounds.intersects(seed) && area.contains(other.bounds)) return false;
                         return (other.notText || other.content == "math") && other.shape().intersects(extra);
                     }) || std::ranges::any_of(context,[&](const auto &w) {
                         return w.reviewed && extra.intersects(w.bounds);
@@ -945,11 +972,12 @@ static std::expected<core::OcrPage, OcrError> recognizeBlocks(const QImage &imag
     const auto analyzeRegion = [&](const core::ImageRegion &region) -> std::expected<QVector<Row>, OcrError> {
         const QRect box = region.bounds.intersected(gray.rect());
         const bool inlineFormula = core::nestedFormula(region, regions) || region.detectedLabel == "inline_formula" || region.detectedLabel == "inline_formula_geometry" ||
-                                   region.detectedLabel == "embedding";
+                                   region.detectedLabel == "inline_formula_scan" || region.detectedLabel == "embedding";
         if (!box.isEmpty() && region.content == "math" && (inlineFormula || region.detectedLabel == "display_formula" || region.detectedLabel == "isolated" || !region.parts.isEmpty())) {
             // The accepted crop is one expression, even if native OCR gives
             // the numerator and denominator different lines.
             if (inlineFormula) inlineCrops.insert(box);
+            if (isScannedFormula(region)) scannedCrops.insert(box);
             if (!region.parts.isEmpty()) formulaReadings.setMask(box,region.shape());
             OcrWord formula;
             formula.bounds = box;
@@ -974,7 +1002,8 @@ static std::expected<core::OcrPage, OcrError> recognizeBlocks(const QImage &imag
     // reading is available. Resolve those before dispatch, in either order.
     QSet<int> generated;
     for (int i=0; i<regions.size(); ++i)
-        if (regions[i].detectedLabel == "inline_formula_geometry" && core::nestedFormula(regions[i],regions))
+        if ((regions[i].detectedLabel == "inline_formula_geometry" || isScannedFormula(regions[i])) &&
+            core::nestedFormula(regions[i],regions))
             generated.insert(i);
     std::map<int, QVector<Row>> earlyRows;
     if (!splitOnly && parallelFormulas && !detectedFormulas && formulaProvider != &prose) {
@@ -1017,8 +1046,20 @@ static std::expected<core::OcrPage, OcrError> recognizeBlocks(const QImage &imag
                 // Prefer a complete ink-supported proposal for that same span.
                 if (generated.contains(j) && std::ranges::any_of(*found,[&](const Row &row) {
                     return row.content == "mixed" && std::ranges::any_of(row.words,[&](const OcrWord &w) {
-                        if (!w.layoutBlock || !extensions.contains(w.bounds) || !w.bounds.contains(child.bounds.center())) return false;
+                        if (!w.layoutBlock || !w.bounds.contains(child.bounds.center())) return false;
                         const auto overlap = (formulaReadings.shape(w.bounds) & shape).boundingRect();
+                        // Keep a complete row proposal if the early scan
+                        // found only a fragment within that expression.
+                        if (isScannedFormula(child)) {
+                            // For identical ink prefer the established tight
+                            // crop. Extra whitespace can change short indices.
+                            if (std::abs(w.bounds.width()-child.bounds.width())<=6 &&
+                                std::abs(w.bounds.height()-child.bounds.height())<=6 &&
+                                inkBox(gray,w.bounds)==inkBox(gray,child.bounds)) return true;
+                            return w.bounds.width()>child.bounds.width()+child.bounds.height()/2 &&
+                                overlap.width()>=child.bounds.width()-4 && overlap.height()*2>=child.bounds.height();
+                        }
+                        if (!extensions.contains(w.bounds)) return false;
                         return overlap.width()*5 >= child.bounds.width()*4 && overlap.height()*2 >= child.bounds.height();
                     });
                 })) {
@@ -1026,6 +1067,8 @@ static std::expected<core::OcrPage, OcrError> recognizeBlocks(const QImage &imag
                     continue;
                 }
                 for (auto &row : *found) row.words.removeIf([&](const auto &w) {
+                    if (w.layoutBlock && isScannedFormula(child))
+                        return ink.shapeConflicts(shape,formulaReadings.shape(w.bounds));
                     return w.layoutBlock ? shape.intersects(formulaReadings.shape(w.bounds)) : shape.contains(w.bounds.center());
                 });
             }
@@ -1248,6 +1291,8 @@ static std::expected<core::OcrPage, OcrError> recognizeBlocks(const QImage &imag
                     break;
                 }
             }
+            if (scannedCrops.contains(formula.bounds) &&
+                !plausiblePageFormula(original.words,covered[crop],formula)) continue;
             if (inlineMath[crop]) formula.text = "\\(" + formula.text + "\\)";
             formula.scripts.clear();
             formula.originalText = formula.text;

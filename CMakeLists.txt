@@ -105,6 +105,7 @@ add_library(yagf_ocr STATIC
     src/processing/spellingformulas.cpp src/processing/spellingformulas.h
     src/processing/compactassignment.h
     src/processing/smartblocks.cpp src/processing/smartblocks.h
+    src/processing/pageformulas.cpp src/processing/pageformulas.h
     src/processing/inlinesymbols.cpp src/processing/inlinesymbols.h
     src/processing/pagesymbols.cpp src/processing/pagesymbols.h
     src/processing/scriptanalysis.cpp src/processing/scriptanalysis.h

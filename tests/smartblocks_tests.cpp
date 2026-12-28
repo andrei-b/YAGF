@@ -1,5 +1,6 @@
 #include "smartblocks.h"
 #include "inlinesymbols.h"
+#include "pageformulas.h"
 #include "pagesymbols.h"
 #include "nestedformula.h"
 #include "overlapreading.h"
@@ -701,6 +702,151 @@ private slots:
         QCOMPARE(weak->imageRegions.size(),1);
         raw.words[1].reviewed = true;
         QVERIFY(processing::inlineSymbolCrops(image,raw,{}).isEmpty());
+    }
+
+    void pageScanReservesOneExpressionBeforeText()
+    {
+        const auto raw=reading({word(1,1,{5,12,24,16},"the"),word(1,1,{40,12,46,16},"H1(E)"),
+                                word(1,1,{93,16,12,6},"="),word(1,1,{112,12,46,16},"H2(X)"),
+                                word(1,1,{170,12,30,16},"and")},{212,48});
+        const auto image=scan(raw);
+        const auto windows=processing::pageFormulaWindows(image,raw.words);
+        QCOMPARE(windows.size(),1);
+        const auto &shape=windows.first();
+        for (int i=0;i<raw.words.size();++i)
+            QCOMPARE(shape.contains(raw.words[i].bounds.center()),i>0 && i<4);
+        for (const bool nested : {false,true}) {
+            QVector<core::ImageRegion> blocks;
+            if (nested) blocks.append({"paragraph",image.rect(),{},false,"text",true});
+            processing::reservePageFormulas(blocks,windows);
+            processing::reservePageFormulas(blocks,windows);
+            QCOMPARE(blocks.size(),nested ? 2 : 1);
+            QCOMPARE(blocks.last().content,"math");
+            QCOMPARE(core::nestedFormula(blocks.last(),blocks),nested);
+            if (nested) QCOMPARE(blocks.first().content,"mixed");
+            const auto split=processing::recognizeSmartBlocks(image,{.language="eng"},blocks,true,{},true,&raw);
+            QVERIFY(split);
+            QCOMPARE(std::ranges::count(split->imageRegions,QString("math"),&core::ImageRegion::content),1);
+            for (int i : {0,4})
+                QVERIFY(std::ranges::any_of(split->imageRegions,[&](const auto &region) {
+                    return region.content!="math" && region.shape().contains(raw.words[i].bounds.center());
+                }));
+            ConcurrentState state;
+            state.overlap=false;
+            state.formulaText="H_{1}(E)=H_{2}(X)";
+            ConcurrentEngine engine(state,{},true);
+            QStringList warnings;
+            const auto run=[&] {
+                return processing::recognizeSmartBlocks(image,{.language="eng"},blocks,false,{},true,&raw,
+                                                         &warnings,nullptr,&engine);
+            };
+            const auto result=run();
+            QVERIFY(result);
+            QCOMPARE(state.formulaCalls.load(),1);
+            QCOMPARE(text(*result),(QStringList{"the","\\("+state.formulaText+"\\)","and"}));
+            state.failFormula=true;
+            const auto fallback=run();
+            QVERIFY(fallback);
+            QVERIFY(!warnings.isEmpty());
+            QCOMPARE(text(*fallback),text(raw));
+        }
+    }
+
+    void pageScanMeasuresDisplacementAndMissingOperators()
+    {
+        auto raw=reading({word(1,1,{4,12,35,16},"from"),word(1,1,{50,12,21,20},"Hi"),
+                          word(1,1,{85,12,22,16},"the"),word(1,1,{120,12,31,16},"next"),
+                          word(1,2,{30,56,10,16},"x"),word(1,2,{66,56,10,16},"y"),
+                          word(1,3,{30,96,20,16},"x1"),word(1,3,{78,96,20,16},"x9")},{160,130});
+        auto image=scan(raw);
+        QPainter ink(&image);
+        ink.fillRect(raw.words[1].bounds,Qt::white);
+        ink.fillRect(50,12,13,16,Qt::black);
+        ink.fillRect(65,22,6,10,Qt::black);
+        for (int y : {61,66}) ink.fillRect(46,y,14,2,Qt::black);
+        for (int x : {56,63,70}) ink.fillRect(x,108,2,2,Qt::black);
+        ink.end();
+        auto windows=processing::pageFormulaWindows(image,raw.words);
+        QCOMPARE(windows.size(),3);
+        QVERIFY(windows[0].contains(QPoint(69,31)));
+        QVERIFY(windows[1].contains(QPoint(50,62)));
+        QVERIFY(windows[2].contains(QPoint(63,108)));
+        const auto onlyLetters=processing::pageFormulaWindows(image,raw.words.mid(4,2));
+        QCOMPARE(onlyLetters.size(),1);
+        raw.words[1].reviewed=true;
+        QCOMPARE(processing::pageFormulaWindows(image,raw.words).size(),2);
+        std::stop_source cancelled;
+        cancelled.request_stop();
+        QVERIFY(processing::pageFormulaWindows(image,raw.words,cancelled.get_token()).isEmpty());
+    }
+
+    void pageScanFindsDetachedScriptsAndAvoidsBaselineLetters()
+    {
+        const auto raw=reading({word(1,1,{5,20,30,16},"with"),word(1,1,{46,20,12,16},"x"),
+                                word(1,1,{60,14,7,10},"2"),word(1,1,{82,20,25,16},"and"),
+                                word(1,1,{115,20,12,16},"H"),word(1,1,{145,20,30,16},"plus"),
+                                word(1,1,{189,20,12,16},"A"),word(1,1,{203,20,9,16},"B")},{230,60});
+        // The text reader returned the exponent separately and missed
+        // the lower glyph after H altogether.
+        const auto image=scan(raw,{129,30,6,10});
+        const auto windows=processing::pageFormulaWindows(image,raw.words);
+        QCOMPARE(windows.size(),2);
+        QVERIFY(windows[0].contains(QPoint(64,14)));
+        QVERIFY(windows[1].contains(QPoint(132,39)));
+        QVERIFY(processing::plausiblePageFormula(raw.words,{4},word(1,1,{},"H_{1}")));
+        QVERIFY(!processing::plausiblePageFormula(raw.words,{4},word(1,1,{},"A_{1}")));
+    }
+
+    void pageScanMergesTouchingWindowsAcrossOcrBlocks()
+    {
+        const auto raw=reading({word(1,1,{8,12,25,16},"F(x)"),word(2,1,{35,12,25,16},"G(t)"),
+                                word(3,1,{62,12,25,16},"H(y)"),word(4,1,{35,30,25,16},"W(y)")},
+                               {100,60});
+        const auto windows=processing::pageFormulaWindows(scan(raw),raw.words);
+        QCOMPARE(windows.size(),2);
+        for (int i=0;i<3;++i) QVERIFY(windows[0].contains(raw.words[i].bounds.center()));
+        QVERIFY(!windows[0].intersects(windows[1]));
+        QVERIFY(windows[1].contains(raw.words[3].bounds.center()));
+    }
+
+    void pageScanRejectsIncompleteRelations()
+    {
+        const QVector<core::OcrWord> words{word(1,1,{},"ZF1"),word(1,1,{},"="),word(1,1,{},"ZF2")};
+        const auto accepts=[&](const QString &latex) {
+            return processing::plausiblePageFormula(words,{0,1,2},word(1,1,{},latex));
+        };
+        QVERIFY(accepts("ZF_{1}=ZF_{2}"));
+        QVERIFY(accepts("\\mathbb{Z}F_{1}\\cong \\mathbb{Z}F_{2}"));
+        QVERIFY(!accepts("ZF_{1}"));
+        QVERIFY(!accepts("ZF_{1}="));
+        QVERIFY(!accepts("\\angle F_{1}\\to\\angle F_{2}"));
+    }
+
+    void pageScanGrowsListsAndHonorsBoundaries()
+    {
+        const auto raw=reading({word(1,1,{8,12,21,16},"x1,"),word(1,1,{35,12,21,16},"x2,"),
+                                word(1,1,{62,22,16,4},"..."),word(1,1,{84,12,20,16},"x9"),
+                                word(1,1,{175,12,42,16},"F(x)"),word(1,1,{225,12,33,16},"then"),
+                                word(1,2,{8,60,27,16},"(See"),word(1,2,{42,60,55,16},"[Birman"),
+                                word(1,2,{104,60,50,16},"1974])"),word(1,2,{163,60,20,16},"..."),
+                                word(1,2,{196,60,21,16},"A:"),word(1,2,{225,60,36,16},"i.e.,")},{265,90});
+        const auto windows=processing::pageFormulaWindows(scan(raw),raw.words);
+        QCOMPARE(windows.size(),2);
+        QVERIFY(windows.first().contains(QPoint(10,15)));
+        QVERIFY(windows.first().contains(QPoint(96,15)));
+        QVERIFY(!windows.first().intersects(windows.last()));
+        for (auto block : QVector<core::ImageRegion>{{"manual",{0,0,265,90},{},false,"text"},
+                {"pic",{0,0,265,90},{},true,"picture",true},{"table",{0,0,265,90},{},false,"text",true,"table"}}) {
+            QVector<core::ImageRegion> regions{block};
+            processing::reservePageFormulas(regions,windows);
+            QCOMPARE(regions.size(),1);
+            QCOMPARE(regions.first().content,block.content);
+        }
+        core::OcrDocument project;
+        project.pages.append(raw);
+        QVERIFY(!processing::hasMathContent(project));
+        project.pages.first().imageRegions.append({"mark",{0,0,265,90},{},false,"mixed"});
+        QVERIFY(processing::hasMathContent(project));
     }
 
     void nativeCallBecomesOneEditableFormula()
