@@ -274,7 +274,7 @@ void learnFormula(const QImage &gray, const OcrWord &word, const QString &source
     // Require one-to-one left-to-right correspondence. Multi-character indices,
     // fractions and multiple rows cannot be aligned safely by this method.
     static const QRegularExpression subscript(
-        QStringLiteral(R"((?<![\\a-zA-Z])([a-zA-Z])\s*_\s*(?:\{\s*(\\[a-zA-Z]+|[\p{L}\d])\s*\}|(\\[a-zA-Z]+|[\p{L}\d])))"));
+        QStringLiteral(R"((?<![\\a-zA-Z])(\\[a-zA-Z]+|\p{L})\s*_\s*(?:\{\s*(\\[a-zA-Z]+|[\p{L}\d])\s*\}|(\\[a-zA-Z]+|[\p{L}\d])))"));
     if (!source.contains('_') || source.contains("\\frac") || source.contains("\\\\") ||
         source.contains('\n') || (word.confidence>=0 && word.confidence<65 && !word.reviewed)) return;
     const auto pairs = loweredPairs(gray,word.bounds);
@@ -284,8 +284,12 @@ void learnFormula(const QImage &gray, const OcrWord &word, const QString &source
     while (matches.hasNext()) {
         const auto match = matches.next();
         auto value = core::unicodeMath(match.captured(2)+match.captured(3));
-        if (!value || value->size()!=1 || !value->front().isLetterOrNumber()) return;
-        labels.append({match.captured(1).front(),value->front()});
+        // A newly joined right side such as (\Delta_L) must not prevent
+        // learning correctly aligned Latin operands on the left.
+        const auto base=core::unicodeMath(match.captured(1));
+        if (!base || base->size()!=1 || !base->front().isLetter() ||
+            !value || value->size()!=1 || !value->front().isLetterOrNumber()) return;
+        labels.append({base->front(),value->front()});
     }
     if (labels.size()!=pairs.size()) return;
     for (int i=0; i<pairs.size(); ++i) {

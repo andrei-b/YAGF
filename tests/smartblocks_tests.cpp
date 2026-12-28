@@ -782,6 +782,81 @@ private slots:
         QVERIFY(crops().isEmpty());
     }
 
+    void equalityIncludesBothTermsAndStopsBeforeProse()
+    {
+        for (bool left : {false,true}) {
+            auto p=reading({word(1,1,{4,15,30,16},"that"),word(1,1,{42,12,24,20},"x1"),
+                            word(1,1,{74,19,12,6},"="),word(1,1,{94,15,14,16},"y"),
+                            word(1,1,{115,17,12,12},"+"),word(1,1,{134,15,14,16},"z"),
+                            word(1,1,{157,15,29,16},"and")},{200,48});
+            if (left) {
+                p.words[1].bounds={42,15,14,16};
+                p.words[2].bounds={63,17,12,12};
+                p.words[3].bounds={82,15,14,16};
+                p.words[4].bounds={104,19,12,6};
+                p.words[5].bounds={124,12,24,20};
+                for (int i=1;i<=5;++i) p.words[i].text=p.words[i].originalText=QStringList{"y","+","z","=","x1"}[i-1];
+            }
+            auto &seed=p.words[left ? 5 : 1];
+            seed.layoutBlock=true;
+            seed.text=seed.originalText="\\(x_{1}\\)";
+            p.imageRegions={{"parent",{0,0,200,48},{},false,"mixed"}};
+            const auto gray=scan(p).convertToFormat(QImage::Format_Grayscale8);
+            const auto proposals=processing::inlineSymbolCrops(gray,p,{});
+            QCOMPARE(proposals.size(),1);
+            const auto &crop=proposals.first();
+            QCOMPARE(crop.words,(QVector<int>{1,2,3,4,5}));
+            const auto accepts=[&](QString text) {
+                return processing::preferSymbolReading(crop,p,word(1,1,{},text));
+            };
+            QVERIFY(accepts(left ? "y+z=x_{1}" : "x_{1}=y+z"));
+            QVERIFY(!accepts(left ? "y=x_{1}" : "x_{1}=y"));
+            QVERIFY(!accepts(left ? "y+z=t_{1}" : "t_{1}=y+z"));
+            QVERIFY(!accepts(left ? "x_{1}=y+z" : "y+z=x_{1}"));
+            QVERIFY(!accepts(left ? "y-z=x_{1}" : "x_{1}=y-z"));
+        }
+    }
+
+    void equalityPreservesSetDelimitersAndStopsAtNextEquation()
+    {
+        auto p=reading({word(1,1,{5,12,24,16},"TH"),word(1,1,{36,10,75,20},"\\(=\\{x\\in H\\}\\)"),
+                        word(1,1,{118,12,26,16},"y=2")},{160,50});
+        p.words[1].layoutBlock=true;
+        p.imageRegions={{"parent",{0,0,160,50},{},false,"mixed"}};
+        const auto crops=processing::inlineSymbolCrops(scan(p).convertToFormat(QImage::Format_Grayscale8),p,{});
+        QCOMPARE(crops.size(),1);
+        QCOMPARE(crops[0].words,(QVector<int>{0,1}));
+        QVERIFY(processing::preferSymbolReading(crops[0],p,word(1,1,{},"T H=\\{x\\in H\\}")));
+        QVERIFY(!processing::preferSymbolReading(crops[0],p,word(1,1,{},"T H=\\{x\\in H")));
+    }
+
+    void equalityBridgesNativeScriptToGroupedOrNamedOperand()
+    {
+        auto p=reading({word(1,1,{5,12,23,20},"x1"),word(1,1,{36,17,12,6},"="),
+                        word(1,1,{55,11,45,21},"(a,b)"),word(1,1,{108,15,24,15},"on")},{150,50});
+        p.words[0].scripts={{1,1,{.7,.5,.3,.5},core::ScriptPosition::Subscript}};
+        p.imageRegions={{"parent",{0,0,150,50},{},false,"mixed"}};
+        const auto crops=[&] {
+            return processing::inlineSymbolCrops(scan(p).convertToFormat(QImage::Format_Grayscale8),p,{});
+        };
+        auto result=crops();
+        QCOMPARE(result.size(),1);
+        QCOMPARE(result[0].words,(QVector<int>{0,1,2}));
+        QVERIFY(processing::preferSymbolReading(result[0],p,word(1,1,{},"x_{1}=(a,b)")));
+        QVERIFY(!processing::preferSymbolReading(result[0],p,word(1,1,{},"x^{1}=(a,b)")));
+        p.words[2].text=p.words[2].originalText="rankH";
+        result=crops();
+        QCOMPARE(result.size(),1);
+        QVERIFY(processing::preferSymbolReading(result[0],p,word(1,1,{},"x_{1}=\\mathrm{rank}\\,H")));
+        QVERIFY(!processing::preferSymbolReading(result[0],p,word(1,1,{},"x_{1}=\\operatorname{ran}k H")));
+        p.words[2].reviewed=true;
+        QVERIFY(crops().isEmpty());
+        p.words[2].reviewed=false;
+        p.words[2].text=p.words[2].originalText="the";
+        p.words[3].text=p.words[3].originalText="(2)";
+        QVERIFY(crops().isEmpty());
+    }
+
     void implicitProductRequiresATightScriptedNeighbor()
     {
         auto p=reading({word(1,1,{5,12,23,20},"\\(w_{i}\\)"),

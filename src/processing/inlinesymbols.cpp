@@ -196,6 +196,43 @@ bool continuation(const QString &edge, QString fragment, bool left, bool scripte
     return scripted && argument.match(fragment).hasMatch() && !prose.match(fragment).hasMatch();
 }
 
+// An equals sign connects entire operands. Keep looking past the first
+// variable for terms separated by operators or enclosed in brackets.
+bool equationSide(QString side)
+{
+    if (side.isEmpty() || side.size()>96 || side.contains('=')) return false;
+    if (QStringLiteral(".,;:").contains(side.back())) side.chop(1);
+    if (side.isEmpty()) return false;
+    static const QRegularExpression atom(
+        R"(^(?:\d+(?:[.,]\d+)?|\p{L}(?:[_^]?[\d₀-₉]+)?|[A-Z]{2,4}\d*|[A-Z]\p{Ll}\d*|[xyzuvw][ijklmnpqrstxyz]|(?:rank|dim|ker|Ker|Im|det|deg|tr)[A-Z]\d*)$)");
+    static const QRegularExpression function(R"(^\p{L}{1,12}\d*$)");
+    static const QRegularExpression prose(R"(\p{Ll}{4,})"), bracket(R"([(\[{])");
+    const auto term=[](QStringView t) {
+        const auto open=bracket.match(t.toString()).capturedStart();
+        if (open<0) return atom.match(t.toString()).hasMatch();
+        return (open==0 || function.match(t.left(open).toString()).hasMatch()) &&
+            QStringLiteral(")]}").contains(t.back()) && t.size()>open+2 &&
+            !prose.match(t.mid(open).toString()).hasMatch();
+    };
+    const QStringView text(side);
+    int start=QStringLiteral("+−-").contains(text.front()) ? 1 : 0;
+    int depth=0;
+    for (int k=start; k<text.size(); ++k) {
+        const auto c=text[k];
+        if (QStringLiteral("([{").contains(c)) ++depth;
+        if (QStringLiteral(")]}").contains(c) && --depth<0) return false;
+        if (depth || !QStringLiteral("+-−×·*/").contains(c)) continue;
+        if (!term(text.mid(start,k-start))) return false;
+        start=k+1;
+    }
+    return depth==0 && term(text.mid(start));
+}
+
+QString seedMath(const OcrWord &seed)
+{
+    return seed.layoutBlock ? compactMath(seed.text.mid(2,seed.text.size()-4)) : seed.text;
+}
+
 QVector<SymbolCrop> contextCrops(const QImage &gray, const core::OcrPage &page, std::stop_token stop)
 {
     const auto &words=page.words;
@@ -205,10 +242,15 @@ QVector<SymbolCrop> contextCrops(const QImage &gray, const core::OcrPage &page, 
     for (int i=0; i<words.size(); ++i) {
         if (stop.stop_requested()) return {};
         const auto &seed=words[i];
-        if (!seed.layoutBlock || seed.reviewed || seed.text!=seed.originalText ||
-            !seed.alternative.text.isEmpty() || !seed.text.startsWith("\\(") || !seed.text.endsWith("\\)") ||
+        // A standalone native '=' can bridge a measured script and an
+        // operand which the text recognizer classified as ordinary prose.
+        const bool separate=!seed.layoutBlock && seed.text=="=" && !seed.geometryInferred &&
+            i>0 && i+1<words.size() &&
+            (!words[i-1].inlineScripts().empty() || !words[i+1].inlineScripts().empty());
+        if ((!separate && (!seed.layoutBlock || !seed.text.startsWith("\\(") || !seed.text.endsWith("\\)"))) ||
+            seed.reviewed || seed.text!=seed.originalText || !seed.alternative.text.isEmpty() || !seed.latexText.isEmpty() ||
             seed.text.size()>256 || seed.bounds.height()>180 || seed.bounds.isEmpty()) continue;
-        const auto math=compactMath(seed.text.mid(2,seed.text.size()-4));
+        const auto math=seedMath(seed);
         if (math.isEmpty()) continue;
         SymbolCrop crop;
         crop.formula=i;
@@ -237,17 +279,49 @@ QVector<SymbolCrop> contextCrops(const QImage &gray, const core::OcrPage &page, 
             const bool left=direction<0;
             QString fragment;
             int best=i;
-            for (int j=i+direction; j>=0 && j<words.size() && std::abs(j-i)<=4; j+=direction) {
+            const bool open=left ? math.startsWith('=') : math.endsWith('=');
+            bool equality=open;
+            int height=seed.bounds.height();
+            for (int j=i+direction; j>=0 && j<words.size() && std::abs(j-i)<=(equality ? 8 : 4); j+=direction) {
                 const auto &w=words[j];
                 const auto &prev=words[j-direction].bounds;
                 const int gap=left ? prev.left()-w.bounds.right()-1 : w.bounds.left()-prev.right()-1;
-                const int h=std::max(seed.bounds.height(),w.bounds.height());
+                const int h=std::max(height,w.bounds.height());
                 if (w.block!=seed.block || w.paragraph!=seed.paragraph || w.line!=seed.line ||
                     w.layoutBlock || w.reviewed || w.geometryInferred || w.text!=w.originalText ||
                     !w.alternative.text.isEmpty() || !w.latexText.isEmpty() || w.text.isEmpty() ||
                     w.text.size()>48 || w.bounds.isEmpty() || w.bounds.width()>16*h || w.bounds.height()>180 ||
-                    gap<-.15*h || gap>.85*h || std::abs(w.bounds.center().y()-seed.bounds.center().y())>.6*h ||
+                    gap>.85*h || std::abs(w.bounds.center().y()-seed.bounds.center().y())>.6*h ||
                     !(QRegion(w.bounds)-allowed).isEmpty() || inkBox(gray,w.bounds).isEmpty()) break;
+                // A word box for the first argument can cover the final
+                // argument too. Only allow overlap while closing that group.
+                if (gap<-.15*h && !(equality && !left && fragment.count('(')>fragment.count(')') &&
+                    w.text.contains(')') && w.bounds.left()>prev.left() && w.bounds.right()>=prev.right()-2)) break;
+                if (fragment.isEmpty() && !open &&
+                    (left ? w.text.endsWith('=') : w.text.startsWith('='))) {
+                    if (!left && QStringLiteral(".,;:").contains(math.back())) break;
+                    equality=true;
+                }
+                static const QRegularExpression plain(R"(^\p{L}{2,}[.,:;]?$)");
+                if (equality) {
+                    height=h;
+                    QString token=w.text;
+                    if (!open && j==i+direction) token.remove(left ? token.size()-1 : 0,1);
+                    if (token.isEmpty()) continue;
+                    if (token.contains('=')) break;
+                    // Scanning backwards, "+z" can still be the end of "y+z".
+                    if (best==j-direction && best!=i && !(left && QStringLiteral("+−-").contains(fragment.front())) &&
+                        !QStringLiteral("+-−×·*/").contains(left ? token.back() : token.front())) break;
+                    if (left) fragment.prepend(token);
+                    else fragment.append(token);
+                    if (equationSide(fragment) || continuation("=",fragment,left,!w.inlineScripts().empty()) ||
+                        (fragment==token && !w.inlineScripts().empty() && w.inlineScripts().front().start==1 &&
+                         token.size()<=4 && token.front().isLetter())) {
+                        best=j;
+                        if (!left && QStringLiteral(".,;:").contains(token.back())) break;
+                    } else if (plain.match(token).hasMatch()) break;
+                    continue;
+                }
                 // In an implicit product there may be no printed operator.
                 // Require a measured script and a much tighter gap.
                 if (fragment.isEmpty() && !w.inlineScripts().empty() && w.text.size()<=5 &&
@@ -265,13 +339,12 @@ QVector<SymbolCrop> contextCrops(const QImage &gray, const core::OcrPage &page, 
                     break;
                 }
                 // Never concatenate prose into the next possible operand.
-                static const QRegularExpression plain(R"(^\p{L}{2,}[.,:;]?$)");
                 if (plain.match(w.text).hasMatch()) break;
             }
             return best;
         };
         const int first=limit(-1), last=limit(1);
-        if (first==last) continue;
+        if (first==last || (math=="=" && (first==i || last==i))) continue;
         QRegion ink;
         for (int j=first; j<=last; ++j) {
             crop.words.append(j);
@@ -308,33 +381,63 @@ QVector<SymbolCrop> contextCrops(const QImage &gray, const core::OcrPage &page, 
     return result;
 }
 
+// Verify each side separately. Counting equal signs alone would allow
+// a retry to swap the operands, change a reliable index or omit a term.
+bool preservesEquation(const QString &native, const QString &after)
+{
+    const auto expected=native.split('='), actual=after.split('=');
+    if (expected.size()!=actual.size()) return false;
+    static const QRegularExpression punctuation(R"([.,;:]$)"), formatting(R"([{}_^])");
+    static const QRegularExpression simple(R"(^[\p{L}\d]+(?:[+−*/-][\p{L}\d]+)*$)");
+    for (int i=0; i<expected.size(); ++i) {
+        auto raw=expected[i], read=actual[i];
+        raw.remove(punctuation);
+        read.remove(punctuation);
+        if (read.isEmpty() || read.count("\\{")!=read.count("\\}")) return false;
+        if (raw.count('+')>read.count('+')) return false;
+        raw.remove(formatting).replace(QChar(0x2212),'-');
+        read.remove(formatting).replace(QChar(0x2212),'-');
+        if (simple.match(raw).hasMatch() && simple.match(read).hasMatch() && raw!=read) return false;
+    }
+    return true;
+}
+
 bool completeReading(const SymbolCrop &crop, const core::OcrPage &page, const QString &text)
 {
     const auto &seed=page.words[crop.formula];
-    const auto before=compactMath(seed.text.mid(2,seed.text.size()-4));
+    const auto before=seedMath(seed);
     const auto after=compactMath(text);
     if (after.isEmpty() || before==after || after.contains("\\begin") || text.contains('\n') ||
-        after.count('(')!=after.count(')') || after.count('_')<before.count('_') ||
-        after.count('^')<before.count('^')) return false;
+        after.count('(')!=after.count(')')) return false;
     QString native;
     for (int j : crop.words) native+=j==crop.formula ? before : page.words[j].text;
-    if (native.contains('=') && (after.count('=')!=native.count('=') || after.startsWith('=') || after.endsWith('=')))
-        return false;
+    if (native.contains('=')) {
+        if (!preservesEquation(native,after)) return false;
+        // Don't split a known operator into an operator and a new variable,
+        // for example "rank" becoming "\operatorname{ran}k".
+        static const QRegularExpression split(R"(\\operatorname\{([a-z]+)\}([a-z]+))");
+        auto matches=split.globalMatch(text);
+        while (matches.hasNext()) {
+            const auto part=matches.next();
+            if (native.contains(part.captured(1)+part.captured(2))) return false;
+        }
+    }
     static const QRegularExpression name(R"((\p{L}{1,12})\()");
     const auto function=name.match(native);
     if (function.hasMatch() && !after.contains(function.captured(1)+'(',Qt::CaseInsensitive)) return false;
     if (after.count('(')!=native.count('(')) return false;
-    int extraScripts=0;
+    auto subs=before.count('_'), supers=before.count('^');
     for (int j : crop.words) {
         if (j==crop.formula) continue;
         const auto &w=page.words[j];
         if (w.text.size()==1 && w.text.front().isLetterOrNumber() && !after.contains(w.text)) return false;
         if (!w.inlineScripts().empty()) {
-            ++extraScripts;
+            if (w.inlineScripts().front().position==ScriptPosition::Subscript) ++subs;
+            else ++supers;
             if (w.text.front().isLetter() && !after.contains(w.text.front())) return false;
         }
     }
-    if (after.count('_')+after.count('^')<before.count('_')+before.count('^')+extraScripts) return false;
+    if (after.count('_')<subs || after.count('^')<supers) return false;
     // An expanded crop must actually account for the additional symbols.
     // Ignore markup when comparing lengths (e.g. \mathrm and spacing).
     static const QRegularExpression command(R"(\\[a-zA-Z]+)"), markup(R"([{}_^])");
