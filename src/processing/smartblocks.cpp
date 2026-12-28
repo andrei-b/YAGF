@@ -1486,17 +1486,21 @@ static void refineInlineSymbols(core::OcrPage &page, const QImage &image, IOcrEn
         if (it==crops.end() || !preferSymbolReading(*it,page,reading)) continue;
         const auto &crop = *it;
         auto &anchor = page.words[crop.words.first()];
-        core::ImageRegion child;
-        child.setShape(crop.shape);
-        child.language = page.imageRegions[crop.parent].language;
-        child.content = "math";
-        child.detectedLabel = "inline_script";
-        child.autoDetected = true;
-        const auto old = std::ranges::find_if(previous,[&](const auto &r) {
-            return r.autoDetected && r.detectedLabel==child.detectedLabel && r.shape()==crop.shape;
-        });
-        child.id = old==previous.end() ? QUuid::createUuid().toString(QUuid::WithoutBraces) : old->id;
-        page.imageRegions.append(child);
+        if (crop.child>=0) {
+            page.imageRegions[crop.child].setShape(crop.shape);
+        } else {
+            core::ImageRegion child;
+            child.setShape(crop.shape);
+            child.language = page.imageRegions[crop.parent].language;
+            child.content = "math";
+            child.detectedLabel = "inline_script";
+            child.autoDetected = true;
+            const auto old = std::ranges::find_if(previous,[&](const auto &r) {
+                return r.autoDetected && r.detectedLabel==child.detectedLabel && r.shape()==crop.shape;
+            });
+            child.id = old==previous.end() ? QUuid::createUuid().toString(QUuid::WithoutBraces) : old->id;
+            page.imageRegions.append(child);
+        }
         reading.id = anchor.id;
         reading.block = anchor.block;
         reading.line = anchor.line;
@@ -1508,6 +1512,7 @@ static void refineInlineSymbols(core::OcrPage &page, const QImage &image, IOcrEn
         }
         reading.sourceBoxes.clear();
         for (auto part : crop.shape) reading.sourceBoxes.append(part);
+        if (!crop.symbol.suffix.isEmpty() && reading.text.endsWith(crop.symbol.suffix)) reading.text.chop(1);
         reading.originalText = reading.text = "\\(" + reading.text + "\\)" + crop.symbol.suffix;
         anchor = std::move(reading);
     }

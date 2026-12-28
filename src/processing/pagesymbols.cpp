@@ -804,6 +804,47 @@ void matchSubscripts(core::OcrPage &page, const QImage &gray, const BookSubscrip
     if (matchedList) page.rebuildHierarchy();
 }
 
+// A row of signed arguments can cause the formula model to repeat the
+// last raised minus over the result. Only discard it when the complete
+// upper band after the printed equals sign is present and blank.
+void checkTrailingSign(OcrWord &word, const QImage &gray)
+{
+    if (!word.layoutBlock || word.reviewed || word.text!=word.originalText ||
+        !word.alternative.text.isEmpty() || !word.latexText.isEmpty() ||
+        !word.text.startsWith("\\(") || word.text.count('^')<2 ||
+        word.bounds.height()>160 || !gray.rect().contains(word.bounds)) return;
+    static const QRegularExpression signedResult(
+        R"(=\s*(?:\\,)?\s*\p{L}_\{\d{1,3}\}(\^\{[-−]\})[.,;:]?\\\)$)");
+    const auto m=signedResult.match(word.text);
+    if (!m.hasMatch()) return;
+    auto area=word.bounds;
+    area.setLeft(std::max(area.left(),area.right()-4*area.height()));
+    const auto parts=inkComponents(gray,area);
+    for (QRect top : parts) {
+        const int width=top.width();
+        const int tail=area.right()-top.right();
+        if (width<8 || width<4*top.height() || tail<1.4*width || tail>4*width ||
+            top.top()-area.top()<.6*width) continue;
+        if (std::ranges::none_of(parts,[&](QRect lower) {
+                const int dy=lower.top()-top.top();
+                return dy>=.16*width && dy<=.45*width && lower.top()>top.bottom() &&
+                    lower.height()*4<=width && std::abs(lower.width()-width)<=.2*width &&
+                    std::abs(lower.left()-top.left())<=.15*width;
+            })) continue;
+        // The comma and the next equation may touch the crop's right
+        // margin. Inspect only the columns of the indexed operand.
+        const int span=std::min(tail,3*width);
+        const QRect upper(top.right()+1,top.top()-qRound(.6*width),span,qRound(.4*width));
+        if (!inkBox(gray,upper).isEmpty()) return;
+        const auto operand=inkBox(gray,{top.right()+1,upper.top(),span,area.bottom()-upper.top()+1});
+        if (operand.width()<1.25*width || operand.height()<.65*width ||
+            operand.top()>top.top() || operand.bottom()<top.top()+.55*width) return;
+        word.text.remove(m.capturedStart(1),m.capturedLength(1));
+        word.originalText=word.text;
+        return;
+    }
+}
+
 // A raised minus and its digit are sometimes split into a baseline tilde
 // and a superscript. Require a horizontal stroke at the digit's midline.
 void refineNegativePower(const QImage &gray, OcrWord &word, const QSet<QChar> &inverseBases)
@@ -927,6 +968,7 @@ void refinePageSymbols(core::OcrPage &page, const QImage &image, std::stop_token
     for (int i=0; i<page.words.size(); ++i) {
         if (stop.stop_requested()) return;
         auto &word = page.words[i];
+        checkTrailingSign(word,gray);
         if (word.reviewed || word.layoutBlock || word.geometryInferred || word.text!=word.originalText ||
             !word.latexText.isEmpty() || !word.alternative.text.isEmpty() || word.bounds.isEmpty() ||
             !gray.rect().contains(word.bounds) || !core::mathTextSpans(word.text).isEmpty()) continue;

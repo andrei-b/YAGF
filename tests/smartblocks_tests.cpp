@@ -700,6 +700,133 @@ private slots:
         QVERIFY(processing::inlineSymbolCrops(image,raw,{}).isEmpty());
     }
 
+    void partialFormulaRetriesWithSplitFunctionArguments()
+    {
+        class RetryEngine : public processing::IOcrEngine {
+        public:
+            QString retry="\\mathrm{Link}(x_{2}^{+},x_{1}^{-})=v_{21}";
+            int calls=0;
+            QString id() const override { return "retry"; }
+            processing::EngineCapabilities capabilities() const override { return {}; }
+            std::expected<core::RecognitionResult, processing::OcrError> recognizeResult(
+                const QImage &image, const processing::OcrOptions &, std::stop_token) override
+            {
+                ++calls;
+                const auto t=image.width()<90 ? QStringLiteral("=v_{21}") : retry;
+                if (t.isEmpty()) return std::unexpected(processing::OcrError{"Retry failed"});
+                return processing::recognitionFromPage(reading({word(1,1,image.rect(),t)},image.size()));
+            }
+        } engine;
+        auto raw=reading({word(1,1,{4,15,37,15},"that"),word(1,1,{50,10,75,25},"Link(z},"),
+                          word(1,1,{128,13,35,20},"27)"),word(1,1,{175,18,46,15},"=v21"),
+                          word(1,1,{233,15,21,15},"on"),word(1,1,{264,15,33,15},"the")},{310,60});
+        raw.imageRegions={{"parent",{0,0,310,60},{},false,"mixed"},
+                          {"child",{174,17,48,17},{},false,"math",true,"inline_formula"}};
+        const auto image=scan(raw);
+        const auto run=[&] {
+            engine.calls=0;
+            QStringList warnings;
+            return processing::recognizeSmartBlocks(image,{.language="eng"},raw.imageRegions,false,{},false,
+                                                     &raw,&warnings,nullptr,&engine);
+        };
+        auto result=run();
+        QVERIFY(result);
+        QCOMPARE(engine.calls,2);
+        QCOMPARE(text(*result),(QStringList{"that","\\("+engine.retry+"\\)","on","the"}));
+        QCOMPARE(result->words[1].sourceWordIds,raw.words[1].sourceWordIds+raw.words[2].sourceWordIds+raw.words[3].sourceWordIds);
+        QCOMPARE(result->imageRegions.size(),2);
+        QCOMPARE(result->imageRegions[1].id,"child");
+        QVERIFY(result->imageRegions[1].shape().contains(raw.words[1].bounds.center()));
+        QVERIFY(!result->imageRegions[1].shape().intersects(raw.words[4].bounds));
+        for (const auto &invalid : QStringList{"","x=1","\\mathrm{Link}(x,y)=v","=v_{21}"}) {
+            engine.retry=invalid;
+            result=run();
+            QVERIFY(result);
+            QCOMPARE(text(*result),(QStringList{"that","Link(z},","27)","\\(=v_{21}\\)","on","the"}));
+            QCOMPARE(result->imageRegions[1].shape(),raw.imageRegions[1].shape());
+        }
+        raw.words[1].reviewed=true;
+        QVERIFY(run());
+        QCOMPARE(engine.calls,1);
+        raw.words[1].reviewed=false;
+        raw.imageRegions[1].autoDetected=false;
+        QVERIFY(run());
+        QCOMPARE(engine.calls,1);
+    }
+
+    void formulaContextStopsAtProseGuttersAndOtherLines()
+    {
+        auto p=reading({word(1,1,{5,12,24,16},"by"),word(1,1,{36,10,55,20},"\\(f(x)=\\)"),
+                        word(1,1,{101,16,24,16},"v2,"),word(1,1,{130,12,25,15},"on")},{210,65});
+        p.words[1].layoutBlock=true;
+        p.imageRegions={{"parent",{0,0,210,65},{},false,"mixed"}};
+        const auto crops=[&] {
+            return processing::inlineSymbolCrops(scan(p).convertToFormat(QImage::Format_Grayscale8),p,{});
+        };
+        const auto proposal=crops();
+        QCOMPARE(proposal.size(),1);
+        QCOMPARE(proposal[0].words,(QVector<int>{1,2}));
+        QCOMPARE(proposal[0].symbol.suffix,",");
+        QVERIFY(processing::preferSymbolReading(proposal[0],p,word(1,1,{},"f(x)=v_{2}")));
+        QVERIFY(!processing::preferSymbolReading(proposal[0],p,word(1,1,{},"f(x)=")));
+        p.words[2].line=2;
+        QVERIFY(crops().isEmpty());
+        p.words[2].line=1;
+        p.words[2].bounds.moveLeft(175);
+        QVERIFY(crops().isEmpty());
+        p.words[2].bounds.moveLeft(101);
+        p.words[2].text=p.words[2].originalText="and";
+        QVERIFY(crops().isEmpty());
+        p.words[2].text=p.words[2].originalText="v2";
+        p.imageRegions.append({"picture",p.words[2].bounds,{},true,"picture"});
+        QVERIFY(crops().isEmpty());
+    }
+
+    void implicitProductRequiresATightScriptedNeighbor()
+    {
+        auto p=reading({word(1,1,{5,12,23,20},"\\(w_{i}\\)"),
+                        word(1,1,{31,12,22,20},"x2"),word(1,1,{62,15,28,15},"and")},{150,50});
+        p.words[0].layoutBlock=true;
+        p.words[1].scripts={{1,1,{.7,.5,.3,.5},core::ScriptPosition::Subscript}};
+        p.imageRegions={{"parent",{0,0,150,50},{},false,"mixed"}};
+        const auto crops=[&] {
+            return processing::inlineSymbolCrops(scan(p).convertToFormat(QImage::Format_Grayscale8),p,{});
+        };
+        const auto proposal=crops();
+        QCOMPARE(proposal.size(),1);
+        QCOMPARE(proposal[0].words,(QVector<int>{0,1}));
+        QVERIFY(processing::preferSymbolReading(proposal[0],p,word(1,1,{},"w_{i}x_{2}")));
+        QVERIFY(!processing::preferSymbolReading(proposal[0],p,word(1,1,{},"w_{i}x2")));
+        p.words[1].bounds.moveLeft(36);
+        QVERIFY(crops().isEmpty());
+    }
+
+    void repeatedMinusNeedsInkAboveTheIndexedResult()
+    {
+        const QString formula="\\(g(x^{-})=v_{21}^{-},\\)";
+        auto p=reading({word(1,1,{4,5,109,26},formula),word(1,2,{4,45,109,26},formula),
+                        word(1,3,{4,85,109,26},formula)},{130,120});
+        p.words[2].reviewed=true;
+        auto image=scan(p);
+        image.fill(Qt::white);
+        QPainter ink(&image);
+        for (auto &w : p.words) {
+            w.layoutBlock=true;
+            const int y=w.bounds.top();
+            ink.fillRect(4,y,45,22,Qt::black);
+            ink.fillRect(60,y+11,14,2,Qt::black);
+            ink.fillRect(60,y+16,14,2,Qt::black);
+            ink.fillRect(82,y+9,11,11,Qt::black);
+            ink.fillRect(95,y+12,14,11,Qt::black);
+            if (w.line==2) ink.fillRect(96,y+5,10,2,Qt::black);
+        }
+        ink.end();
+        processing::refinePageSymbols(p,image);
+        QCOMPARE(p.words[0].text,"\\(g(x^{-})=v_{21},\\)");
+        QCOMPARE(p.words[1].text,formula);
+        QCOMPARE(p.words[2].text,formula);
+    }
+
     void relationChainRequiresBothRaisedOperands()
     {
         auto raw = reading({word(1,1,{2,20,36,20},"Before"),word(1,1,{48,20,10,20},"b"),

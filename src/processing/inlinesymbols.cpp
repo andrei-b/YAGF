@@ -1,5 +1,6 @@
 #include "inlinesymbols.h"
 #include "formulagrowth.h"
+#include "nestedformula.h"
 
 #include <QRegularExpression>
 #include <algorithm>
@@ -142,14 +143,215 @@ InlineSymbol measureLineSymbol(const QImage &gray, const QVector<OcrWord> &words
     return measureInlineSymbol(gray,word,median(heights),median(bottoms),median(middles)/2.);
 }
 
+namespace {
+QString compactMath(QString text)
+{
+    static const QRegularExpression spacing(R"(\\[,;!: ]|\\(?:left|right|quad)\b|\s+)");
+    static const QRegularExpression style(R"(\\(?:mathrm|mathbf|mathit|operatorname|text)\*?\{(\p{L}+)\})");
+    // Keep a control word separate from the following operand when
+    // whitespace is removed (for example "\in A").
+    static const QRegularExpression relation(R"((\\[a-zA-Z]+)\s+(?=\p{L}))");
+    text.replace(relation,"\\1{}").remove(spacing).replace(style,"\\1");
+    return text;
+}
+
+// Prefer completing an open operator or delimiter to interpreting a tight
+// run of damaged arguments as prose. A function name by itself is weak
+// evidence, and a comma between complete expressions is a stopping point.
+bool continuation(const QString &edge, QString fragment, bool left, bool scripted)
+{
+    static const QString op=QStringLiteral(R"((?:[=+*/<>≤≥≠≈∈→×−-]|\\(?:in|to|leq|geq|neq|approx|times|cong|equiv|subseteq|subset)\b))");
+    static const QRegularExpression leading("^"+op), trailing(op+"$");
+    static const QRegularExpression call(R"(^\p{L}{1,12}\([^()]{1,32}\)$)");
+    static const QRegularExpression argument(R"(^[\p{L}\d_{}^,;.+*/−-]{1,24}$)");
+    static const QRegularExpression variable(R"(^(?:\p{L}[\d₀-₉]*|\d+|\p{L}[_^][\p{L}\d]+)$)");
+    static const QRegularExpression prose(R"(\p{L}{3,})");
+    if (edge.isEmpty() || fragment.isEmpty()) return false;
+    if (!left && QStringLiteral(".,;:").contains(edge.back())) return false;
+    if (!left && QStringLiteral(".,;:").contains(fragment.back())) fragment.chop(1);
+    if (fragment.isEmpty()) return false;
+    bool connected=(left ? leading : trailing).match(edge).hasMatch();
+    // The operator may have been classified as text along with its operand.
+    const auto bridge=(left ? trailing : leading).match(fragment);
+    if (!connected && bridge.hasMatch()) {
+        fragment.remove(bridge.capturedStart(),bridge.capturedLength());
+        connected=true;
+    }
+    if (fragment.isEmpty()) return false;
+    const auto open=fragment.indexOf('(');
+    if (left && open>=0 && !fragment.contains(')')) {
+        const auto args=fragment.mid(open+1);
+        static const QRegularExpression function(R"(^\p{L}{0,12}$)");
+        return function.match(fragment.left(open)).hasMatch() &&
+            (args.isEmpty() || (argument.match(args).hasMatch() && !prose.match(args).hasMatch())) &&
+            (edge.count(')')>edge.count('(') || (connected && open>0 && args.endsWith(',')));
+    }
+    if (!left && edge.count('(')>edge.count(')') && fragment.endsWith(')')) {
+        fragment.chop(1);
+        return fragment.isEmpty() || (argument.match(fragment).hasMatch() && !prose.match(fragment).hasMatch());
+    }
+    if (call.match(fragment).hasMatch()) return connected && !prose.match(fragment.mid(open+1)).hasMatch();
+    if (!connected) return false;
+    if (variable.match(fragment).hasMatch()) return true;
+    return scripted && argument.match(fragment).hasMatch() && !prose.match(fragment).hasMatch();
+}
+
+QVector<SymbolCrop> contextCrops(const QImage &gray, const core::OcrPage &page, std::stop_token stop)
+{
+    const auto &words=page.words;
+    const auto &regions=page.imageRegions;
+    QVector<SymbolCrop> result;
+    QRegion claimed;
+    for (int i=0; i<words.size(); ++i) {
+        if (stop.stop_requested()) return {};
+        const auto &seed=words[i];
+        if (!seed.layoutBlock || seed.reviewed || seed.text!=seed.originalText ||
+            !seed.alternative.text.isEmpty() || !seed.text.startsWith("\\(") || !seed.text.endsWith("\\)") ||
+            seed.text.size()>256 || seed.bounds.height()>180 || seed.bounds.isEmpty()) continue;
+        const auto math=compactMath(seed.text.mid(2,seed.text.size()-4));
+        if (math.isEmpty()) continue;
+        SymbolCrop crop;
+        crop.formula=i;
+        for (int p=0; p<regions.size(); ++p) {
+            const auto &r=regions[p];
+            if (r.content=="mixed" && !r.notText && r.bounds.contains(seed.bounds) &&
+                (QRegion(seed.bounds)-r.shape()).isEmpty()) {
+                crop.parent=p;
+                break;
+            }
+        }
+        if (crop.parent<0) continue;
+        const auto &parent=regions[crop.parent];
+        QRegion allowed=parent.shape();
+        for (int p=0; p<regions.size(); ++p) {
+            const auto &r=regions[p];
+            if (p==crop.parent || !r.bounds.intersects(parent.bounds)) continue;
+            if (r.autoDetected && core::containsFormula(parent,r) && r.shape().contains(seed.bounds.center())) {
+                crop.child=p;
+                continue;
+            }
+            if (r.content!="mixed" || r.notText) allowed-=r.shape();
+        }
+        if (!allowed.contains(seed.bounds.center())) continue;
+        const auto limit=[&](int direction) {
+            const bool left=direction<0;
+            QString fragment;
+            int best=i;
+            for (int j=i+direction; j>=0 && j<words.size() && std::abs(j-i)<=4; j+=direction) {
+                const auto &w=words[j];
+                const auto &prev=words[j-direction].bounds;
+                const int gap=left ? prev.left()-w.bounds.right()-1 : w.bounds.left()-prev.right()-1;
+                const int h=std::max(seed.bounds.height(),w.bounds.height());
+                if (w.block!=seed.block || w.paragraph!=seed.paragraph || w.line!=seed.line ||
+                    w.layoutBlock || w.reviewed || w.geometryInferred || w.text!=w.originalText ||
+                    !w.alternative.text.isEmpty() || !w.latexText.isEmpty() || w.text.isEmpty() ||
+                    w.text.size()>48 || w.bounds.isEmpty() || w.bounds.width()>16*h || w.bounds.height()>180 ||
+                    gap<-.15*h || gap>.85*h || std::abs(w.bounds.center().y()-seed.bounds.center().y())>.6*h ||
+                    !(QRegion(w.bounds)-allowed).isEmpty() || inkBox(gray,w.bounds).isEmpty()) break;
+                // In an implicit product there may be no printed operator.
+                // Require a measured script and a much tighter gap.
+                if (fragment.isEmpty() && !w.inlineScripts().empty() && w.text.size()<=5 &&
+                    w.text.front().isLetter() && w.text.back().isLetterOrNumber() &&
+                    gap<=.25*std::min(prev.height(),w.bounds.height()) &&
+                    (math.contains('_') || math.contains('^')) &&
+                    (left || !QStringLiteral(".,;:").contains(math.back()))) {
+                    best=j;
+                    break;
+                }
+                if (left) fragment.prepend(w.text);
+                else fragment.append(w.text);
+                if (continuation(math,fragment,left,!w.inlineScripts().empty())) {
+                    best=j;
+                    break;
+                }
+                // Never concatenate prose into the next possible operand.
+                static const QRegularExpression plain(R"(^\p{L}{2,}[.,:;]?$)");
+                if (plain.match(w.text).hasMatch()) break;
+            }
+            return best;
+        };
+        const int first=limit(-1), last=limit(1);
+        if (first==last) continue;
+        QRegion ink;
+        for (int j=first; j<=last; ++j) {
+            crop.words.append(j);
+            if (j==i && !seed.sourceBoxes.isEmpty()) {
+                for (auto part : seed.sourceBoxes) ink |= part & seed.bounds;
+            } else ink |= words[j].bounds;
+        }
+        if (crop.child>=0) ink |= regions[crop.child].shape();
+        if (!(ink-allowed).isEmpty() || claimed.intersects(ink)) continue;
+        const int pad=std::clamp(ink.boundingRect().height()/12,1,3);
+        for (QRect part : ink) crop.shape |= part.adjusted(-pad,-pad,pad,pad);
+        crop.shape &= allowed;
+        const auto box=crop.shape.boundingRect();
+        for (int j=0; j<words.size(); ++j) {
+            const auto &other=words[j];
+            if ((j>=first && j<=last) || !box.intersects(other.bounds)) continue;
+            // An adjacent formula's white padding can cover the feet of
+            // subscripts. Use its actual masked fragments for the exclusion.
+            if (other.layoutBlock && !other.sourceBoxes.isEmpty()) {
+                for (auto part : other.sourceBoxes) crop.shape-=part;
+            } else crop.shape-=other.bounds;
+        }
+        const auto missing=ink-crop.shape;
+        const auto inner=ink.boundingRect().adjusted(0,1,0,-1);
+        if (crop.shape.isEmpty() || std::ranges::any_of(missing,[&](QRect piece){
+                return !inkBox(gray,piece & inner).isEmpty();
+            }) || box==parent.bounds ||
+            !gray.rect().contains(box)) continue;
+        if (last!=i && QStringLiteral(".,;:").contains(words[last].text.back()))
+            crop.symbol.suffix=words[last].text.right(1);
+        claimed |= crop.shape;
+        result.append(std::move(crop));
+    }
+    return result;
+}
+
+bool completeReading(const SymbolCrop &crop, const core::OcrPage &page, const QString &text)
+{
+    const auto &seed=page.words[crop.formula];
+    const auto before=compactMath(seed.text.mid(2,seed.text.size()-4));
+    const auto after=compactMath(text);
+    if (after.isEmpty() || before==after || after.contains("\\begin") || text.contains('\n') ||
+        after.count('(')!=after.count(')') || after.count('_')<before.count('_') ||
+        after.count('^')<before.count('^')) return false;
+    QString native;
+    for (int j : crop.words) native+=j==crop.formula ? before : page.words[j].text;
+    if (native.contains('=') && (after.count('=')!=native.count('=') || after.startsWith('=') || after.endsWith('=')))
+        return false;
+    static const QRegularExpression name(R"((\p{L}{1,12})\()");
+    const auto function=name.match(native);
+    if (function.hasMatch() && !after.contains(function.captured(1)+'(',Qt::CaseInsensitive)) return false;
+    if (after.count('(')!=native.count('(')) return false;
+    int extraScripts=0;
+    for (int j : crop.words) {
+        if (j==crop.formula) continue;
+        const auto &w=page.words[j];
+        if (w.text.size()==1 && w.text.front().isLetterOrNumber() && !after.contains(w.text)) return false;
+        if (!w.inlineScripts().empty()) {
+            ++extraScripts;
+            if (w.text.front().isLetter() && !after.contains(w.text.front())) return false;
+        }
+    }
+    if (after.count('_')+after.count('^')<before.count('_')+before.count('^')+extraScripts) return false;
+    // An expanded crop must actually account for the additional symbols.
+    // Ignore markup when comparing lengths (e.g. \mathrm and spacing).
+    static const QRegularExpression command(R"(\\[a-zA-Z]+)"), markup(R"([{}_^])");
+    auto content=[](QString s){return s.replace(command,"#").remove(markup);};
+    return content(after).size()>content(before).size();
+}
+}
+
 QVector<SymbolCrop> inlineSymbolCrops(const QImage &gray, const core::OcrPage &page, std::stop_token stop)
 {
     const auto &words = page.words;
     const auto &regions = page.imageRegions;
-    QVector<SymbolCrop> crops;
+    auto crops=contextCrops(gray,page,stop);
     QVector<InlineSymbol> symbols(words.size());
     QVector<int> parents(words.size(), -1);
     QRegion forbidden;
+    for (const auto &crop : crops) forbidden |= crop.shape;
     for (const auto &r : regions)
         if (r.content != "mixed") forbidden |= r.shape();
     for (const auto &w : words)
@@ -263,6 +465,9 @@ bool preferSymbolReading(const SymbolCrop &crop, const core::OcrPage &page, cons
     const auto &native = page.words[crop.words.first()];
     const auto &s = crop.symbol;
     auto text = reading.text.simplified().remove(' ');
+    if (crop.formula>=0)
+        return text.size()<=384 && (reading.confidence<0 || reading.confidence>=50) &&
+            completeReading(crop,page,reading.text);
     if (text.isEmpty() || text.size()>96 || (reading.confidence>=0 && reading.confidence<40)) return false;
     text.remove(QStringLiteral("\\textstyle"));
     static const QRegularExpression fonts(R"(\\(?:mathbf|mathrm|mathit|mathbb|boldsymbol)\{(\p{L})\})");
