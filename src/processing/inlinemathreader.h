@@ -1,0 +1,20 @@
+#pragma once
+
+#include "iocrengine.h"
+#include <QRegion>
+
+namespace yagf::processing {
+struct BookSubscripts;
+inline constexpr auto inlineMathEngine = "inline-math-onnx";
+
+struct InlineMathCrop {
+    QVector<int> words;
+    QRegion shape;
+};
+
+// The pilot only proposes alternatives. Never feed unreviewed output back
+// into the book dictionary or through the automatic formula replacement path.
+std::expected<void, OcrError> suggestInlineMath(
+    const QString &model, core::OcrPage &page, const QImage &image, const QVector<InlineMathCrop> &crops,
+    const BookSubscripts *book, std::stop_token stop);
+}

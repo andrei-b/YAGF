@@ -1,4 +1,6 @@
 #include "spellingformulas.h"
+#include "inlinemathreader.h"
+#include "pagesymbols.h"
 #include "documentprocessor.h"
 #include "spellchecker.h"
 #include "verificationqueue.h"
@@ -9,6 +11,7 @@
 #include <QFile>
 #include <QJsonDocument>
 #include <QPainter>
+#include <QScopeGuard>
 #include <QSignalSpy>
 #include <QTemporaryDir>
 #include <QtTest>
@@ -335,6 +338,75 @@ private slots:
         QCOMPARE(crops().size(),1);
         QCOMPARE(p.words[1].alternative.text,"\\cong");
         QCOMPARE(p.words[1].text,"$");
+    }
+
+    void neuralReaderOffersOnlyUnresolvedCropsAndUsesTheBook()
+    {
+        const auto oldModel=qgetenv("YAGF_INLINE_MATH_MODEL");
+        const auto oldPython=qgetenv("YAGF_INLINE_MATH_PYTHON");
+        const auto restore=qScopeGuard([&]{
+            if (oldModel.isNull()) qunsetenv("YAGF_INLINE_MATH_MODEL");
+            else qputenv("YAGF_INLINE_MATH_MODEL",oldModel);
+            if (oldPython.isNull()) qunsetenv("YAGF_INLINE_MATH_PYTHON");
+            else qputenv("YAGF_INLINE_MATH_PYTHON",oldPython);
+        });
+        const auto model=temporary.filePath("model.json");
+        const auto runner=temporary.filePath("inline-python");
+        write(runner,"#!/usr/bin/python3\nimport json,sys\n"
+            "assert sys.argv[1].endswith('inline_math.py')\n"
+            "assert len(sys.argv)==5 and sys.argv[3].endswith('0.png')\n"
+            "print(open(sys.argv[2]).read())\n");
+        QVERIFY(QFile::setPermissions(runner,QFileDevice::ReadOwner|QFileDevice::ExeOwner));
+        write(model,R"([{"math":0.97,"readings":[{"text":"H_{7}","confidence":0.94},
+                     {"text":"H_{1}","confidence":0.69}]},
+                     {"math":0.12,"readings":[{"text":"I_{n}","confidence":0.99}]}])");
+        qputenv("YAGF_INLINE_MATH_PYTHON",QFile::encodeName(runner));
+        qputenv("YAGF_INLINE_MATH_MODEL",QFile::encodeName(model));
+        response("plain");
+        auto p=page({word("H1",10),word("In",60),word("H2",110),word("H3",160),
+                     word("H4",210),word("H5",260),word("[Burde-Murasugi",360)},"eng");
+        p.words[0].bounds={10,10,23,20};
+        p.words[2].reviewed=true;
+        p.words[3].alternative={"prior","H_{3}",{"H3"},true};
+        p.imageRegions={{"mix",image(p).rect(),{},false,"mixed"},
+                        {"manual",p.words[4].bounds,{},false,"text"}};
+        auto scan=image(p);
+        QPainter ink(&scan);
+        ink.fillRect(p.words[0].bounds,Qt::white);
+        ink.fillRect(10,10,15,16,Qt::black);
+        ink.fillRect(27,20,6,10,Qt::black);
+        ink.end();
+        processing::BookSubscripts book;
+        auto reference=page({word("\\(H_{1}\\)",10)});
+        reference.words[0].bounds=p.words[0].bounds;
+        reference.words[0].layoutBlock=true;
+        processing::refinePageSymbols(reference,scan,{},&book);
+        QCOMPARE(book.examples.size(),1);
+        auto original=p;
+        const auto run=[&]{
+            return processing::collectSpellingFormulaReadings(p,scan,{}, {},nullptr,{},&book,p.words[5].bounds);
+        };
+        auto result=run();
+        QVERIFY(result);
+        QVERIFY2(result->isEmpty(),qPrintable(result->join(' ')));
+        QCOMPARE(p.words[0].text,"H1");
+        QCOMPARE(p.words[0].alternative.engine,processing::inlineMathEngine);
+        QCOMPARE(p.words[0].alternative.text,"H_{1}");
+        QCOMPARE(p.specialistSpan(0),QVector<int>{0});
+        for (int i=1;i<p.words.size();++i)
+            QCOMPARE(p.words[i].alternative.text,original.words[i].alternative.text);
+        processing::revisitSubscripts(p,scan,book);
+        QCOMPARE(p.words[0].alternative.text,"H_{1}");
+        p=original;
+        write(model,"[]");
+        result=run();
+        QVERIFY(result && !result->isEmpty());
+        QVERIFY(p.words[0].alternative.text.isEmpty());
+        p=original;
+        qunsetenv("YAGF_INLINE_MATH_MODEL");
+        result=run();
+        QVERIFY(result && result->isEmpty());
+        QVERIFY(p.words[0].alternative.text.isEmpty());
     }
 
     void shortAssignmentsBypassDictionaryIdentifierExclusions()

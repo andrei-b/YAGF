@@ -2,6 +2,7 @@
 #include "compactassignment.h"
 #include "formulatext.h"
 #include "inlinesymbols.h"
+#include "inlinemathreader.h"
 #include "pagesymbols.h"
 #include "mathocrengine.h"
 #include "tesseractengine.h"
@@ -15,6 +16,36 @@
 
 namespace yagf::processing {
 namespace {
+// Common labels, dimensions, ordinals and units are weak evidence of a
+// formula, even when OCR places a digit directly beside a letter.
+bool ordinaryNumberedLabel(const QString &text)
+{
+    static const QRegularExpression label(
+        R"(^[(\[]?(?:[A-Z]{2,}\d{3,}|[vV]\d+(?:\.\d+)+|[23][dD]|\d+-?(?:st|nd|rd|th)|)"
+        R"(\d+(?:[.,]\d+)?(?:mm|cm|km|mg|kg|ml|ms|Hz|MHz|GHz|[KMGT]B))[)\].,;:]*$)");
+    return label.match(text).hasMatch();
+}
+
+// Spell checking deliberately skips identifiers. A digit can instead be an
+// index, a coefficient or a misread symbol, in either order (H1, 3E, 7(Z)).
+bool mixedMathToken(const core::OcrWord &word)
+{
+    const auto &text=word.text;
+    if (text.size()<2 || text.size()>32 ||
+        !std::ranges::any_of(text,[](QChar c){return c.isLetter();})) return false;
+    static const QRegularExpression prose(
+        R"(\s|://|@|\p{L}{4,}|\p{L}\.\p{Nd}|\p{Nd}[-‐‑]\p{L}{2,}|\d{4}\(pp?\.)");
+    // A word can already have a script on a different letter, as in H2(Eᵧ).
+    for (int i=0;i<text.size();++i) {
+        if (!text[i].isDigit()) continue;
+        if (std::ranges::any_of(word.inlineScripts(),[&](const auto &glyph) {
+            return i>=glyph.start && i<glyph.start+glyph.length;
+        })) continue;
+        return !ordinaryNumberedLabel(text) && !prose.match(text).hasMatch();
+    }
+    return false;
+}
+
 bool mathematicalReading(const QString &text)
 {
     // A model can transcribe prose as \\text{...}; that is not a formula.
@@ -112,13 +143,17 @@ QVector<SpellingCandidate> spellingCandidates(const core::OcrPage &page, const Q
 }
 
 std::expected<QStringList, OcrError> collectSpellingFormulaReadings(
-    core::OcrPage &page, const QImage &image, std::stop_token stop, OcrProgress progress, IOcrEngine *formulaProvider, const OcrOptions &context)
+    core::OcrPage &page, const QImage &image, std::stop_token stop, OcrProgress progress,
+    IOcrEngine *formulaProvider, const OcrOptions &context, const BookSubscripts *dictionary,
+    const QRegion &protectedWords)
 {
     if (stop.stop_requested()) return std::unexpected(OcrError{{}, true});
     if (progress) progress(QStringLiteral("Checking spelling and special symbols"),0,page.words.size());
     const auto checked = spellingCandidates(page,image,context.language,stop);
     if (stop.stop_requested()) return std::unexpected(OcrError{{},true});
-    if (checked.isEmpty() || (!formulaProvider && MathOcrEngine::pythonPath().isEmpty())) return QStringList{};
+    const bool haveFormulaReader=formulaProvider || !MathOcrEngine::pythonPath().isEmpty();
+    const QString model=context.refineInlineScripts ? qEnvironmentVariable("YAGF_INLINE_MATH_MODEL") : QString{};
+    if (!haveFormulaReader && model.isEmpty()) return QStringList{};
     QSet<int> existingReadings;
     for (int i = 0; i < page.words.size(); ++i)
         for (int covered : page.specialistSpan(i)) existingReadings.insert(covered);
@@ -149,7 +184,7 @@ std::expected<QStringList, OcrError> collectSpellingFormulaReadings(
         }
         candidates.append({{i}, bounds, language, evidence});
     }
-    if (candidates.isEmpty()) return QStringList{};
+    if (candidates.isEmpty() && model.isEmpty()) return QStringList{};
     // When the model has a time limit, check the strongest visual and
     // mathematical evidence first. Keep source order within each group.
     std::stable_partition(candidates.begin(),candidates.end(),[](const auto &c){return c.hasMathEvidence;});
@@ -160,7 +195,7 @@ std::expected<QStringList, OcrError> collectSpellingFormulaReadings(
     settings.language = "auto";
     settings.pageNumber = page.number;
     settings.historyRole = "spelling-formula";
-    for (int first=0; first<candidates.size(); first+=batchSize) {
+    for (int first=0; haveFormulaReader && first<candidates.size(); first+=batchSize) {
         if (stop.stop_requested()) return std::unexpected(OcrError{{},true});
         QList<QRect> boxes;
         for (int i=first; i<std::min(first+batchSize,int(candidates.size())); ++i)
@@ -170,7 +205,7 @@ std::expected<QStringList, OcrError> collectSpellingFormulaReadings(
         if (!result) {
             if (result.error().cancelled || stop.stop_requested()) return std::unexpected(result.error());
             warnings.append(result.error().message + QStringLiteral(" Kept native OCR for suspicious words."));
-            return warnings;
+            break;
         }
         appendRecognitionEvidence(page, *result);
         for (const auto &reading : result->words) {
@@ -183,6 +218,66 @@ std::expected<QStringList, OcrError> collectSpellingFormulaReadings(
             if (reading.text.simplified() == tokens.join(' ').simplified()) continue;
             for (const auto &run : result->recognitionHistory.runs) ids.append(run.id);
             page.words[candidate.indices.first()].alternative = {reading.readingEngine,reading.text,tokens,true,ids};
+        }
+    }
+    if (!model.isEmpty()) {
+        // Only unresolved fragments are eligible. The independent context
+        // classifier also gets short identifiers that passed spelling.
+        const bool mathPage=std::ranges::any_of(page.imageRegions,[](const auto &r) {
+            return !r.notText && (r.content=="math" || r.content=="mixed");
+        }) || std::ranges::any_of(page.words,[](const auto &w) {
+            return w.layoutBlock && (!w.latexText.isEmpty() || w.text.startsWith("\\("));
+        });
+        QVector<InlineMathCrop> crops;
+        // A spelling miss such as a hyphenated author name is far outside
+        // the reader's training distribution, even on a math-heavy page.
+        static const QRegularExpression longWord(R"(\p{L}{5,})");
+        const auto add=[&](const QVector<int> &indices, const QRegion &shape) {
+            const auto box=shape.boundingRect();
+            if (box.isEmpty() || box.height()>180 || box.width()>10*box.height() ||
+                !image.rect().contains(box) || protectedWords.intersects(box)) return;
+            for (const auto &block : page.imageRegions)
+                if ((block.notText || block.content=="picture" || block.content=="math" ||
+                     (!block.autoDetected && block.content=="text")) && block.bounds.intersects(box) &&
+                     block.shape().intersects(shape)) return;
+            for (const auto &r : page.regions)
+                if ((r.type=="table" || r.type=="equation" || r.type=="formula" || r.isFigure()) &&
+                    shape.intersects(r.bounds)) return;
+            for (int j : indices) {
+                const auto &w=page.words[j];
+                if (w.layoutBlock || w.reviewed || w.geometryInferred || w.text!=w.originalText ||
+                    w.readingEngine=="rapid-latex-ocr" || w.text.isEmpty() || longWord.match(w.text).hasMatch() ||
+                    !w.alternative.text.isEmpty() || !w.latexText.isEmpty() || !core::mathTextSpans(w.text).isEmpty()) return;
+            }
+            crops.append({indices,shape});
+        };
+        // Reuse spelling groups, including whole assignments, then check
+        // identifiers that the spell checker deliberately skipped.
+        QHash<int, int> groups;
+        for (int j=0; j<candidates.size(); ++j) {
+            groups.insert(candidates[j].indices.first(),j);
+            for (int i : candidates[j].indices) existingReadings.insert(i);
+        }
+        static const QRegularExpression compact(R"(^(?:[A-Z][a-z]|[a-z][ijk])[.,;:]?$)");
+        for (int i=0; i<page.words.size() && crops.size()<batchSize; ++i) {
+            if (stop.stop_requested()) return std::unexpected(OcrError{{},true});
+            const int group=groups.value(i,-1);
+            if (group>=0) {
+                add(candidates[group].indices,candidates[group].bounds);
+                continue;
+            }
+            const auto &w=page.words[i];
+            if (existingReadings.contains(i)) continue;
+            if (mixedMathToken(w) || (mathPage && w.inlineScripts().empty() && compact.match(w.text).hasMatch()))
+                add({i},w.bounds);
+        }
+        if (!crops.isEmpty()) {
+            if (progress) progress(QStringLiteral("Checking short inline formulas"),0,crops.size());
+            const auto result=suggestInlineMath(model,page,image,crops,dictionary,stop);
+            if (!result) {
+                if (result.error().cancelled) return std::unexpected(result.error());
+                warnings.append(result.error().message);
+            }
         }
     }
     return warnings;

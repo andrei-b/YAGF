@@ -1,0 +1,117 @@
+#include "inlinemathreader.h"
+#include "mathocrengine.h"
+#include "pagesymbols.h"
+
+#include <QElapsedTimer>
+#include <QFile>
+#include <QFileInfo>
+#include <QJsonDocument>
+#include <QPainter>
+#include <QProcess>
+#include <QRegularExpression>
+#include <QTemporaryDir>
+
+namespace yagf::processing {
+namespace {
+QString selectReading(const QJsonObject &output, const QRect &box, const QImage &gray,
+                      const BookSubscripts *book, const core::OcrWord &anchor)
+{
+    const auto math = output["math"].toDouble();
+    if (math < .8 || math > 1) return {};
+    // The decoder emits only one level of scripts and a restricted alphabet.
+    static const QRegularExpression notation(
+        R"(^(?:[a-zA-Z0-9()+.,=/\[\] -]|\\[a-zA-Z]+|[_^]\{(?:[a-zA-Z0-9+ -]|\\[a-zA-Z]+)+\})+$)");
+    static const QRegularExpression structure(R"([_^=+*/]|\\[a-zA-Z]+)");
+    const auto hypotheses = output["readings"].toArray();
+    QString best;
+    int bestSupport = -1;
+    for (int i=0; i<hypotheses.size() && i<2; ++i) {
+        const auto result = hypotheses[i].toObject();
+        const auto text = result["text"].toString();
+        const double confidence = result["confidence"].toDouble();
+        if (text.isEmpty() || text.size()>160 || confidence<.55 || confidence>1 ||
+            !notation.match(text).hasMatch() || !text.contains(structure) ||
+            text.count('(')!=text.count(')') || text.count('[')!=text.count(']')) continue;
+        core::OcrWord word;
+        word.page=anchor.page;
+        word.fontFamily=anchor.fontFamily;
+        word.bold=anchor.bold;
+        word.italic=anchor.italic;
+        word.text=word.originalText=text;
+        word.layoutBlock=true;
+        word.bounds=box;
+        const int support=book ? formulaIndexSupport(word,gray,*book) : 0;
+        // A second choice differs in a single subscript. Only independent
+        // image evidence from the book may promote it over the first choice.
+        if (support<=bestSupport || (i>0 && !support) || (!support && confidence<.75)) continue;
+        best=text;
+        bestSupport=support;
+    }
+    return best;
+}
+}
+
+std::expected<void,OcrError> suggestInlineMath(const QString &model, core::OcrPage &page,
+    const QImage &image, const QVector<InlineMathCrop> &crops, const BookSubscripts *book, std::stop_token stop)
+{
+    if (crops.isEmpty()) return {};
+    if (stop.stop_requested()) return std::unexpected(OcrError{{},true});
+    const auto python=qEnvironmentVariable("YAGF_INLINE_MATH_PYTHON",MathOcrEngine::pythonPath());
+    if (!QFileInfo(model).isFile() || !QFileInfo(python).isExecutable())
+        return std::unexpected(OcrError{QStringLiteral("Check the inline math model and Python paths.")});
+    QTemporaryDir directory;
+    if (!directory.isValid()) return std::unexpected(OcrError{directory.errorString()});
+    QFile source(":/math/inline_math.py");
+    QFile script(directory.filePath("inline_math.py"));
+    if (!source.open(QIODevice::ReadOnly) || !script.open(QIODevice::WriteOnly) ||
+        script.write(source.readAll())!=source.size() || !script.flush())
+        return std::unexpected(OcrError{QStringLiteral("Could not prepare the inline math reader.")});
+    script.close();
+    QStringList args{script.fileName(),QFileInfo(model).absoluteFilePath()};
+    for (int i=0; i<crops.size(); ++i) {
+        if (stop.stop_requested()) return std::unexpected(OcrError{{},true});
+        const auto &shape=crops[i].shape;
+        const auto bounds=shape.boundingRect();
+        auto crop=image.copy(bounds).convertToFormat(QImage::Format_RGB32);
+        if (shape.rectCount()>1) {
+            QPainter painter(&crop);
+            for (const auto &part : QRegion(bounds)-shape)
+                painter.fillRect(part.translated(-bounds.topLeft()),Qt::white);
+        }
+        args.append(directory.filePath(QString::number(i)+".png"));
+        if (!crop.save(args.last(),"PNG"))
+            return std::unexpected(OcrError{QStringLiteral("Could not save an inline math crop.")});
+    }
+    QProcess process;
+    process.start(python,args);
+    if (!process.waitForStarted(3000)) return std::unexpected(OcrError{process.errorString()});
+    QElapsedTimer timer;
+    timer.start();
+    while (!process.waitForFinished(50) && process.state()!=QProcess::NotRunning) {
+        if (stop.stop_requested() || timer.elapsed()>15000) {
+            process.kill();
+            process.waitForFinished();
+            return std::unexpected(OcrError{QStringLiteral("Inline math reader timed out."),stop.stop_requested()});
+        }
+    }
+    if (stop.stop_requested()) return std::unexpected(OcrError{{},true});
+    if (process.exitStatus()!=QProcess::NormalExit || process.exitCode()!=0)
+        return std::unexpected(OcrError{QStringLiteral("Inline math reader failed. %1")
+            .arg(QString::fromUtf8(process.readAllStandardError()).trimmed().section('\n',-1).left(240))});
+    const auto outputs=QJsonDocument::fromJson(process.readAllStandardOutput()).array();
+    if (outputs.size()!=crops.size())
+        return std::unexpected(OcrError{QStringLiteral("Unexpected inline math reader output.")});
+    const auto gray=book && !book->examples.isEmpty() ? image.convertToFormat(QImage::Format_Grayscale8) : QImage{};
+    for (int i=0; i<crops.size(); ++i) {
+        const auto &crop=crops[i];
+        auto &anchor=page.words[crop.words.first()];
+        const auto text=selectReading(outputs[i].toObject(),crop.shape.boundingRect(),gray,book,anchor);
+        if (text.isEmpty()) continue;
+        QStringList tokens;
+        for (int j : crop.words) tokens.append(page.words[j].text);
+        if (text==tokens.join(' ') || text==tokens.join("")) continue;
+        anchor.alternative={inlineMathEngine,text,tokens,true,{}};
+    }
+    return {};
+}
+}

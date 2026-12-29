@@ -1,0 +1,278 @@
+#!/usr/bin/env python3
+"""Train YAGF's small inline math reader and export a CPU ONNX model."""
+
+import argparse
+from functools import lru_cache
+import json
+from pathlib import Path
+import random
+import string
+
+import numpy as np
+from PIL import Image, ImageDraw, ImageFont, ImageFilter
+import torch
+from torch import nn
+import torch.nn.functional as F
+
+from inline_math import COMMANDS, GLYPHS, HEIGHT, WIDTH, SCHEMA, ROLES, Reader, prepare, token, latex
+
+
+class InlineMath(nn.Module):
+    def __init__(self):
+        super().__init__()
+        layers = []
+        channels = 1
+        for units, pool in [(16, (2, 2)), (32, (2, 2)), (64, (2, 1)), (96, (2, 1))]:
+            layers.extend([nn.Conv2d(channels, units, 3, padding=1, bias=False),
+                           nn.BatchNorm2d(units), nn.ReLU(), nn.MaxPool2d(pool)])
+            channels = units
+        self.features = nn.Sequential(*layers)
+        # Preserve vertical coordinates until after feature extraction.
+        self.sequence = nn.LSTM(96*(HEIGHT//16), 96, batch_first=True, bidirectional=True)
+        self.glyph = nn.Linear(192, len(GLYPHS)+1)
+        self.role = nn.Linear(192, len(ROLES))
+        self.context = nn.Linear(192, 2)
+
+    def forward(self, image):
+        features = self.features(image).flatten(1, 2).transpose(1, 2)
+        sequence, _ = self.sequence(features)
+        return self.glyph(sequence), self.role(sequence), self.context(sequence.amax(dim=1))
+
+
+def objective(outputs, labels):
+    glyphs, roles, context = outputs
+    is_math = torch.tensor([bool(row) for row in labels])
+    loss = F.cross_entropy(context, is_math.long())
+    if not is_math.any():
+        return loss
+    # Marginalize over all alignments of glyphs AND their roles. The same
+    # letter at two different heights must remain two distinct CTC tokens.
+    g = glyphs[is_math].log_softmax(-1)
+    r = roles[is_math].log_softmax(-1)
+    symbols = (g[:, :, 1:, None] + r[:, :, None, :]).flatten(2)
+    joint = torch.cat((g[:, :, :1], symbols), -1).transpose(0, 1)
+    lengths = [len(row) for row in labels if row]
+    targets = torch.tensor([t for row in labels for t in row])
+    return loss + F.ctc_loss(joint, targets, [joint.size(0)]*len(lengths), lengths)
+
+
+@lru_cache(maxsize=256)
+def font(path, size):
+    return ImageFont.truetype(path, size, layout_engine=ImageFont.Layout.BASIC)
+
+
+def synthetic(rng, fonts):
+    path = rng.choice(fonts)
+    size = rng.randint(20, 32)
+    image = Image.new("L", (340, 70), 255)
+    draw = ImageDraw.Draw(image)
+    if rng.random() < .23:
+        text = rng.choice(("and", "for", "the", "of", "an", "is", "if", "it", "in", "on", "as", "to",
+                           "we", "let", "link", "ring", "map", "3D", "2D", "ISO9001", "12kg", "21st",
+                           "v1.2", "Fig.", "no.", "group", "from", "proof", "then", "see", "by", "or",
+                           "If", "It", "In", "An", "To", "We", "Is", "By", "On", "At", "Or", "No"))
+        draw.text((8, 40), text, font=font(path, size), fill=0, anchor="ls")
+        labels = []
+    else:
+        expression = []
+        def operand():
+            head = rng.choice(string.ascii_letters + "HHEKLPQRStxyπγαβλΔΩ")
+            expression.append((head, "base"))
+            if rng.random() < .77:
+                role = rng.choice(["sub", "sub", "sup"])
+                index = rng.choice("01234567890123123ijknmrtγ" if role == "sub" else "012345678923nki")
+                expression.append((index, role))
+        kind = rng.randrange(10)
+        if kind == 0:
+            expression.extend((ch, "base") for ch in rng.choice(("∂E", "π(L)", "π(K)", "x∈A", "α+β", "2π")))
+        elif kind == 1:
+            expression.extend((rng.choice(GLYPHS), "base") for _ in range(rng.randint(2, 5)))
+        else:
+            operand()
+            if kind in (2, 3):
+                expression.append(("(", "base"))
+                operand()
+                expression.append((")", "base"))
+            elif kind in (4, 5, 6):
+                expression.append((rng.choice("=+-∈≤≥≠×"), "base"))
+                operand()
+        x = 6
+        small = round(size*rng.uniform(.55, .76))
+        for char, role in expression:
+            # Many math faces use italic variables with upright digits.
+            face_path = path
+            if path.endswith("lmroman10-italic.otf"):
+                if char in COMMANDS:
+                    face_path = "DejaVuSerif-Italic.ttf"
+                elif not char.isalpha():
+                    face_path = path.replace("-italic.otf", "-regular.otf")
+            face = font(face_path, size if role == "base" else small)
+            dy = {"base": 0, "sub": .22, "sup": -.42}[role]
+            draw.text((x, 40+round(size*dy)), char, font=face, fill=0, anchor="ls")
+            x += round(face.getlength(char)) + rng.randint(0, 2)
+        labels = [token(c, role) for c, role in expression]
+    if rng.random() < .4:
+        image = image.filter(ImageFilter.GaussianBlur(rng.uniform(.3, 1.0)))
+    if rng.random() < .35:
+        factor = rng.uniform(.5, .85)
+        image = image.resize((round(image.width*factor), round(image.height*factor)))
+    return prepare(image), labels
+
+
+def examples(manifest, split):
+    """Load IBEM references or explicitly reviewed crops. Never train on OCR guesses."""
+    for row in json.loads(manifest.read_text()):
+        if row.get("split") != split:
+            continue
+        if row.get("dataset") != "IBEM" and row.get("reviewed") is not True:
+            continue
+        refs = row["references"]
+        labels = [token(g["text"], g["role"]) for g in refs]
+        if len(labels)+sum(a == b for a, b in zip(labels, labels[1:])) > WIDTH//4:
+            raise ValueError(f"Too many labels for {row['image']}")
+        with Image.open(manifest.parent / row["image"]) as image:
+            yield prepare(image), labels
+
+
+def gtdb_pairs(root, split):
+    """Use linked base/script pairs and nearby prose from registered GTDB lines."""
+    from gtdb_inline_scripts import read_pages
+    articles = {}
+    for row in json.loads((root / "line-manifest.json").read_text()):
+        if row["split"] != split:
+            continue
+        article = row["article"]
+        if article not in articles:
+            articles[article] = read_pages(root / "GTDB-1.zip", article)
+        line = int(Path(row["image"]).stem.split("-")[-1])
+        glyphs = articles[article][row["page"]-1][1][line]
+        refs = row["references"]
+        if len(glyphs) != len(refs):
+            raise ValueError(f"Unaligned annotations for {row['image']}")
+        used_prose = False
+        with Image.open(root / row["image"]) as image:
+            for i, (a, b) in enumerate(zip(refs, refs[1:])):
+                if not a["text"] or not b["text"] or a["role"] != "base":
+                    continue
+                first, second = glyphs[i:i+2]
+                if first.math and second.math and second.parent == first.number and b["role"] in ("sub", "sup"):
+                    labels = [token(a["text"]), token(b["text"], b["role"])]
+                elif not used_prose and not first.math and not second.math and b["role"] == "base":
+                    labels = []
+                else:
+                    continue
+                x, y, right, bottom = a["box"]
+                left, top, end, lower = b["box"]
+                if left <= x or end <= right or left-right > (bottom-y)*.5:
+                    continue
+                box = (x, min(y, top), end, max(bottom, lower))
+                try:
+                    pixels = prepare(image.crop(box))
+                except ValueError:
+                    continue
+                used_prose |= not labels
+                yield pixels, labels
+
+
+def export(model, path):
+    import onnx
+    model.eval()
+    names = ["image", "glyphs", "roles", "context"]
+    sample = torch.zeros(1, 1, HEIGHT, WIDTH)
+    torch.onnx.export(model, sample, str(path), input_names=names[:1], output_names=names[1:],
+                      opset_version=17, dynamic_axes={name: {0: "batch"} for name in names})
+    graph = onnx.load(path)
+    onnx.helper.set_model_props(graph, {"schema": SCHEMA})
+    onnx.checker.check_model(graph)
+    onnx.save(graph, path)
+
+
+def score(reader, data):
+    exact = total = correct = prose = false_positive = 0
+    for start in range(0, len(data), 32):
+        batch = data[start:start+32]
+        outputs = reader.read([x for x, _ in batch])
+        for (_, labels), out in zip(batch, outputs, strict=True):
+            math = out["math"] >= .8
+            correct += math == bool(labels)
+            if labels:
+                total += 1
+                exact += int(bool(math and out["readings"] and out["readings"][0]["text"] == latex(labels)))
+            else:
+                prose += 1
+                false_positive += int(math)
+    return dict(exact=exact, formulas=total, context_correct=correct, samples=len(data),
+                prose=prose, prose_as_math=false_positive)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("output", type=Path)
+    parser.add_argument("--manifest", type=Path, action="append", default=[])
+    parser.add_argument("--gtdb", type=Path)
+    parser.add_argument("--font", action="append", default=[])
+    parser.add_argument("--samples", type=int, default=12000)
+    parser.add_argument("--epochs", type=int, default=15)
+    parser.add_argument("--batch", type=int, default=48)
+    parser.add_argument("--seed", type=int, default=127)
+    parser.add_argument("--threads", type=int, default=2)
+    parser.add_argument("--resume", type=Path)
+    parser.add_argument("--evaluate", choices=["dev", "test"],
+                        help="score the existing ONNX file without fitting or changing it")
+    args = parser.parse_args()
+    if args.output.suffix != ".onnx":
+        parser.error("output must end in .onnx")
+    if args.evaluate:
+        if not (args.manifest or args.gtdb):
+            parser.error("evaluation requires --manifest or --gtdb")
+        reader = Reader(args.output)
+        for path in args.manifest:
+            print(path, score(reader, list(examples(path, args.evaluate))))
+        if args.gtdb:
+            print(args.gtdb, score(reader, list(gtdb_pairs(args.gtdb, args.evaluate))))
+        return
+    if min(args.epochs, args.batch, args.threads) < 1 or args.samples < 0:
+        parser.error("batch, epochs and threads must be positive, samples must be nonnegative")
+    torch.set_num_threads(args.threads)
+    torch.manual_seed(args.seed)
+    rng = random.Random(args.seed)
+    fonts = args.font or ["DejaVuSerif.ttf", "DejaVuSerif-Italic.ttf", "DejaVuSans.ttf"]
+    model = InlineMath()
+    if args.resume:
+        model.load_state_dict(torch.load(args.resume, weights_only=True, map_location="cpu"))
+    print("parameters", sum(p.numel() for p in model.parameters()), flush=True)
+    real = [item for path in args.manifest for item in examples(path, "train")]
+    pairs = list(gtdb_pairs(args.gtdb, "train")) if args.gtdb else []
+    data = [synthetic(rng, fonts) for _ in range(args.samples)] + real*4 + pairs
+    if not data:
+        parser.error("no training examples")
+    valid = [item for path in args.manifest for item in examples(path, "dev")]
+    if args.gtdb:
+        valid.extend(gtdb_pairs(args.gtdb, "dev"))
+    dev_rng = random.Random(args.seed + 1)
+    controls = [synthetic(dev_rng, fonts) for _ in range(256)]
+    optimizer = torch.optim.AdamW(model.parameters(), lr=.002 if not args.resume else .0005)
+    print("train", len(data), "real", len(real), "pairs", len(pairs), "dev", len(valid), flush=True)
+    for epoch in range(args.epochs):
+        model.train()
+        rng.shuffle(data)
+        losses = []
+        for start in range(0, len(data), args.batch):
+            pixels, labels = zip(*data[start:start+args.batch])
+            optimizer.zero_grad()
+            loss = objective(model(torch.from_numpy(np.stack(pixels))), labels)
+            loss.backward()
+            nn.utils.clip_grad_norm_(model.parameters(), 5, error_if_nonfinite=True)
+            optimizer.step()
+            losses.append(loss.item())
+        if epoch+1 == int(args.epochs*.8):
+            optimizer.param_groups[0]["lr"] *= .3
+        torch.save(model.state_dict(), args.output.with_suffix(".pt"))
+        export(model, args.output)
+        reader = Reader(args.output)
+        print(epoch+1, round(float(np.mean(losses)), 3), "synthetic", score(reader, controls),
+              "real", score(reader, valid), flush=True)
+
+
+if __name__ == "__main__":
+    main()

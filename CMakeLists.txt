@@ -103,6 +103,7 @@ add_library(yagf_ocr STATIC
     src/processing/fontestimator.cpp src/processing/fontestimator.h
     src/processing/specialistocr.cpp src/processing/specialistocr.h
     src/processing/spellingformulas.cpp src/processing/spellingformulas.h
+    src/processing/inlinemathreader.cpp src/processing/inlinemathreader.h
     src/processing/compactassignment.h
     src/processing/smartblocks.cpp src/processing/smartblocks.h
     src/processing/inlinesymbols.cpp src/processing/inlinesymbols.h
@@ -114,7 +115,7 @@ add_library(yagf_ocr STATIC
     src/processing/tesseractscripts.cpp src/processing/tesseractscripts.h
     src/processing/paddletable.cpp src/processing/paddletable.h
     src/processing/remoteocrengine.cpp src/processing/remoteocrengine.h)
-qt_add_resources(yagf_ocr "local_math" PREFIX "/math" BASE tools FILES tools/math_ocr.py tools/unimernet_ocr.py)
+qt_add_resources(yagf_ocr "local_math" PREFIX "/math" BASE tools FILES tools/math_ocr.py tools/unimernet_ocr.py tools/inline_math.py)
 qt_add_resources(yagf_ocr "optional_models" PREFIX "/ocr" BASE service FILES service/optional-models.example.json)
 target_link_libraries(yagf_ocr PUBLIC yagf_core Qt6::Gui PRIVATE yagf_imaging Qt6::Network)
 target_include_directories(yagf_ocr PUBLIC src/processing)

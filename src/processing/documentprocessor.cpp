@@ -547,9 +547,10 @@ void DocumentProcessor::startOcrImage(const QString &path, const QImage &image,
     const std::stop_token token = ocrStop.get_token();
     if (!wasBusy) emit busyChanged(true);
     const bool deskewLayout = splitOnly || automaticLayout || (smart && automatic && region.isEmpty() && selected.isEmpty());
-    const auto layoutBase = deskewLayout && savedPage ? *savedPage : core::OcrPage{};
+    const bool neuralReview = options.refineInlineScripts && !qEnvironmentVariableIsEmpty("YAGF_INLINE_MATH_MODEL");
+    const auto layoutBase = (deskewLayout || neuralReview) && savedPage ? *savedPage : core::OcrPage{};
     const auto rawPath = pagedSource ? pageFile(options.pageNumber) : sourcePath;
-    ocrWatcher.setFuture(QtConcurrent::run([this, path, image, options, region, token, formulaRegions, pagedSource, jobDpi, savedImageSize, savedDpi, batch, blocks, smart, automatic, localText, splitOnly, selected, rawOutput, symbolRules, unicodeFormulas, layoutService, automaticLayout, deferredCompanion, parallelFormulas, savedCoordinates, preprocessing, sourcePath, rawPath, layoutBase, deskewLayout, tableService, subscripts=bookSubscripts]() mutable {
+    ocrWatcher.setFuture(QtConcurrent::run([this, path, image, options, region, token, formulaRegions, pagedSource, jobDpi, savedImageSize, savedDpi, batch, blocks, smart, automatic, localText, splitOnly, selected, rawOutput, symbolRules, unicodeFormulas, layoutService, automaticLayout, deferredCompanion, parallelFormulas, savedCoordinates, preprocessing, sourcePath, rawPath, layoutBase, deskewLayout, tableService, neuralReview, subscripts=bookSubscripts]() mutable {
         const auto startedUtc=QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs);
         QElapsedTimer elapsed;elapsed.start();QImage auditInput;core::OcrPage auditPage;
         auto perform=[&]() -> OcrJobResult {
@@ -571,6 +572,12 @@ void DocumentProcessor::startOcrImage(const QString &path, const QImage &image,
         const auto inputSize = input.size();
         const auto originalSettings = preprocessing;
         const auto originalCoordinates = savedCoordinates;
+        QRegion protectedWords;
+        const auto protectCorrections = [&](const core::OcrPage &page) {
+            if (!neuralReview) return;
+            for (const auto &w : page.words)
+                if (w.reviewed || w.text!=w.originalText) protectedWords |= w.bounds;
+        };
         if (deskewLayout) {
             QImage raw = input;
             if (!preprocessing.isIdentity()) {
@@ -595,11 +602,12 @@ void DocumentProcessor::startOcrImage(const QString &path, const QImage &image,
                 return result;
             }
             input = std::move(layout->image);
+            protectCorrections(layout->page);
             blocks = std::move(layout->page.imageRegions);
             savedCoordinates = layout->page.coordinates;
             preprocessing = layout->page.preprocessing;
             sourceSize = raw.size();
-        }
+        } else protectCorrections(layoutBase);
         options.history=std::make_shared<RecognitionRecorder>(recognitionSourceHash(sourcePath,token),core::preprocessingEvidence(preprocessing,dpi));
         auditInput=input;
         auditPage.id=QStringLiteral("page-%1").arg(options.pageNumber);auditPage.number=options.pageNumber;
@@ -788,8 +796,9 @@ void DocumentProcessor::startOcrImage(const QString &path, const QImage &image,
             if (result.outcome && !tableService && !rawOutput && !splitOnly) {
                 if (!smart) refinePageSymbols(page,input,token,&subscripts);
                 if (batch) result.scanHash=scanHash(input);
+                auto retries = collectSpellingFormulaReadings(page, input, token, options.progress, formulaRecognizer.get(),
+                    options, &subscripts, protectedWords.translated(-result.offset));
                 if (region.isEmpty() && selected.isEmpty()) result.subscripts=std::move(subscripts);
-                auto retries = collectSpellingFormulaReadings(page, input, token,options.progress,formulaRecognizer.get(),options);
                 if (!retries) result.outcome = std::unexpected(retries.error());
                 else result.warnings += *retries;
             }
