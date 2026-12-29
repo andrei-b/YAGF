@@ -4,11 +4,13 @@ On math pages YAGF scans the intact text reading for unusual glyph positions and
 
 The CPU reader checks up to 128 short crops per pass, including detected inline formulas and suspicious text. It uses the same word groups and masks as the formula pass. It skips existing alternatives, reviewed words, manual text or math regions, tables and pictures. The neural pass keeps longer expressions with the standard engine and never splits an accepted formula into separately editable pieces.
 
-Automatic correction applies only to a single plain-text base and one index. It requires a math score of at least 0.98, top reading confidence of at least 0.95 and a lead of at least 0.10 over competing readings. If a clipped stroke was restored, both views must pass and agree. The ink must show the predicted vertical position. The book must independently match the base, index and role with one confirmed or two corroborating samples and no close competing label. The base and existing numeric indices are preserved. An accepted reading updates the script geometry on the original word, keeping its source links and trailing punctuation. Unreviewed predictions cannot seed the book dictionary. Other candidates can be offered for review.
+For an isolated plain-text base and one index, automatic correction requires a math score of at least 0.98, top reading confidence of at least 0.95 and a lead of at least 0.10 over competing readings. If a clipped stroke was restored, both views must pass and agree. The ink must show the predicted vertical position. The book must independently match the base, index and role with one confirmed or two corroborating samples and no close competing label. The base and existing numeric indices are preserved. An accepted reading updates the script geometry on the original word, keeping its source links and trailing punctuation. Unreviewed predictions cannot seed the book dictionary.
+
+For a low-confidence word containing parentheses, YAGF also reads the ink between the brackets. It can format an existing pair when the original letters, standard formula reading, neural reading and vertical positions agree. A more extensive repair requires the same operand in a separate word, independent agreement from both readers on that word, matching ink and book support for the function's own index. The whole expression and its parts must agree. A low-confidence guess about the suffix remains available for review.
 
 ## Run locally
 
-The standard installation includes the paired ONNX model and embeds the Python helper. The model combines a sequence reader, a glyph classifier and a joint base and script classifier. Keep inline script refinement enabled. When running from the build directory, set the path explicitly.
+The standard installation includes the paired ONNX model and the small stem verifier, and embeds the Python helper. The paired model combines a sequence reader, a glyph classifier and a joint base and script classifier. Keep inline script refinement enabled. When running from the build directory, set the path explicitly.
 
 ```sh
 YAGF_INLINE_MATH_MODEL="$PWD/models/inline-book-paired.onnx" ./out/yagf2
@@ -297,3 +299,48 @@ The local Knots replay used the same saved Tesseract words and page layout on pa
 | Combined | 118/126 | 22/22 | 140/148 (94.6%) |
 
 Page detection recovered the six additional subscripts, including `K_{r}` on page 103. The combined run matched the page detection branch's extracted text on all 16 pages. The neural reader proposed six alternatives for review. None met the automatic correction criteria. The scores exclude unaccepted suggestions.
+
+## Lost dots and parenthesized indices
+
+The 48,851-byte `inline-script-stem.onnx` verifier runs alongside the paired reader when present in the same directory. It estimates whether a short, lowered component resembles an italic `i` whose dot disappeared. It uses the original ink, the predicted position and the joint classifier's scores. A resized retry cannot introduce this interpretation on its own.
+
+The following command trains the verifier with 184,320 synthetic examples from the same font families as the paired reader. It simulates sampling, blur, contrast, loss of a dot and clipped edges. Knots scans were used for development and evaluation only.
+
+```sh
+python tools/train_inline_stems.py models/inline-script-stem.onnx \
+  --tex /usr/share/texlive/texmf-dist/fonts/type1/public/amsfonts
+```
+
+The comparison with `300af15` used identical Knots crops and the same page replay described above. These checks measure different stages of recognition.
+
+| Knots check | Previous | Revised |
+| --- | ---: | ---: |
+| Isolated base and script crops | 142/148 (95.9%) | 146/148 (98.6%) |
+| Subscripts in final page text | 118/126 | 123/126 |
+| Superscripts in final page text | 22/22 | 22/22 |
+| All marked scripts in final page text | 140/148 (94.6%) | 145/148 (98.0%) |
+
+The verifier recovered four missing dots on isolated crops. The page-text gains came from checking the contents of parentheses and repeated operands. Page 100 gained two occurrences of `j_{i}`, two of `E_{\infty}` and one of `\pi_{1}`. The characters after the closing parentheses in the two `j_{i}` expressions remain uncertain. A third `j_{i}` in a longer formula was missed. On page 102 the reader suggested `K_{i}` and `A_{i}`, leaving the numerals in the page text for review.
+
+The general crop checks stayed at 437/476 on the original GTDB and IBEM set, 530/654 on the additional GTDB set and 325/332 on the PDF set. Prose false positives stayed at 12/410, 56/744 and 19/694 respectively. This replay measures the selected expressions in one book. It does not establish a general accuracy gain across books.
+
+## Checking local notation and touching characters
+
+For a suspicious subscript `1` in an automatically detected formula, YAGF checks the isolated pair. To change it to `i`, the original crop must pass the stem verifier with a math score of at least 0.99, reading confidence of at least 0.80 and a lead of at least 0.10. There must be a single possible index location. Two full-height examples of `1` must look different from the proposed stem. At least two distinct dotted stems on the same page must match it. The same base must occur with that index twice or have a reviewed example or explicit binding such as `T_{i}(i=1,2)`. The original formula remains available for review. If the evidence is incomplete, a candidate stays a suggestion.
+
+For touching characters, the reader checks disagreements between the original crop and its retries. It tries higher ink thresholds to separate strokes connected by a faint bridge. Both the individual glyph and joint pair classifiers must agree with the original reading and the measured script position to retain it over a competing retry. The check leaves the original confidence unchanged.
+
+| Knots check | Previous | With these checks |
+| --- | ---: | ---: |
+| Isolated crops | 146/148 | 147/148 (99.32%) |
+| Subscripts in final page text | 123/126 | 125/126 (99.21%) |
+| Superscripts in final page text | 22/22 | 22/22 (100%) |
+| All marked scripts in final page text | 145/148 | 147/148 (99.32%) |
+
+Page 102 gained `K_{i}` and `A_{i}`. Page 100 still has a missed `j_{i}` in a longer expression. The isolated crop check recovered `\partial_{2}` but still added punctuation to `\lambda_{n}`. The two checks therefore have different remaining errors. Only the two page 102 indices changed in the extracted text across the 16 original pages and 12 additional Knots pages (114–125). The extra pages were compared for changes and had no manual accuracy labels. The other crop and prose scores above were unchanged.
+
+The marked Knots examples guided development. The page-text score measures the selected base and index at the expected location, excluding unaccepted suggestions. It does not measure complete formulas, unmarked expressions or overall document accuracy.
+
+Across the broader test sets, the reader matched 1,292 of 1,462 math crops exactly (88.4%) before and after the change. It classified 87 of 1,848 prose crops as math in both runs. These totals count each crop once and exclude the Knots examples. The additional GTDB set accounted for 124 of the 170 math errors.
+
+Of the 170 missed crops, 144 contained a subscript. The reader returned the correct expression among its candidates for only 20 of the misses, even when ignoring the math confidence threshold. Choosing perfectly from the current candidates would therefore give at most 1,312/1,462 (89.7%). Reaching 99% on these crops requires generating better candidates, particularly for subscripted expressions.

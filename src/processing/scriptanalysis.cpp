@@ -1,5 +1,6 @@
 #include "scriptanalysis.h"
 #include "formulagrowth.h"
+#include "inlinemathreader.h"
 #include "formulatext.h"
 
 #include <QRegularExpression>
@@ -158,6 +159,7 @@ double distance(const QImage &a, const QImage &b)
 
 void learnRuns(const OcrWord &word, int page, const QImage &gray, BookSubscripts &book)
 {
+    if (!word.reviewed && word.readingEngine==inlineMathEngine) return;
     if ((!word.layoutBlock && word.latexText.isEmpty()) ||
         (!word.reviewed && word.confidence>=0 && word.confidence<65)) return;
     auto source=core::formulaSourceText(word);

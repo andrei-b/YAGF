@@ -1,4 +1,6 @@
 #include "inlinemathreader.h"
+#include "formulagrowth.h"
+#include "formulatext.h"
 #include "mathocrengine.h"
 #include "pagesymbols.h"
 
@@ -11,6 +13,7 @@
 #include <QProcess>
 #include <QRegularExpression>
 #include <QTemporaryDir>
+#include <algorithm>
 
 namespace yagf::processing {
 namespace {
@@ -74,6 +77,147 @@ Reading selectReading(const QJsonObject &output, const QRect &box, const QImage 
     }
     return best;
 }
+
+// A bracket can touch an italic descender at the normal segmentation
+// threshold. Find the darker cores, then read the unmodified ink between
+// the brackets. Only inspect complete, low-confidence single words.
+struct Argument {
+    QRect body, mark, prefixMark;
+    int inside=-1, prefix=-1;
+};
+
+Argument argumentViews(const QImage &gray, const core::OcrWord &word,
+                       const InlineMathCrop &crop, QVector<QRegion> &views)
+{
+    static const QRegularExpression bracketed(R"(^\(\p{L}{2,4}\)[.,\p{L}]?$)");
+    if (crop.words.size()!=1 || word.layoutBlock || word.geometryInferred || word.reviewed ||
+        !word.scripts.isEmpty() || word.text!=word.originalText || !word.alternative.text.isEmpty() ||
+        word.confidence<0 || word.confidence>=65 || !bracketed.match(word.text).hasMatch() ||
+        !(QRegion(word.bounds)-crop.shape).isEmpty()) return {};
+    const auto box=word.bounds;
+    auto parts=inkComponents(gray,box,145);
+    if (parts.size()<4 || parts.size()>8) return {};
+    std::ranges::sort(parts,{},&QRect::left);
+    QVector<int> brackets;
+    for (int i=0;i<parts.size();++i)
+        if (parts[i].height()>=.8*box.height() && parts[i].width()<=.35*box.height())
+            brackets.append(i);
+    if (brackets.size()!=2) return {};
+    const int left=brackets[0], right=brackets[1];
+    if ((left!=0 && left!=2) || right-left<3 || right-left>5 ||
+        parts.size()-right>(left ? 1 : 2)) return {};
+    const QRect inside(QPoint(parts[left].right()+1,box.top()),QPoint(parts[right].left()-1,box.bottom()));
+    QVector<QRect> letters;
+    // Merge detached dots above the stems. A tall bracket locates the
+    // line's middle even when the base descends below that line.
+    for (int i=left+1;i<right;++i) {
+        const auto part=parts[i];
+        if (!inside.contains(part)) return {};
+        if (!letters.isEmpty() && part.height()<=.22*box.height() && part.bottom()<letters.last().top() &&
+            part.center().x()<=letters.last().right()+1)
+            letters.last() |= part;
+        else letters.append(part);
+    }
+    if (letters.size()!=2) return {};
+    const auto body=letters[0], mark=letters[1];
+    if (body.height()<.55*box.height() || mark.height()>.75*body.height() ||
+        mark.top()<box.top()+.3*box.height() || mark.bottom()<box.top()+.78*box.height() ||
+        mark.center().y()<body.center().y()+.09*box.height()) return {};
+    Argument result{body,mark,{},int(views.size())};
+    views.append(inside);
+    if (left==2) {
+        result.prefixMark=parts[1];
+        result.prefix=views.size();
+        views.append(parts[0]|parts[1]);
+    }
+    return result;
+}
+
+void markSubscript(core::OcrWord &word, int pos, QRect mark)
+{
+    mark.translate(-word.bounds.topLeft());
+    const double w=word.bounds.width(), h=word.bounds.height();
+    word.scripts.append({pos,1,{mark.x()/w,mark.y()/h,mark.width()/w,mark.height()/h},
+                         core::ScriptPosition::Subscript});
+    word.readingEngine=inlineMathEngine;
+}
+
+// Match a repeated operand in two independent places, e.g. a variable
+// printed on its own and then again as the argument of a function.
+bool sameInk(const QImage &gray, QRect a, QRect b)
+{
+    if (std::abs(a.height()-b.height())>.2*a.height()+1 ||
+        std::abs(a.width()-b.width())>.2*a.width()+1) return false;
+    const auto shape=[&](QRect rect) {
+        return gray.copy(rect).scaled(12,12,Qt::IgnoreAspectRatio,Qt::SmoothTransformation);
+    };
+    const auto first=shape(a), second=shape(b);
+    int total=0;
+    for (int y=0;y<12;++y)
+        for (int x=0;x<12;++x)
+            total+=std::abs(first.constScanLine(y)[x]-second.constScanLine(y)[x]);
+    return total<40*144;
+}
+
+QString pairText(const QString &latex)
+{
+    static const QRegularExpression pair(R"(^(\\[a-zA-Z]+|\p{L})\s*_\{(\\[a-zA-Z]+|[\p{L}\d])\}$)");
+    const auto m=pair.match(latex);
+    if (!m.hasMatch()) return {};
+    const auto base=core::unicodeMath(m.captured(1)), mark=core::unicodeMath(m.captured(2));
+    if (!base || base->size()!=1 || !base->front().isLetter() || !mark || mark->size()!=1) return {};
+    return *base+*mark;
+}
+
+void checkRepeatedArguments(core::OcrPage &page, const QVector<InlineMathCrop> &crops,
+    const QVector<Argument> &arguments, const QVector<QRegion> &views, const QJsonArray &outputs,
+    const QImage &gray, const BookSubscripts &book)
+{
+    for (int i=0;i<arguments.size();++i) {
+        const auto &arg=arguments[i];
+        if (arg.prefix<0 || !crops[i].standardReading.text.isEmpty()) continue;
+        auto &word=page.words[crops[i].words.first()];
+        if (word.confidence>=40 || word.alternative.engine!=inlineMathEngine ||
+            !word.text.endsWith(')') || outputs[i].toObject()["math"].toDouble()<.98) continue;
+        const auto head=outputs[arg.prefix].toObject(), inner=outputs[arg.inside].toObject();
+        const auto prefix=selectReading(head,views[arg.prefix].boundingRect(),gray,&book,word);
+        const auto operand=selectReading(inner,views[arg.inside].boundingRect(),gray,&book,word);
+        if (head["math"].toDouble()<.98 || prefix.confidence<.8 || prefix.support<1 || !operand.strong ||
+            word.alternative.text!=prefix.text+"("+operand.text+")") continue;
+        const auto start=pairText(prefix.text), end=pairText(operand.text);
+        if (start.isEmpty() || end.isEmpty()) continue;
+        for (int j=0;j<crops.size();++j) {
+            const auto &crop=crops[j];
+            if (crop.words.size()!=1 || crop.standardReading.text!=operand.text || !crop.originalBox.isEmpty()) continue;
+            auto &other=page.words[crop.words.first()];
+            if (other.layoutBlock || other.reviewed || other.geometryInferred || other.text!=other.originalText ||
+                !other.scripts.isEmpty() ||
+                other.confidence<0 || other.confidence>=65 || other.bounds.intersects(word.bounds) ||
+                crop.shape!=QRegion(other.bounds) || other.alternative.engine!=inlineMathEngine ||
+                other.alternative.text!=operand.text || !other.text.startsWith(end[0])) continue;
+            // Text OCR can split a single wide symbol such as infinity
+            // into two letters. Never remove digits or punctuation.
+            if ((other.text.size()!=2 && (other.text.size()!=3 || !end[1].isSymbol() ||
+                    arg.mark.width()<1.5*arg.mark.height() || !other.text[2].isLetter())) ||
+                !other.text[1].isLetter()) continue;
+            const auto standalone=selectReading(outputs[j].toObject(),other.bounds,gray,&book,other);
+            if (!standalone.strong || standalone.text!=operand.text) continue;
+            auto parts=inkComponents(gray,other.bounds);
+            std::ranges::sort(parts,{},&QRect::left);
+            if (parts.size()!=2 || parts[1].bottom()<=parts[0].bottom() ||
+                parts[1].center().y()<=parts[0].center().y()+.2*parts[0].height() ||
+                !sameInk(gray,parts[0],arg.body) || !sameInk(gray,parts[1],arg.mark)) continue;
+            other.text=other.originalText=end;
+            other.alternative={};
+            markSubscript(other,1,parts[1]);
+            word.text=word.originalText=start+"("+end+")";
+            word.alternative={};
+            markSubscript(word,1,arg.prefixMark);
+            markSubscript(word,4,arg.mark);
+            break;
+        }
+    }
+}
 }
 
 QString inlineMathModelPath()
@@ -107,8 +251,15 @@ std::expected<void,OcrError> suggestInlineMath(const QString &model, core::OcrPa
     QStringList args{script.fileName(),QFileInfo(model).absoluteFilePath()};
     QVector<QRegion> views;
     QVector<int> originals(crops.size(),-1);
+    QVector<Argument> arguments(crops.size());
+    QImage gray;
     for (const auto &crop : crops) views.append(crop.shape);
     for (int i=0; i<crops.size(); ++i) {
+        const auto &word=page.words[crops[i].words.first()];
+        if (word.text.startsWith('(')) {
+            if (gray.isNull()) gray=image.convertToFormat(QImage::Format_Grayscale8);
+            arguments[i]=argumentViews(gray,word,crops[i],views);
+        }
         if (crops[i].originalBox.isEmpty()) continue;
         originals[i]=views.size();
         views.append(crops[i].originalBox);
@@ -146,12 +297,56 @@ std::expected<void,OcrError> suggestInlineMath(const QString &model, core::OcrPa
     const auto outputs=QJsonDocument::fromJson(process.readAllStandardOutput()).array();
     if (outputs.size()!=views.size())
         return std::unexpected(OcrError{QStringLiteral("Unexpected inline math reader output.")});
-    const auto gray=book && (!book->examples.isEmpty() || !book->powers.isEmpty()) ? image.convertToFormat(QImage::Format_Grayscale8) : QImage{};
+    if (gray.isNull() && book && (!book->examples.isEmpty() || !book->powers.isEmpty()))
+        gray=image.convertToFormat(QImage::Format_Grayscale8);
     for (int i=0; i<crops.size(); ++i) {
         const auto &crop=crops[i];
         auto &anchor=page.words[crop.words.first()];
         if (anchor.reviewed || anchor.text!=anchor.originalText || !anchor.alternative.text.isEmpty()) continue;
         const auto output=outputs[i].toObject();
+        if (crop.formulaIndex>=0) {
+            // Only a single index can change. Keep the rest of the formula
+            // byte-for-byte, with the original available for review.
+            const int pos=crop.formulaIndex;
+            if (!anchor.layoutBlock || pos<3 || pos+1>=anchor.text.size() ||
+                anchor.text.mid(pos-2,4)!="_{1}" || !likelyMath(output) || output["math"].toDouble()<.98) continue;
+            const auto part=selectReading(output,crop.shape.boundingRect(),gray,nullptr,anchor);
+            if (part.confidence<.8 || part.text!=anchor.text.mid(pos-3,1)+"_{i}") continue;
+            const auto readings=output["readings"].toArray();
+            if (book && !gray.isNull() && output["math"].toDouble()>=.99 &&
+                readings.first().toObject()["stem"].toBool() &&
+                std::ranges::none_of(readings,[&](const auto &entry) {
+                    const auto other=entry.toObject();
+                    return other["text"].toString()!=part.text &&
+                        other["confidence"].toDouble()>part.confidence-.10;
+                }) && confirmsMissingDot(page,anchor,gray,crop.shape.boundingRect(),anchor.text[pos-3],*book)) {
+                auto corrected=anchor.text;
+                corrected[pos]='i';
+                anchor.alternative={anchor.readingEngine,anchor.text,{corrected},true,{}};
+                anchor.text=anchor.originalText=corrected;
+                anchor.readingEngine=inlineMathEngine;
+                continue;
+            }
+            auto alternative=anchor.text.mid(2,anchor.text.size()-4);
+            alternative[pos-2]='i';
+            anchor.alternative={inlineMathEngine,alternative,{anchor.text},true,{}};
+            continue;
+        }
+        auto &arg=arguments[i];
+        if (arg.inside>=0 && arg.prefix<0 && anchor.text.size()>=4 && anchor.text[3]==')') {
+            const auto inner=outputs[arg.inside].toObject();
+            const auto pair=selectReading(inner,views[arg.inside].boundingRect(),gray,book,anchor);
+            const auto expected=anchor.text.mid(1,1)+"_{"+anchor.text.mid(2,1)+"}";
+            // All three transcriptions agree on the characters. Only the
+            // formatting of the inner index can change. Keep the uncertain
+            // suffix and the full standard alternative for the reviewer.
+            if (inner["math"].toDouble()>=.98 && pair.confidence>=.8 && pair.text==expected &&
+                crop.standardReading.text.startsWith("("+expected+")")) {
+                markSubscript(anchor,2,arg.mark);
+                anchor.alternative=crop.standardReading;
+                continue;
+            }
+        }
         if (!likelyMath(output)) continue;
         auto best=selectReading(output,crop.shape.boundingRect(),gray,book,anchor);
         if (originals[i]>=0) {
@@ -160,6 +355,7 @@ std::expected<void,OcrError> suggestInlineMath(const QString &model, core::OcrPa
             const auto original=outputs[originals[i]].toObject();
             if (!likelyMath(original)) continue;
             const auto before=selectReading(original,crop.originalBox,gray,book,anchor);
+            if (before.text!=best.text || original["math"].toDouble()<.98) arg.prefix=-1;
             const bool agree=best.strong && before.strong && best.text==before.text;
             if (before.support>best.support ||
                 (before.support==best.support && before.confidence>best.confidence))
@@ -168,6 +364,11 @@ std::expected<void,OcrError> suggestInlineMath(const QString &model, core::OcrPa
         }
         auto text=best.text;
         if (text.isEmpty()) continue;
+        // A genuine prime is easily mistaken for a tiny raised letter.
+        // Keep confident native primes out of the queue on weak evidence.
+        static const QRegularExpression prime(R"(^\p{L}['’′]{1,2}[.,]?$)");
+        if (crop.words.size()==1 && anchor.confidence>=80 && !best.strong &&
+            text.contains("^{") && prime.match(anchor.text).hasMatch()) continue;
         if (!crop.measured.run.isEmpty()) {
             SymbolCrop candidate;
             candidate.words=crop.words;
@@ -206,6 +407,8 @@ std::expected<void,OcrError> suggestInlineMath(const QString &model, core::OcrPa
             text+=last.back();
         anchor.alternative={inlineMathEngine,text,tokens,true,{}};
     }
+    if (book && !gray.isNull())
+        checkRepeatedArguments(page,crops,arguments,views,outputs,gray,*book);
     return {};
 }
 }

@@ -165,6 +165,15 @@ QVector<Pair> loweredPairs(const QImage &gray, QRect bounds, bool includeShortBa
     return result;
 }
 
+// A printed 1 normally reaches the cap height of the script font.
+// A short, undotted stem well below a capital deserves a second look.
+bool shortStem(const Pair &p)
+{
+    return !p.dotted && p.index.height()<=.56*p.base.height() &&
+        p.index.width()>=.35*p.index.height() && p.index.width()<=.85*p.index.height() &&
+        p.index.top()>=p.base.top()+.58*p.base.height();
+}
+
 // A raised mark must be to the right of the letter. A hat, dot or bar
 // centered above the body belongs to that letter, even next to an exponent.
 QVector<Pair> raisedPairs(const QImage &gray, QRect bounds)
@@ -308,6 +317,7 @@ void learnFormula(const QImage &gray, const OcrWord &word, const QString &source
     if (labels.size()!=pairs.size()) return;
     for (int i=0; i<pairs.size(); ++i) {
         const auto [base,value] = labels[i];
+        if (!word.reviewed && base.isUpper() && value=='1' && shortStem(pairs[i])) continue;
         auto &list = examples[base];
         if (list.size()<48) list.append(sample(gray,pairs[i],value));
     }
@@ -482,6 +492,7 @@ const QRegularExpression &boundIndexPattern()
 
 void collectExamples(BookSubscripts &book, const QImage &gray, const OcrWord &word, int page)
 {
+    if (!word.reviewed && word.readingEngine==inlineMathEngine) return;
     if (!word.layoutBlock && word.latexText.isEmpty()) {
         // Only a human-confirmed transcription can seed the dictionary
         // from plain text. Machine-repaired words must not teach later pages.
@@ -518,6 +529,9 @@ void collectExamples(BookSubscripts &book, const QImage &gray, const OcrWord &wo
         if (!base || base->size()!=1 || !base->front().isLetter() ||
             !index || index->size()!=1 || !index->front().isLetterOrNumber()) break;
         if (pairs[aligned.size()].dotted && index->front().isDigit()) break;
+        // Do not teach the book that a suspiciously short i-shaped stem
+        // is a digit before the independent neural check gets to see it.
+        if (!word.reviewed && base->front().isUpper() && *index=="1" && shortStem(pairs[aligned.size()])) break;
         if (index->front()=='1' && boundIndexPattern().match(source,m.capturedStart(),
             QRegularExpression::NormalMatch,QRegularExpression::AnchorAtOffsetMatchOption).hasMatch()) break;
         separators.append(between.remove(' '));
@@ -891,6 +905,90 @@ void refineNegativePower(const QImage &gray, OcrWord &word, const QSet<QChar> &i
 }
 }
 
+QRect shortDigitPair(const QImage &gray, QRect bounds)
+{
+    const auto pairs=loweredPairs(gray,bounds,true,true);
+    if (pairs.size()!=1 || !shortStem(pairs.first())) return {};
+    return pairs.first().base | pairs.first().index;
+}
+
+bool confirmsMissingDot(const core::OcrPage &page, const OcrWord &word,
+                        const QImage &gray, QRect crop, QChar base, const BookSubscripts &book)
+{
+    // Verify the exact pair the network saw. In particular a multi-operand
+    // formula must have only one possible location for the proposed edit.
+    if (!base.isUpper() || crop.isEmpty() || word.text.count('_')!=1) return false;
+    const auto pairs=loweredPairs(gray,word.bounds,true,true);
+    if (pairs.size()!=1 || !shortStem(pairs.first())) return false;
+    const auto &target=pairs.first();
+    if ((target.base | target.index)!=crop) return false;
+    const auto ink=sample(gray,target);
+    const int height=target.base.height();
+    // Establish the local height of a genuine 1 separately from the stem.
+    // A low, truncated 1 in the candidate itself cannot count as evidence.
+    int digits=0;
+    for (const auto &ref : book.examples) {
+        if (ref.page!=page.number || !ref.base.isUpper() || ref.index!='1' ||
+            ref.bold!=word.bold || ref.italic!=word.italic ||
+            (!ref.family.isEmpty() && !word.fontFamily.isEmpty() && ref.family!=word.fontFamily) ||
+            std::abs(height-ref.bodySize.height())>.15*height ||
+            ref.markSize.height()<.60*ref.bodySize.height() ||
+            ref.markSize.height()<1.25*target.stem.height()) continue;
+        if (difference(ink.index,ref.mark)<35) return false;
+        ++digits;
+    }
+    if (digits<2) return false;
+
+    // Compare the undotted stem with dotted letters on this same page.
+    // One explicit binding such as X_i (i=1,...) establishes the notation.
+    // Otherwise require two separate printed occurrences of the same pair.
+    static const QRegularExpression binding(R"((?<![a-zA-Z\\])([A-Z])_\{i\}\(i=1,)");
+    QVector<QRect> seen;
+    int matchingBases=0;
+    bool bound=false;
+    for (const auto &ref : page.words) {
+        if (ref.bounds.intersects(word.bounds) || ref.bold!=word.bold || ref.italic!=word.italic ||
+            (!ref.fontFamily.isEmpty() && !word.fontFamily.isEmpty() && ref.fontFamily!=word.fontFamily) ||
+            (!ref.reviewed && (ref.readingEngine==inlineMathEngine || ref.text!=ref.originalText ||
+                               !ref.alternative.text.isEmpty()))) continue;
+        QChar label;
+        QRectF script;
+        if (ref.layoutBlock) {
+            if (ref.text.size()>256 || ref.text.count('_')!=1) continue;
+            const auto match=binding.match(QString(ref.text).remove(' '));
+            if (!match.hasMatch()) continue;
+            label=match.captured(1).front();
+        } else {
+            if (ref.scripts.size()!=1) continue;
+            const auto &s=ref.scripts.first();
+            if (s.position!=ScriptPosition::Subscript || s.length!=1 || s.start<=0 ||
+                s.start>=ref.text.size() || ref.text[s.start]!='i' || !ref.text[s.start-1].isUpper()) continue;
+            label=ref.text[s.start-1];
+            script=s.imageBox(ref.bounds);
+        }
+        const auto marks=loweredPairs(gray,ref.bounds,true);
+        if (ref.layoutBlock && marks.size()!=1) continue;
+        for (const auto &mark : marks) {
+            if (!mark.dotted || (!ref.layoutBlock && !script.contains(mark.stem.center())) ||
+                std::abs(mark.base.height()-height)>.15*height ||
+                std::abs(mark.stem.height()-target.stem.height())>1 ||
+                std::abs(mark.stem.width()-target.stem.width())>1 ||
+                std::abs((mark.stem.bottom()-mark.base.bottom())-
+                         (target.stem.bottom()-target.base.bottom()))>1 ||
+                std::ranges::any_of(seen,[&](QRect box){return box.intersects(mark.stem);})) continue;
+            const auto stem=gray.copy(mark.stem).scaled(12,12,Qt::IgnoreAspectRatio,Qt::SmoothTransformation);
+            if (difference(ink.index,stem)>42) continue;
+            seen.append(mark.stem);
+            if (label==base && difference(ink.base,sample(gray,mark).base)<35) {
+                ++matchingBases;
+                bound |= ref.layoutBlock || ref.reviewed;
+            }
+            if (seen.size()>=2 && (bound || matchingBases>=2)) return true;
+        }
+    }
+    return false;
+}
+
 bool applyBookScript(OcrWord &word, const QString &latex, const QImage &gray, const BookSubscripts &book)
 {
     // A longer expression, a stacked script or a change to the base needs review.
@@ -1088,8 +1186,8 @@ void refinePageSymbols(core::OcrPage &page, const QImage &image, std::stop_token
     bool congruence = false;
     for (const auto &word : std::as_const(page.words)) {
         if (stop.stop_requested()) return;
+        if (!word.reviewed && word.readingEngine==inlineMathEngine) continue;
         if (!word.layoutBlock && word.latexText.isEmpty()) {
-            if (!word.reviewed && word.readingEngine==inlineMathEngine) continue;
             learnNativePower(gray,word,powers);
             const auto scripts = word.inlineScripts();
             for (const auto &glyph : scripts)

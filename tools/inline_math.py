@@ -89,10 +89,10 @@ def probabilities(logits):
     return exp / exp.sum(axis=-1, keepdims=True)
 
 
-def separate_glyphs(image):
+def separate_glyphs(image, threshold=85):
     """Split normalized ink into 8-connected components, merging dots and broken strokes."""
     ink = np.rint(image[0]*255).astype(np.uint8)
-    mask = ink > 85
+    mask = ink > threshold
     # Label horizontal runs. Adjacent runs sharing even one diagonal edge
     # belong to the same letter. Work on the small normalized input only.
     groups, previous = {}, []
@@ -142,8 +142,8 @@ def separate_glyphs(image):
         if bottom-top < 5:
             continue
         crop = ink[top:bottom, left:right].copy()
-        if np.count_nonzero(crop > 85) > sum(b-a for _, a, b in runs):
-            crop[crop > 85] = 0
+        if np.count_nonzero(crop > threshold) > sum(b-a for _, a, b in runs):
+            crop[crop > threshold] = 0
             for y, a, b in runs:
                 crop[y-top, a-left:b-left] = ink[y, a:b]
         result.append(((left, top, right-left, bottom-top), fit_glyph(crop)))
@@ -421,7 +421,26 @@ def check_pair(tokens, parts, pairs):
     return result, support
 
 
-def decode(glyphs, roles, parts=(), image=None, pair=None):
+def missing_dot(tokens, pairs, stem):
+    """Verify a short subscript against both the pair reader and an undotted i."""
+    if not pairs or stem < .75 or 1 not in pairs or len(tokens) != 2:
+        return False
+    (base, mark, layout), scores = pairs[1]
+    body, index = (GLYPHS[(t-1)//3] for t in tokens)
+    if ((tokens[0]-1) % 3 or (tokens[1]-1) % 3 != 1 or index not in "1ltuv" or
+            base != 0 or mark != 1 or not body.isalpha()):
+        return False
+    _, width, height, offset = layout
+    limit = .56 if body.isupper() or body in "bdfhklt" else .78
+    if not (.30 <= height <= limit and .35 <= width/height <= .85 and offset >= .33):
+        return False
+    # A real digit is generally taller. Respect clear pair evidence for it
+    # even when the sequence network is unsure about a damaged character.
+    return (scores[0, GLYPHS.index(body)] >= .9 and scores[1, GLYPHS.index("i")] >= .10
+            and scores[1, GLYPHS.index(index)] < .25)
+
+
+def decode(glyphs, roles, parts=(), image=None, pair=None, stem=0.):
     """Collapse identical CTC runs, retaining alternatives for independent book checks."""
     g, r = probabilities(glyphs), probabilities(roles)
     joint = (g[:, 1:, None] * r[:, None, :]).reshape(len(g), -1)
@@ -441,6 +460,10 @@ def decode(glyphs, roles, parts=(), image=None, pair=None):
         return []
     selected = scores[peaks, tokens]
     confidence = float(np.exp(np.log(selected).mean()))
+    if len(parts) == 2 and selected[-1] < .95 and missing_dot(tokens, pair, stem):
+        return [{"text": latex([tokens[0], token("i", "sub")]), "stem": True,
+                 "confidence": min(float(selected[0]), stem)},
+                {"text": latex(tokens), "confidence": confidence}]
     if pair is not None:
         run = read_script_run(tokens, parts)
         if run:
@@ -543,6 +566,29 @@ def consensus(original, retries):
     return original
 
 
+def touching_pair(image):
+    """Look for a faint ink bridge between a body and a raised or lowered mark."""
+    original = separate_glyphs(image)
+    if len(original) != 1:
+        return None
+    x, y, w, h = original[0][0]
+    if w < .6*h or h < 12:
+        return None
+    for level in (128, 146, 164):
+        parts = separate_glyphs(image, threshold=level)
+        if len(parts) != 2:
+            continue
+        (a, b, _, height), (c, d, width, size) = (box for box, _ in parts)
+        # Reject broken pieces of the body and edge noise. The two
+        # components must account for the original ink extent.
+        if (height < .58*h or size < .24*h or a > x+2 or c+width < x+w-2 or
+                min(b, d) > y+2 or max(b+height, d+size) < y+h-2):
+            continue
+        for role, (_, _, layout) in script_candidates(parts):
+            return role, layout, [ink for _, ink in parts]
+    return None
+
+
 class Reader:
     def __init__(self, path):
         import onnxruntime as ort
@@ -559,6 +605,10 @@ class Reader:
         if (schema not in (SCHEMA, LEGACY_SCHEMA) or
                 ("glyph_schema" in metadata and (not self.glyphs or schema != SCHEMA))):
             raise ValueError("incompatible inline math model")
+        verifier = Path(path).with_name("inline-script-stem.onnx")
+        self.stems = None
+        if self.pairs and verifier.is_file():
+            self.stems = ort.InferenceSession(str(verifier), options, providers=["CPUExecutionProvider"])
 
     def read(self, pixels):
         results = self._pass(pixels)
@@ -576,9 +626,49 @@ class Reader:
                 indices.append(i)
         groups = [[] for _ in results]
         for start in range(0, len(retries), 32):
-            for i, out in zip(indices[start:start+32], self._pass(retries[start:start+32]), strict=True):
+            # The stem verifier measures the original ink. A retry that
+            # artificially narrows a glyph must not manufacture a missing dot.
+            variants = self._pass(retries[start:start+32])
+            for i, out in zip(indices[start:start+32], variants, strict=True):
+                if (out["readings"] and out["readings"][0].get("stem") and
+                        not (results[i]["readings"] and results[i]["readings"][0].get("stem"))):
+                    out["readings"] = out["readings"][1:]
                 groups[i].append(out)
-        return [consensus(out, group) for out, group in zip(results, groups, strict=True)]
+        chosen = [consensus(out, group) for out, group in zip(results, groups, strict=True)]
+        if self.pairs:
+            self._verify_touching(pixels, results, chosen)
+        return chosen
+
+    def _verify_touching(self, pixels, original, chosen):
+        """Check disagreements on touching scripts without boosting confidence."""
+        cases = []
+        for i, (before, after) in enumerate(zip(original, chosen, strict=True)):
+            if (before["math"] < .98 or before is after or not before["readings"] or
+                    not after["readings"]):
+                continue
+            text = before["readings"][0]["text"]
+            if text == after["readings"][0]["text"] or not ("_{" in text or "^{" in text):
+                continue
+            split = touching_pair(pixels[i])
+            if split:
+                cases.append((i, *split))
+        if not cases:
+            return
+        indices, roles, layouts, marks = zip(*cases)
+        ink = np.asarray(marks, np.float32)[:, :, None]
+        inputs = {"image": np.stack([pixels[i] for i in indices]),
+                  "detail_ink": ink.reshape(-1, 1, 24, 24), "pair_ink": ink,
+                  "pair_layout": np.asarray(layouts, np.float32)}
+        details, joint = self.session.run(["detail_symbols", "pair_symbols"], inputs)
+        for i, role, single, pair in zip(indices, roles, probabilities(details).reshape(joint.shape),
+                                         probabilities(joint), strict=True):
+            if (min(single.max(1).min(), pair.max(1).min()) < .93 or
+                    not np.array_equal(single.argmax(1), pair.argmax(1))):
+                continue
+            body, mark = (GLYPHS[k] for k in pair.argmax(1))
+            if (operand(body) and operand(mark) and
+                    latex([token(body), token(mark, ROLES[role])]) == original[i]["readings"][0]["text"]):
+                chosen[i] = original[i]
 
     def _pass(self, pixels):
         inputs = {"image": np.stack(pixels)}
@@ -601,6 +691,14 @@ class Reader:
             inputs["pair_layout"] = np.asarray(layouts or [[0]*4], np.float32)
             names.append("pair_symbols")
         glyphs, roles, context, *extra = self.session.run(names, inputs)
+        stems = [0.] * len(pixels)
+        if self.stems is not None:
+            indices = [j for j, role, _ in owners if role == 1 and len(groups[j]) == 2]
+            if indices:
+                ink = np.stack([groups[j][1][1] for j in indices])[:, None]
+                votes = probabilities(self.stems.run(["stem"], {"ink": ink})[0])
+                for j, score in zip(indices, votes, strict=True):
+                    stems[j] = float(score[1])
         if owners:
             for (j, role, candidate), scores in zip(owners, probabilities(extra[1]), strict=True):
                 pair_scores[j][role] = candidate, scores
@@ -610,13 +708,13 @@ class Reader:
         else:
             parts = [()] * len(pixels)
         results = []
-        for g, r, p, pieces, image, pairs in zip(
-                glyphs, roles, probabilities(context)[:, 1], parts, pixels, pair_scores, strict=True):
+        for g, r, p, pieces, image, pairs, stem in zip(
+                glyphs, roles, probabilities(context)[:, 1], parts, pixels, pair_scores, stems, strict=True):
             prose = prose_support(pieces) if self.pairs else 0.
             if prose >= .80:
                 results.append({"math": min(float(p), 1.-prose), "readings": []})
                 continue
-            readings = decode(g, r, pieces, image, pairs if self.pairs else None)
+            readings = decode(g, r, pieces, image, pairs if self.pairs else None, stem if p >= .98 else 0.)
             results.append({"math": float(p), "readings": readings})
         return results
 

@@ -51,6 +51,9 @@ struct BookSubscripts {
 };
 
 bool matchesBookBase(const core::OcrWord &reading, const QImage &gray, const BookSubscripts &book);
+QRect shortDigitPair(const QImage &gray, QRect bounds);
+bool confirmsMissingDot(const core::OcrPage &page, const core::OcrWord &word,
+                        const QImage &gray, QRect crop, QChar base, const BookSubscripts &book);
 // Require a unique match for the base, index and vertical role together.
 bool applyBookScript(core::OcrWord &word, const QString &latex, const QImage &gray,
                      const BookSubscripts &book);

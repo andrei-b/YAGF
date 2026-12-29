@@ -198,6 +198,8 @@ YAGF checks short detected formulas and suspicious text such as **Hi** or **x2**
 
 YAGF can correct an isolated subscript or superscript automatically when the neural reading is confident, the mark sits below or above the base, and the book contains matching examples of both glyphs in that position. The result remains editable text with the script positioned in **Page Layout**. Other plausible readings appear in **Review specialist reading…**. Reviewed words, existing alternatives and manually marked **Text** and **Math** regions are protected. Set `YAGF_INLINE_MATH_MODEL` to an empty value to disable the neural pass.
 
+YAGF can also recover a lowered letter inside parentheses and check a repeated argument against a separate occurrence on the page. If a subscript `1` looks like an italic `i` with a missing dot, YAGF compares it with dotted letters and full-height subscript digits on that page. It corrects the index only when both the neural reader and the printed examples support the change. Use **Review specialist reading…** to restore the previous formula or to decide between readings when the evidence is inconclusive.
+
 ### Local math OCR
 
 Open [the two-equation example](../examples/math-review/equations.yagf.json) and click **Recognize**. The project enables **Math only** in the **Recognize** dropdown. Use this option for a page or selection made up entirely of equations. Each separated row of printed mathematics becomes an editable LaTeX block. For pages mixing prose and equations, leave **Math only** unchecked. With automatic local recognition, if the formula model is unavailable YAGF keeps the Tesseract reading and the detected block labels for review.

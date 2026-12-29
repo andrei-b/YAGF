@@ -14,6 +14,7 @@
 #include <QRegularExpression>
 #include <QPainter>
 #include <QElapsedTimer>
+#include <QMap>
 #include <algorithm>
 
 namespace yagf::processing {
@@ -281,6 +282,8 @@ QVector<InlineMathCrop> neuralCrops(const core::OcrPage &page, const QImage &ima
     static const QRegularExpression compact(R"(^(?:[A-Z][a-z]|[a-z][ijk])[.,;:]?$)");
     static const QRegularExpression longWord(R"(\p{L}{5,})");
     static const QRegularExpression letters(R"(^\p{L}{2,8}[)!.,]?$)");
+    static const QRegularExpression bracketed(R"(^\(\p{L}{2,4}\)[.,\p{L}]?$)");
+    static const QRegularExpression digit(R"((?<![a-zA-Z\\])[A-Z]_\{(1)\})");
     // Count TeX control words as one glyph. Keep display structures,
     // fractions and nested groups with the regular formula provider.
     static const QRegularExpression shortFormula(
@@ -291,18 +294,23 @@ QVector<InlineMathCrop> neuralCrops(const core::OcrPage &page, const QImage &ima
         const int group=groups.value(i,-1);
         if (group<0 && covered.contains(i)) continue;
         const auto &word=page.words[i];
-        const bool formula=word.layoutBlock && shortFormula.match(word.text).hasMatch();
+        const auto digitMatch=word.layoutBlock && word.text.startsWith("\\(") && word.text.endsWith("\\)") &&
+            word.text.size()<=100 && word.text.count('_')==1 && !word.text.contains('^') &&
+            !word.text.contains("\\frac") && !word.text.contains("\\begin") ?
+            digit.match(word.text) : QRegularExpressionMatch{};
+        const bool formula=word.layoutBlock && (shortFormula.match(word.text).hasMatch() || digitMatch.hasMatch());
         auto indices=group<0 ? QVector<int>{i} : candidates[group].indices;
         if (indices.size()==1 && !word.inlineScripts().empty() && !mixedMathToken(word)) continue;
         if (std::ranges::any_of(indices,[&](int j) {
             const auto &w=page.words[j];
-            return w.reviewed || w.geometryInferred || w.text!=w.originalText || w.text.isEmpty() ||
+            return w.reviewed || (w.geometryInferred && !formula) || w.text!=w.originalText || w.text.isEmpty() ||
                 !w.alternative.text.isEmpty() || !w.latexText.isEmpty() ||
                 (!formula && (w.layoutBlock || w.readingEngine=="rapid-latex-ocr" || !core::mathTextSpans(w.text).isEmpty()));
         })) continue;
 
         QRect box=group<0 ? word.bounds : candidates[group].bounds;
-        if (box.isEmpty() || box.height()>180 || box.width()>4*box.height() || !image.rect().contains(box)) continue;
+        if (box.isEmpty() || box.height()>180 || box.width()>(digitMatch.hasMatch() ? 10 : 4)*box.height() ||
+            !image.rect().contains(box)) continue;
         QRegion mask;
         if (group>=0 && candidates[group].expression>=0)
             mask=expressions[candidates[group].expression].shape;
@@ -315,10 +323,21 @@ QVector<InlineMathCrop> neuralCrops(const core::OcrPage &page, const QImage &ima
             mask=(mask.isEmpty() ? QRegion(box) : mask) & window->shape();
         }
         if (blocked || (mask.isEmpty() ? excluded.intersects(box) : excluded.intersects(mask))) continue;
+        if (formula && word.geometryInferred && mask.isEmpty()) continue;
+        if (digitMatch.hasMatch()) {
+            if (gray.isNull()) gray=image.convertToFormat(QImage::Format_Grayscale8);
+            const auto pair=shortDigitPair(gray,box);
+            if (!pair.isEmpty() && (mask.isEmpty() || (QRegion(pair)-mask).isEmpty())) {
+                crops.append({indices,pair,{},{},int(digitMatch.capturedStart(1))});
+                continue;
+            }
+            if (!shortFormula.match(word.text).hasMatch() || box.width()>4*box.height()) continue;
+        }
         const bool detected=!mask.isEmpty() || formula;
         const bool requireRun=!formula && (longWord.match(word.text).hasMatch() ||
             (!detected && group<0 && !mixedMathToken(word) &&
-             !(mathPage && word.inlineScripts().empty() && compact.match(word.text).hasMatch())));
+             !(mathPage && word.inlineScripts().empty() && (compact.match(word.text).hasMatch() ||
+                (word.confidence>=0 && word.confidence<65 && bracketed.match(word.text).hasMatch())))));
         InlineSymbol measured;
         if (requireRun) {
             // A word that passed spelling needs a separate raised or lowered run.
@@ -486,7 +505,7 @@ std::expected<QStringList, OcrError> collectSpellingFormulaReadings(
     constexpr int batchSize = 128;
     QStringList warnings;
     QVector<QPair<int,core::OcrWord>> accepted;
-    QVector<QPair<int,core::SpecialistReading>> alternatives;
+    QMap<int,core::SpecialistReading> alternatives;
     auto settings = context;
     settings.language = "auto";
     settings.pageNumber = page.number;
@@ -560,12 +579,16 @@ std::expected<QStringList, OcrError> collectSpellingFormulaReadings(
             for (const auto &run : result->recognitionHistory.runs) ids.append(run.id);
             // Defer this pass's suggestions so both readers see the same
             // untouched words. Pre-existing alternatives remain protected.
-            alternatives.append({candidate.indices.first(),{reading.readingEngine,reading.text,tokens,true,ids}});
+            alternatives.insert(candidate.indices.first(),{reading.readingEngine,reading.text,tokens,true,ids});
         }
     }
     if (!model.isEmpty()) {
-        const auto crops=neuralCrops(page,image,gray,mathPage,protectedWords,existingReadings,
+        auto crops=neuralCrops(page,image,gray,mathPage,protectedWords,existingReadings,
                                      candidates,expressions,stop);
+        for (auto &crop : crops) {
+            if (crop.words.size()==1)
+                crop.standardReading=alternatives.value(crop.words.first());
+        }
         if (stop.stop_requested()) return std::unexpected(OcrError{{},true});
         if (!crops.isEmpty()) {
             if (progress) progress(QStringLiteral("Checking short inline formulas"),0,crops.size());
@@ -577,7 +600,7 @@ std::expected<QStringList, OcrError> collectSpellingFormulaReadings(
         }
     }
     if (stop.stop_requested()) return std::unexpected(OcrError{{},true});
-    for (auto &[index,alternative] : alternatives) {
+    for (auto [index,alternative] : alternatives.asKeyValueRange()) {
         auto &anchor=page.words[index];
         if (anchor.readingEngine!=inlineMathEngine) anchor.alternative=std::move(alternative);
     }

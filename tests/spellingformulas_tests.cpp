@@ -103,6 +103,25 @@ class SpellingFormulasTests : public QObject {
         return p;
     }
 
+    auto useInlineRunner(const QString &model, bool saveOnlyCrop=false)
+    {
+        const auto oldPython=qgetenv("YAGF_INLINE_MATH_PYTHON"), oldModel=qgetenv("YAGF_INLINE_MATH_MODEL");
+        const auto runner=model+"-python";
+        QByteArray script="#!/usr/bin/python3\nimport sys,shutil\n";
+        if (saveOnlyCrop) script+="assert len(sys.argv)==4\nshutil.copyfile(sys.argv[3],sys.argv[2]+'.png')\n";
+        write(runner,script+"print(open(sys.argv[2]).read())\n");
+        if (!QFile::setPermissions(runner,QFileDevice::ReadOwner|QFileDevice::ExeOwner))
+            QTest::qFail("Could not run inline reader fixture",__FILE__,__LINE__);
+        qputenv("YAGF_INLINE_MATH_MODEL",QFile::encodeName(model));
+        qputenv("YAGF_INLINE_MATH_PYTHON",QFile::encodeName(runner));
+        return qScopeGuard([oldPython,oldModel]{
+            if (oldPython.isNull()) qunsetenv("YAGF_INLINE_MATH_PYTHON");
+            else qputenv("YAGF_INLINE_MATH_PYTHON",oldPython);
+            if (oldModel.isNull()) qunsetenv("YAGF_INLINE_MATH_MODEL");
+            else qputenv("YAGF_INLINE_MATH_MODEL",oldModel);
+        });
+    }
+
 private slots:
     void initTestCase()
     {
@@ -769,6 +788,186 @@ private slots:
         QCOMPARE(retry.imageRegions.size(),original.imageRegions.size()-1);
         qputenv("YAGF_INLINE_MATH_MODEL","");
         QVERIFY(processing::inlineMathModelPath().isEmpty());
+    }
+
+    void nestedScriptsRequireIndependentReadingsAndMatchingInk()
+    {
+        const auto model=temporary.filePath("arguments.json");
+        const auto restore=useInlineRunner(model);
+        auto p=page({word("(ji)q",10),word("(Foo)",70),word("Goo",170)});
+        p.words[0].bounds={10,10,36,21};
+        p.words[1].bounds={70,10,68,21};
+        p.words[2].bounds={170,11,30,19};
+        for (auto &w : p.words) w.confidence=30;
+        auto scan=image(p);
+        scan.fill(Qt::white);
+        QPainter ink(&scan);
+        for (QRect r : QList<QRect>{{10,10,4,20},{16,11,9,18},{27,19,5,10},{35,10,4,20},{41,19,5,11},
+            {70,11,13,15},{85,19,6,10},{93,10,4,20},{100,11,14,15},{115,22,15,8},{134,10,4,20},
+            {170,11,14,15},{185,22,15,8},{240,11,13,15},{255,19,6,10}})
+            ink.fillRect(r,Qt::black);
+        ink.end();
+        processing::BookSubscripts book;
+        auto reference=page({word("\\(H_{1}\\)",240)});
+        reference.words[0].bounds={240,11,21,18};
+        reference.words[0].layoutBlock=true;
+        processing::refinePageSymbols(reference,scan,{},&book);
+        QCOMPARE(book.examples.size(),1);
+        QVector<processing::InlineMathCrop> input;
+        for (int i=0;i<3;++i) input.append({{i},p.words[i].bounds});
+        input[0].standardReading={"formula","(j_{i})_{k}",{"(ji)q"},true,{}};
+        input[2].standardReading={"formula","G_{\\infty}",{"Goo"},true,{}};
+        write(model,R"json([null,
+            {"math":0.999,"readings":[{"text":"H_{1}(G_{\\infty})","confidence":0.89}]},
+            {"math":0.999,"readings":[{"text":"G_{\\infty}","confidence":0.99}]},
+            {"math":0.999,"readings":[{"text":"j_{i}","confidence":0.89}]},
+            {"math":0.999,"readings":[{"text":"G_{\\infty}","confidence":0.98}]},
+            {"math":0.999,"readings":[{"text":"H_{1}","confidence":0.95}]}])json");
+        auto result=p;
+        QVERIFY(processing::suggestInlineMath(model,result,scan,input,&book,{}));
+        QCOMPARE(result.words[0].htmlText(),"(j<sub>i</sub>)q");
+        QCOMPARE(result.words[0].alternative.text,"(j_{i})_{k}");
+        QCOMPARE(result.words[1].htmlText(),"H<sub>1</sub>(G<sub>∞</sub>)");
+        QCOMPARE(result.words[1].scripts[1].imageBox(result.words[1].bounds),QRect(115,22,15,8));
+        QCOMPARE(result.words[2].htmlText(),"G<sub>∞</sub>");
+        QCOMPARE(result.words[2].sourceWordIds,p.words[2].sourceWordIds);
+        for (int failure=0;failure<3;++failure) {
+            auto copy=p;
+            auto checks=input;
+            auto image=scan;
+            checks[0].standardReading.text="(j_{1})";
+            if (failure==0) checks[2].standardReading.text="G_{0}";
+            if (failure==1) {
+                QPainter erase(&image);
+                erase.fillRect(190,22,10,8,Qt::white);
+            }
+            QVERIFY(processing::suggestInlineMath(model,copy,image,checks,failure==2 ? nullptr : &book,{}));
+            for (int i=0;i<3;++i) QCOMPARE(copy.words[i].htmlText(),p.words[i].htmlText());
+        }
+    }
+
+    void weakSuperscriptCannotDisplaceAPrime()
+    {
+        const auto model=temporary.filePath("prime.json");
+        const auto restore=useInlineRunner(model);
+        auto p=page({word("X’",10),word("X′",60),word("X'",110)});
+        p.words[2].confidence=25;
+        QVector<processing::InlineMathCrop> input;
+        for (int i=0;i<3;++i) input.append({{i},p.words[i].bounds});
+        write(model,R"([{"math":0.99,"readings":[{"text":"X^{t}","confidence":0.85}]},
+            {"math":0.99,"readings":[{"text":"X^{t}","confidence":0.96}]},
+            {"math":0.99,"readings":[{"text":"X^{t}","confidence":0.85}]}])");
+        QVERIFY(processing::suggestInlineMath(model,p,image(p),input,nullptr,{}));
+        QVERIFY(p.words[0].alternative.text.isEmpty());
+        QCOMPARE(p.words[1].alternative.text,"X^{t}");
+        QCOMPARE(p.words[2].alternative.text,"X^{t}");
+    }
+
+    void shortDigitCheckPreservesTheCompleteFormula()
+    {
+        const auto model=temporary.filePath("digit.json");
+        const auto restore=useInlineRunner(model,true);
+        write(model,R"([{"math":0.99,"readings":[{"text":"T_{i}","confidence":0.86}]}])");
+        const QString source="\\(\\pi(L)\\to\\pi(L-T_{1}).\\)";
+        auto p=page({word(source,10),word(source,180),word(source,340)});
+        auto scan=image(p);
+        scan.fill(Qt::white);
+        QPainter ink(&scan);
+        for (int i=0;i<3;++i) {
+            auto &w=p.words[i];
+            w.layoutBlock=w.geometryInferred=true;
+            w.bounds.setSize({145,21});
+            p.imageRegions.append({QString::number(i),w.bounds,{},false,"math",i!=1,"inline_formula_scan"});
+            const int left=w.bounds.left()+110;
+            ink.fillRect(left,11,16,15,Qt::black);
+            ink.fillRect(left+17,i==2 ? 19 : 22,5,i==2 ? 10 : 7,Qt::black);
+        }
+        ink.end();
+        QVERIFY(processing::collectSpellingFormulaReadings(p,scan,{}));
+        QCOMPARE(QImage(model+".png").size(),QSize(22,18));
+        QCOMPARE(p.words[0].alternative.text,"\\pi(L)\\to\\pi(L-T_{i}).");
+        QCOMPARE(p.words[0].alternative.sourceTokens,QStringList{source});
+        QCOMPARE(p.words[0].text,source);
+        QVERIFY(p.words[1].alternative.text.isEmpty());
+        QVERIFY(p.words[2].alternative.text.isEmpty());
+    }
+
+    void missingDotNeedsLocalDigitsAndIndependentDottedExamples()
+    {
+        const auto model=temporary.filePath("local-index.json");
+        const auto restore=useInlineRunner(model,true);
+        const QString source="\\(f(T_{1}).\\)";
+        auto p=page({word(source,10),word("Ti",50),word("Ti",90)});
+        auto digits=page({word("\\(U_{1}\\)",130),word("\\(V_{1}\\)",170)});
+        auto scan=image(p);
+        scan.fill(Qt::white);
+        QPainter ink(&scan);
+        for (auto &w : p.words) {
+            const int x=w.bounds.x();
+            w.bounds.setSize({22,18});
+            ink.fillRect(x,10,16,15,Qt::black);
+            ink.fillRect(x+17,21,5,7,Qt::black);
+            if (x==10) {
+                w.layoutBlock=true;
+                w.readingEngine="formula";
+            } else {
+                ink.fillRect(x+19,18,2,2,Qt::black);
+                w.scripts.append({1,1,{17./22,8./18,5./22,10./18},core::ScriptPosition::Subscript});
+            }
+        }
+        for (auto &w : digits.words) {
+            w.bounds.setSize({22,18});
+            w.layoutBlock=true;
+            const int x=w.bounds.x();
+            ink.fillRect(x,10,16,15,Qt::black);
+            ink.fillRect(x+19,18,2,10,Qt::black);
+            ink.fillRect(x+17,27,5,1,Qt::black);
+        }
+        ink.end();
+        processing::BookSubscripts book;
+        processing::refinePageSymbols(digits,scan,{},&book);
+        QCOMPARE(book.examples.size(),2);
+        const QVector<processing::InlineMathCrop> input{{{0},p.words[0].bounds,{},{},int(source.indexOf('1'))}};
+        const QByteArray output=R"([{"math":0.999,"readings":[{"text":"T_{i}","confidence":0.88,"stem":true},
+            {"text":"T_{1}","confidence":0.6}]}])";
+        write(model,output);
+        auto accepted=p;
+        QVERIFY(processing::suggestInlineMath(model,accepted,scan,input,&book,{}));
+        QCOMPARE(accepted.words[0].text,"\\(f(T_{i}).\\)");
+        QCOMPARE(accepted.words[0].sourceWordIds,p.words[0].sourceWordIds);
+        QCOMPARE(accepted.words[0].alternative.text,source);
+        QCOMPARE(accepted.specialistSpan(0),QVector<int>{0});
+        auto reverted=core::WordEditor::acceptSpecialist(accepted,0,source);
+        QVERIFY(reverted);
+        QCOMPARE(reverted->words[0].text,source);
+        processing::BookSubscripts learned;
+        processing::refinePageSymbols(accepted,scan,{},&learned);
+        QVERIFY(learned.examples.isEmpty());
+
+        for (int failure=0;failure<7;++failure) {
+            auto copy=p;
+            auto refs=book;
+            auto prediction=output;
+            if (failure==0) copy.words[2].bounds=copy.words[1].bounds;
+            if (failure==1) copy.words[2].text=copy.words[2].originalText="Ui";
+            if (failure==2) copy.words[1].readingEngine=processing::inlineMathEngine;
+            if (failure==3) refs.examples[1].page++;
+            if (failure==4) refs.examples[1].mark.fill(Qt::black);
+            if (failure==5) prediction.replace("true","false");
+            if (failure==6) prediction.replace("0.6","0.85");
+            write(model,prediction);
+            QVERIFY(processing::suggestInlineMath(model,copy,scan,input,&refs,{}));
+            QCOMPARE(copy.words[0].text,source);
+            QCOMPARE(copy.words[0].alternative.text,"f(T_{i}).");
+        }
+        auto bound=p;
+        bound.words[1].layoutBlock=true;
+        bound.words[1].scripts.clear();
+        bound.words[1].text=bound.words[1].originalText="\\(T_{i}(i=1,2)\\)";
+        bound.words[2].text=bound.words[2].originalText="Ui";
+        write(model,output);
+        QVERIFY(processing::suggestInlineMath(model,bound,scan,input,&book,{}));
+        QCOMPARE(bound.words[0].text,accepted.words[0].text);
     }
 
     void neuralReaderChecksLongIndicesWithoutLosingPunctuation()

@@ -105,6 +105,38 @@ class DecoderTests(unittest.TestCase):
         self.assertIsNone(reader.script_case("V", "c", .51))
         self.assertEqual(reader.script_case("r", "O", .65), "o")
 
+    def test_missing_dot_requires_an_ambiguous_short_subscript(self):
+        labels = [reader.token("K"), reader.token("1", "sub")]
+        scores = np.zeros((2, len(reader.GLYPHS)))
+        scores[0, reader.GLYPHS.index("K")] = .98
+        scores[1, reader.GLYPHS.index("i")] = .4
+        layout = [1., .32, .48, .43]
+        pairs = {1: ((0, 1, layout), scores)}
+        self.assertTrue(reader.missing_dot(labels, pairs, .9))
+        self.assertFalse(reader.missing_dot(labels, pairs, .4))
+        self.assertFalse(reader.missing_dot([labels[0], reader.token("1", "sup")], pairs, .99))
+        self.assertFalse(reader.missing_dot([*labels, labels[1]], pairs, .99))
+        layout[2] = .72
+        self.assertFalse(reader.missing_dot(labels, pairs, .99))
+        layout[2] = .48
+        scores[1, reader.GLYPHS.index("1")] = .60
+        self.assertFalse(reader.missing_dot(labels, pairs, .99))
+
+    def test_retry_cannot_invent_a_missing_dot(self):
+        class FakeReader:
+            glyphs = True
+            pairs = False
+            read = reader.Reader.read
+
+            def _pass(self, pixels):
+                old = {"text": "B_{1}", "confidence": .68}
+                revised = {"text": "B_{i}", "confidence": .99, "stem": True}
+                return [{"math": .99, "readings": [old] if len(pixels) == 1 else [revised, old]}
+                        for _ in pixels]
+
+        result = FakeReader().read([np.zeros((1, 32, 128), np.float32)])
+        self.assertEqual(result[0]["readings"][0]["text"], "B_{1}")
+
     def test_pair_never_changes_script_position_or_multiple_indices(self):
         parts = [((2, 9, 15, 20), None), ((18, 1, 8, 12), None)]
         votes = np.zeros((2, len(reader.GLYPHS)))
@@ -275,6 +307,39 @@ class DecoderTests(unittest.TestCase):
             self.assertGreater(variant.max(), 0.)
             self.assertEqual(variant.shape, image.shape)
 
+    def test_touching_scripts_need_both_classifiers_to_confirm_the_original(self):
+        image = np.zeros((1, 32, 128), np.float32)
+        image[0, 3:25, 2:19] = 1.
+        image[0, 16:30, 21:30] = 1.
+        image[0, 19, 19:21] = .55
+        self.assertEqual(len(reader.separate_glyphs(image)), 1)
+        self.assertEqual(reader.touching_pair(image)[0], 1)
+        original = {"math": .99, "readings": [{"text": "B_{3}", "confidence": .68}]}
+        retry = {"math": .99, "readings": [{"text": "R_{3}", "confidence": .85}]}
+
+        class FakeSession:
+            def __init__(self, symbol):
+                self.symbol = symbol
+
+            def run(self, names, inputs):
+                def logits(text):
+                    scores = np.full((2, len(reader.GLYPHS)), -20.)
+                    for j, c in enumerate(text):
+                        scores[j, reader.GLYPHS.index(c)] = 0.
+                    return scores
+                return logits("B3"), logits(self.symbol+"3")[None]
+
+        check = reader.Reader.__new__(reader.Reader)
+        for symbol, expected in (("B", original), ("R", retry)):
+            check.session = FakeSession(symbol)
+            chosen = [retry]
+            check._verify_touching([image], [original], chosen)
+            self.assertEqual(chosen, [expected])
+        image[0, 19, 19:21] = 1.
+        self.assertIsNone(reader.touching_pair(image))
+        image[0, 19, 19:21] = 0.
+        self.assertIsNone(reader.touching_pair(image))
+
     def test_blank_or_orphan_is_not_math(self):
         self.assertEqual(reader.latex([reader.token("2", "sub")]), "")
         self.assertEqual(reader.decode(np.zeros((3, len(reader.GLYPHS)+1)), np.zeros((3, 3))), [])
@@ -377,6 +442,23 @@ class NetworkTests(unittest.TestCase):
         self.assertEqual(recovered["sup_exact"], 1)
         self.assertGreater(training.development_score([recovered]), training.development_score([missed]))
 
+    def test_deployed_stem_verifier_distinguishes_a_digit(self):
+        path = Path(__file__).resolve().parents[1]/"models"/"inline-book-paired.onnx"
+        paired = reader.Reader(path)
+        self.assertIsNotNone(paired.stems)
+        # A small hooked italic stem and a taller numeral with a serif.
+        stem = [".##..", "####.", "#..#.", "..##.", ".##.#", ".####", "..##."]
+        one = ["..##.", "####."] + ["..##."]*7 + ["#####"]
+
+        def image(rows):
+            return reader.fit_glyph(np.asarray([[255 if c == "#" else 0 for c in row]
+                                                for row in rows], dtype=np.uint8))
+
+        ink = np.stack([image(stem), image(one)])[:, None]
+        scores = reader.probabilities(paired.stems.run(["stem"], {"ink": ink})[0])
+        self.assertGreater(scores[0, 1], .75)
+        self.assertLess(scores[1, 1], .1)
+
     def test_legacy_projection_and_reader(self):
         net = training.InlineMath()
         old = net.state_dict()
@@ -389,6 +471,7 @@ class NetworkTests(unittest.TestCase):
             torch.testing.assert_close(migrated.state_dict()[key][:width], old[key])
         self.assertGreater(migrated.glyph.out_features, width)
         deployed = reader.Reader(Path(__file__).resolve().parents[1]/"models"/"inline-book.onnx")
+        self.assertIsNone(deployed.stems)
         self.assertEqual(len(deployed.read([np.zeros((1, 32, 128), dtype=np.float32)])), 1)
 
     def test_page_benchmark_keeps_indices_together_and_ignores_ambiguous_links(self):
