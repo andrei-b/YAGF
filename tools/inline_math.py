@@ -274,6 +274,93 @@ def script_case(body, candidate, ratio):
     return None
 
 
+def letter_baseline(char, top, height):
+    """Estimate the writing line from a tight ink box, allowing for tails."""
+    return top + height*(.70 if char in "gpqy" else 1.)
+
+
+def read_script_run(tokens, parts):
+    """Read several separated letters sharing one raised or lowered baseline."""
+    if not (3 <= len(parts) <= 8 and 2 <= len(tokens) <= len(parts)):
+        return None
+    role = (tokens[1]-1) % 3
+    if not role or (tokens[0]-1) % 3 or any((t-1) % 3 not in (0, role) for t in tokens[2:]):
+        return None
+    (x, y, w, h), base = parts[0]
+    body = GLYPHS[(tokens[0]-1)//3]
+    if h < 14 or not operand(body) or base[(tokens[0]-1)//3] < .8:
+        return None
+    ends, letters, scores = [], [], []
+    right = x+w
+    for (u, v, width, height), p in parts[1:]:
+        offset = (v+height/2-y-h/2)/h
+        if not (-.08*h <= u-right <= .38*h and .30*h <= height <= .82*h):
+            return None
+        if role == 1:
+            if offset < .22 or v+height < y+1.10*h:
+                return None
+        elif offset > -.20 or v+height > y+.72*h:
+            return None
+        right = u+width
+        c = GLYPHS[p.argmax()]
+        ends.append(letter_baseline(c, v, height))
+        score = float(p.max())
+        if not c.isalnum():
+            return None
+        if c.lower() in "cosuvwxz":
+            resolved = script_case(body, c, height/h)
+            if resolved:
+                score += float(p[GLYPHS.index(c.swapcase())])
+                c = resolved
+        # A slender stem in a lower-case word may be an l. Require
+        # independent visual support and several preceding letters.
+        if (c == "1" and score < .8 and p[GLYPHS.index("l")] >= .12 and
+                width < .4*height and len(letters) >= 3 and all(k.islower() for k in letters)):
+            c = "l"
+            score += float(p[GLYPHS.index(c)])
+        if score < .68:
+            return None
+        scores.append(score)
+        letters.append(c)
+    if max(ends)-min(ends) > .14*h or np.mean(scores) < .88:
+        return None
+    # Keep punctuation and operators when the sequence contains a full
+    # expression instead of a single base followed by a script.
+    if any(GLYPHS[(t-1)//3] in "=+-.,()[]/≤≥≠×" for t in tokens[1:]):
+        return None
+    result = [tokens[0]] + [token(c, ROLES[role]) for c in letters]
+    return {"text": latex(result), "confidence": min(float(base.max()), float(np.mean(scores)))}
+
+
+def prose_support(parts):
+    """Check if a size difference is explained by ordinary Latin letter shapes."""
+    if len(parts) != 2:
+        return 0.
+    (x, _, w, h), (u, _, _, height) = (box for box, _ in parts)
+    if abs(h-height) < .14*max(h, height) or not x+w-.08*h <= u <= x+w+.32*h:
+        return 0.
+    # Ascenders and descenders change the center of the ink. Estimate
+    # the common baseline and x-height before treating this as a script.
+    lines = []
+    support = 1.
+    for (_, top, _, size), p in parts:
+        c = GLYPHS[p.argmax()]
+        if not c.isascii() or not c.isalpha() or c == "j":
+            return 0.
+        confidence = float(p.max())
+        if c.lower() in "cosuvwxz":
+            confidence += float(p[GLYPHS.index(c.swapcase())])
+            c = c.lower()
+        support = min(support, confidence)
+        baseline = letter_baseline(c, top, size)
+        xheight = size*(.68 if c.isupper() or c in "bdfghiklpqy" else 1.)
+        lines.append((baseline, xheight))
+    (y1, a), (y2, b) = lines
+    if .82 <= a/b <= 1.22 and abs(y1-y2) <= .14*max(a,b):
+        return support
+    return 0.
+
+
 def check_pair(tokens, parts, pairs):
     """Revisit attached letters only. Return a reading and its limiting evidence."""
     if not pairs or len(tokens) != 2 or (tokens[0]-1) % 3:
@@ -297,6 +384,18 @@ def check_pair(tokens, parts, pairs):
         # Fitting letters independently into squares removes relative size.
         # Only use height if both classifiers agree on the shape.
         letter = GLYPHS[detail.argmax()]
+        if (not i and original.isupper() and original.lower() in "cosuvwxz" and
+                original.lower() == letter.lower() == candidate.lower() and
+                layout[2] >= .90 and scores[1, (tokens[1]-1)//3] >= .85):
+            # With a tall index as high as the base, the base itself is
+            # likely at x-height. A capital with a normal script is taller.
+            index_char = GLYPHS[(tokens[1]-1)//3]
+            lower = GLYPHS.index(original.lower())
+            if ((index_char.isupper() or index_char.isdigit() or index_char in "bdfhiklt") and
+                    detail[lower] >= .50 and p[lower]+p[old] >= .90):
+                result[0] = token(original.lower())
+                support = min(support, float(p[lower]+p[old]))
+                continue
         if i and candidate.lower() in "cosuvwxz" and letter.lower() == candidate.lower():
             body = GLYPHS[(result[0]-1)//3]
             resolved = script_case(body, candidate, layout[2])
@@ -342,6 +441,10 @@ def decode(glyphs, roles, parts=(), image=None, pair=None):
         return []
     selected = scores[peaks, tokens]
     confidence = float(np.exp(np.log(selected).mean()))
+    if pair is not None:
+        run = read_script_run(tokens, parts)
+        if run:
+            return [run]
     # Two baseline glyphs also benefit from an independent letter check.
     # Leave vertical placement to the pair analysis if it finds an offset.
     if len(parts) > 2 or (len(parts) == len(tokens) == 2 and
@@ -352,6 +455,14 @@ def decode(glyphs, roles, parts=(), image=None, pair=None):
         if corrected != tokens:
             return [{"text": latex(corrected), "confidence": confidence}]
     refined = refine_glyphs(tokens, peaks, g, parts)
+    if pair and len(parts) == 2 and len(refined) == 1 and (refined[0]-1) % 3 == 0:
+        # The sequence can miss a clearly detached mark at the edge.
+        role, ((_, _, layout), votes) = next(iter(pair.items()))
+        c = GLYPHS[votes[1].argmax()]
+        if (operand(GLYPHS[(refined[0]-1)//3]) and operand(c) and abs(layout[3]) >= .28 and layout[2] <= .82 and
+                votes[0, (refined[0]-1)//3] >= .92 and votes[1].max() >= .97):
+            return [{"text": latex([*refined, token(c, ROLES[role])]),
+                     "confidence": min(confidence, float(votes[1].max()))}]
     checked, support = check_pair(refined, parts, pair)
     if checked != refined:
         # Keep the pre-check reading available for independent book evidence.
@@ -498,9 +609,16 @@ class Reader:
             parts = [[(b, next(scores)) for b, _ in group] if len(group) >= 2 else [] for group in groups]
         else:
             parts = [()] * len(pixels)
-        return [{"math": float(p), "readings": decode(g, r, pieces, image, pairs)}
-                for g, r, p, pieces, image, pairs in zip(
-                    glyphs, roles, probabilities(context)[:, 1], parts, pixels, pair_scores, strict=True)]
+        results = []
+        for g, r, p, pieces, image, pairs in zip(
+                glyphs, roles, probabilities(context)[:, 1], parts, pixels, pair_scores, strict=True):
+            prose = prose_support(pieces) if self.pairs else 0.
+            if prose >= .80:
+                results.append({"math": min(float(p), 1.-prose), "readings": []})
+                continue
+            readings = decode(g, r, pieces, image, pairs if self.pairs else None)
+            results.append({"math": float(p), "readings": readings})
+        return results
 
 
 def main():

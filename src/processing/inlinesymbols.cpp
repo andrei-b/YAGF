@@ -11,14 +11,14 @@ using core::ScriptPosition;
 using core::OcrWord;
 
 InlineSymbol measureInlineSymbol(const QImage &gray, const OcrWord &word,
-                                 double height, double baseline, double midline)
+                                 double height, double baseline, double midline, bool allowLetterRuns)
 {
     const auto &text = word.text;
     const auto bounds = word.bounds;
     if (word.reviewed || word.layoutBlock || word.geometryInferred || text != word.originalText ||
         text.isEmpty() || text.size() > 8 || !text.front().isLetterOrNumber() ||
         height < 7 || height > 180 || bounds.width() > 6*height || bounds.height() > 3*height ||
-        (text.size() >= 3 && text[1].isLetter() && text[2].isLetter() && text.front().isLower())) return {};
+        (!allowLetterRuns && text.size() >= 3 && text[1].isLetter() && text[2].isLetter() && text.front().isLower())) return {};
 
     const int pad = qRound(.42*height);
     auto boxes = inkComponents(gray, bounds.adjusted(-pad/2,-pad,pad,pad/2));
@@ -35,6 +35,13 @@ InlineSymbol measureInlineSymbol(const QImage &gray, const OcrWord &word,
     }
     const QRect base = result.base;
     if (base.isEmpty()) return {};
+    // Word boxes ending in descenders can pull the estimated baseline
+    // below a tall initial letter. For a run, anchor the measurements to
+    // that letter after checking its position against the line.
+    if (allowLetterRuns && text.size()>=3 && !QStringLiteral("gjpqyQ").contains(text.front())) {
+        baseline=base.bottom()+1;
+        midline=base.y()+base.height()*.5;
+    }
     // Descenders (especially Q) extend below the baseline of the line.
     const double h = std::clamp(baseline-base.y(), .76*base.height(), double(base.height()));
     QVector<QRect> lowerRun;
@@ -128,7 +135,8 @@ int median(QVector<int> values)
 }
 }
 
-InlineSymbol measureLineSymbol(const QImage &gray, const QVector<OcrWord> &words, int index)
+InlineSymbol measureLineSymbol(const QImage &gray, const QVector<OcrWord> &words, int index,
+                               bool allowLetterRuns)
 {
     const auto &word = words[index];
     QVector<int> heights, bottoms, middles;
@@ -141,7 +149,7 @@ InlineSymbol measureLineSymbol(const QImage &gray, const QVector<OcrWord> &words
         middles.append(w.bounds.top()+w.bounds.bottom()+1);
     }
     if (heights.size()<2) return {};
-    return measureInlineSymbol(gray,word,median(heights),median(bottoms),median(middles)/2.);
+    return measureInlineSymbol(gray,word,median(heights),median(bottoms),median(middles)/2.,allowLetterRuns);
 }
 
 namespace {

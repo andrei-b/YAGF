@@ -203,7 +203,7 @@ Observed errors on the original benchmark and Knots informed development. Those 
 
 The new classifier sees the base and index together. A shared convolutional encoder reads both 24 × 24 ink images. The additional inputs are the widths of both letters, the script height and the signed vertical distance between their centers, all relative to base height. The vertical distance is measured from the middle of the base. This retains information lost when letters are scaled to the same size, especially for similar shapes such as c and C.
 
-The classifier only revisits the letters of an existing two-token reading with a matching script position. It skips competing components at the same script height. A change of alphabet needs extra evidence when both earlier readings agree on the alphabet. The original sequence model still determines whether the crop contains mathematics. Older ONNX files continue to use their existing decoders.
+The classifier only revisits the letters of an existing two-token reading with a matching script position. It skips competing components at the same script height. A change of alphabet needs extra evidence when both earlier readings agree on the alphabet. The sequence model supplies the initial math score. Older ONNX files continue to use their existing decoders.
 
 ### Training the additional classifier
 
@@ -249,3 +249,35 @@ A separate check used 96 linked pairs and 66 prose controls from JMS 1975, pages
 On GTDB lines, the same comparison of original and recovered crops changed the paired reader's score from 355 to 356 of 379 original pairs and from 530 to 548 of 654 additional pairs. Among the latter, 42 improved and 24 regressed. The math threshold rejected more prose, leaving 10 of 410 and 47 of 744 false positives respectively.
 
 Replaying the full review workflow on Knots scans 79 and 99–113 yielded the same 19 neural suggestions as the previous hybrid run. No changes were applied to the source text. The existing equation recognition warnings on scans 108 and 112 remained. Improved recognition of isolated pairs has yet to produce additional suggestions on this replay.
+
+## Reading longer indices and checking ordinary text
+
+The updated decoder uses the same 11.79 MB paired model. It checks whether the letters after a base share a raised or lowered baseline, allowing for the tails of letters such as p. A missing mark can be restored when the joint classifier strongly confirms both letters and their layout. The relative heights of the base and index help distinguish lowercase x from capital X. For ordinary letter pairs, the decoder can lower the math score when both glyphs have compatible x-heights and baselines.
+
+On math pages, YAGF also checks the layout of short words that passed spelling. A new review suggestion for such a word requires evidence of a separate script run, agreement on its position and a reading covering the run. The review queue keeps a detached sentence period or comma. YAGF rejects missing bases such as a script immediately after an opening parenthesis.
+
+### Testing on additional text
+
+The comparison uses the decoder at commit `4788dbc` and the revised decoder with identical weights. Each sample consists of a labeled base and **all** its contiguous alphanumeric indices at one height. A correct reading must match the complete expression with math score at least 0.8. The prose controls are pairs from runs of four nearby lowercase letters on a common line. They are proxies for prose. They are not individually reviewed.
+
+| Sample | Earlier exact | Revised exact | Earlier prose false positives | Revised prose false positives |
+| --- | ---: | ---: | ---: | ---: |
+| Bergweiler, 20 registered GTDB-2 pages | 244 / 249 | 248 / 249 | 25 / 566 | 14 / 566 |
+| Adam and Attention, eight development pages | 146 / 165 | 158 / 165 | 13 / 218 | 3 / 218 |
+| Diffusion, four pages | 47 / 83 | 77 / 83 | 6 / 128 | 5 / 128 |
+| Later pages of the three PDFs | 138 / 188 (73.4%) | 172 / 188 (91.5%) | 17 / 359 | 6 / 359 |
+
+The first three rows informed development. On the last row, the rules were fixed before scoring. The later pages come from the same papers. Of 39 pages processed, 17 supplied eligible samples. Single subscripts improved from 120 to 148 of 153, multi-character runs from 2 to 8 of 16, and single superscripts stayed at 16 of 19. Page text, font sizes and vertical origins supplied the PDF references, which can miss overlapping scripts or attach an index to the wrong letter. Repeated notation contributes heavily to these results.
+
+On the existing fixed crops the exact totals stayed at 437 of 476, 530 of 654 and 142 of 148 for Knots. Prose false positives fell from 15 to 12 of 410 and from 61 to 56 of 744. The Knots replay again gave the same 19 review suggestions. A separate local experiment used real Tesseract word boxes on the eight development pages, with the other formula provider returning plain text to isolate the neural review step. It added four correct suggestions for `d_{model}` and removed two malformed suggestions. The crop scores do not measure whole-page detection.
+
+### Reproducing the page checks
+
+Use the page manifest from `prepare_inline_script_holdout.py` and the source directory with `adam.pdf`, `attention.pdf` and `diffusion.pdf`. The second command renders later pages at 300 dpi in a temporary directory using Poppler and reads their character positions with MuPDF. Both commands use the training environment. For the earlier comparison run the same benchmark with the earlier `inline_math.py` in a separate checkout.
+
+```sh
+python tools/benchmark_inline_pages.py models/inline-book-paired.onnx \
+  --manifest /path/to/inline-script-recovery/fresh-candidates.json
+python tools/benchmark_inline_pages.py models/inline-book-paired.onnx \
+  --more-pdfs /path/to/inline-script-recovery/sources
+```

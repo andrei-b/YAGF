@@ -245,16 +245,32 @@ std::expected<QStringList, OcrError> collectSpellingFormulaReadings(
                     shape.intersects(r.bounds)) return true;
             return false;
         };
-        const auto add=[&](const QVector<int> &indices, const QRect &box) {
+        const auto add=[&](const QVector<int> &indices, QRect box, bool requireRun=false) {
             if (box.isEmpty() || box.height()>180 || box.width()>10*box.height() ||
                 !image.rect().contains(box) || excluded(box)) return;
             for (int j : indices) {
                 const auto &w=page.words[j];
                 if (w.layoutBlock || w.reviewed || w.geometryInferred || w.text!=w.originalText ||
-                    w.readingEngine=="rapid-latex-ocr" || w.text.isEmpty() || longWord.match(w.text).hasMatch() ||
+                    w.readingEngine=="rapid-latex-ocr" || w.text.isEmpty() ||
                     !w.alternative.text.isEmpty() || !w.latexText.isEmpty() || !core::mathTextSpans(w.text).isEmpty()) return;
+                requireRun |= longWord.match(w.text).hasMatch();
             }
             if (gray.isNull()) gray=image.convertToFormat(QImage::Format_Grayscale8);
+            InlineSymbol measured;
+            if (requireRun) {
+                // A multi-letter index can pass the dictionary check. Require
+                // the ink to show a separate raised or lowered run, including
+                // the last letter if OCR mistook it for punctuation.
+                if (!mathPage || indices.size()!=1) return;
+                const int i=indices.first();
+                const auto &w=page.words[i];
+                static const QRegularExpression letters(R"(^\p{L}{2,8}[)!.,]?$)");
+                if (!w.inlineScripts().empty() || !letters.match(w.text).hasMatch()) return;
+                measured=measureLineSymbol(gray,page.words,i,true);
+                if (!measured.stackedLower.isEmpty() || measured.run.isEmpty() ||
+                    measured.run.size()!=w.text.size()-1-measured.suffix.size()) return;
+                if (!measured.suffix.isEmpty()) box.setRight(measured.run.last().right());
+            }
             auto shape=completeInlineStrokes(gray,box);
             const auto extra=shape-box;
             if (!extra.isEmpty()) {
@@ -268,7 +284,7 @@ std::expected<QStringList, OcrError> collectSpellingFormulaReadings(
                     }
                 }
             }
-            crops.append({indices,shape,shape.boundingRect()==box ? QRect{} : box});
+            crops.append({indices,shape,shape.boundingRect()==box ? QRect{} : box,measured});
         };
         // Reuse spelling groups, including whole assignments, then check
         // identifiers that the spell checker deliberately skipped.
@@ -289,6 +305,8 @@ std::expected<QStringList, OcrError> collectSpellingFormulaReadings(
             if (existingReadings.contains(i)) continue;
             if (mixedMathToken(w) || (mathPage && w.inlineScripts().empty() && compact.match(w.text).hasMatch()))
                 add({i},w.bounds);
+            else if (mathPage && w.text.size()>=2 && w.text.size()<=8)
+                add({i},w.bounds,true);
         }
         if (!crops.isEmpty()) {
             if (progress) progress(QStringLiteral("Checking short inline formulas"),0,crops.size());

@@ -145,6 +145,72 @@ class DecoderTests(unittest.TestCase):
         detail[reader.GLYPHS.index("ν")] = .20
         self.assertEqual(reader.check_pair(tokens, parts, pairs)[0][0], reader.token("ν"))
 
+    @staticmethod
+    def glyph(char, score=1.):
+        votes = np.zeros(len(reader.GLYPHS))
+        votes[reader.GLYPHS.index(char)] = score
+        return votes
+
+    def test_multi_letter_script_requires_consistent_baseline_and_role(self):
+        for role, y, expected in (("sub", 22, "a_{mn}"), ("sup", 1, "a^{mn}")):
+            tokens = [reader.token("a"), reader.token("m", role)]
+            parts = [((2, 8, 15, 20), self.glyph("a")), ((18, y, 13, 10), self.glyph("m")),
+                     ((33, y, 8, 10), self.glyph("n"))]
+            self.assertEqual(reader.read_script_run(tokens, parts)["text"], expected)
+            self.assertIsNone(reader.read_script_run(tokens + [reader.token("+")], parts))
+            self.assertIsNone(reader.read_script_run(tokens, parts[:-1] + [((33, y, 8, 10), self.glyph("n", .4))]))
+            # A second baseline letter must not be pulled into the script.
+            parts[-1] = ((33, 8, 15, 20), self.glyph("n"))
+            self.assertIsNone(reader.read_script_run(tokens, parts))
+
+    def test_script_stem_needs_evidence_for_letter_instead_of_one(self):
+        parts = [((2, 2, 15, 24), self.glyph("T"))]
+        for x, c in enumerate("real"):
+            parts.append(((18+9*x, 19, 8, 11), self.glyph(c)))
+        tokens = [reader.token("T"), reader.token("r", "sub")]
+        stem = self.glyph("1", .65) + self.glyph("l", .28)
+        parts[-1] = ((45, 14, 5, 16), stem)
+        self.assertEqual(reader.read_script_run(tokens, parts)["text"], "T_{real}")
+        parts[-1] = ((45, 14, 5, 16), self.glyph("1", .99))
+        self.assertEqual(reader.read_script_run(tokens, parts)["text"], "T_{rea1}")
+
+    def test_descenders_and_ascenders_do_not_create_scripts(self):
+        q = ((2, 2, 18, 28), self.glyph("q"))
+        d = ((2, 2, 18, 28), self.glyph("d"))
+        for base, y in ((q, 2), (d, 11)):
+            self.assertGreater(reader.prose_support([base, ((22, y, 15, 19), self.glyph("u"))]), .8)
+            self.assertFalse(reader.prose_support([base, ((22, y+5, 15, 19), self.glyph("u"))]))
+        self.assertFalse(reader.prose_support([d, ((22, 11, 12, 19), self.glyph("2"))]))
+        self.assertFalse(reader.prose_support([d, ((22, 2, 16, 28), self.glyph("l"))]))
+
+    def test_lost_script_requires_independent_confirmation_of_base_and_mark(self):
+        glyphs = np.full((1, len(reader.GLYPHS)+1), -20.)
+        glyphs[0, reader.GLYPHS.index("L")+1] = 0
+        roles = np.array([[0., -20., -20.]])
+        parts = [((2, 2, 18, 20), self.glyph("L")), ((21, 18, 9, 10), self.glyph("r", .55))]
+        def decode(letter, confidence):
+            votes = np.stack([self.glyph(letter), self.glyph("z", confidence)])
+            pairs = {role: (c, votes) for role, c in reader.script_candidates(parts)}
+            return reader.decode(glyphs, roles, parts, pair=pairs)[0]["text"]
+        self.assertEqual(decode("L", .99), "L_{z}")
+        self.assertEqual(decode("T", .99), "L")
+        self.assertEqual(decode("L", .89), "L")
+
+    def test_script_baseline_accounts_for_tails(self):
+        parts = [((2, 2, 16, 28), self.glyph("f")), ((20, 3, 13, 10), self.glyph("n")),
+                 ((34, 3, 12, 14), self.glyph("p"))]
+        tokens = [reader.token("f"), reader.token("n", "sup")]
+        self.assertEqual(reader.read_script_run(tokens, parts)["text"], "f^{np}")
+
+    def test_tall_index_can_resolve_case_only_with_shape_support(self):
+        tokens = [reader.token("X"), reader.token("2", "sub")]
+        base = self.glyph("X", .4) + self.glyph("x", .6)
+        pair = np.stack([self.glyph("X", .6)+self.glyph("x", .4), self.glyph("2")])
+        for h, expected in ((20, "x_{2}"), (13, "X_{2}")):
+            parts = [((2, 2, 22, 20), base), ((25, 10, 10, h), self.glyph("2"))]
+            pairs = {role: (c, pair) for role, c in reader.script_candidates(parts)}
+            self.assertEqual(reader.latex(reader.check_pair(tokens, parts, pairs)[0]), expected)
+
     def test_partial_derivative_has_independent_ink_support(self):
         glyphs = np.full((2, len(reader.GLYPHS)+1), -20.)
         roles = np.full((2, 3), -20.)
@@ -324,6 +390,19 @@ class NetworkTests(unittest.TestCase):
         self.assertGreater(migrated.glyph.out_features, width)
         deployed = reader.Reader(Path(__file__).resolve().parents[1]/"models"/"inline-book.onnx")
         self.assertEqual(len(deployed.read([np.zeros((1, 32, 128), dtype=np.float32)])), 1)
+
+    def test_page_benchmark_keeps_indices_together_and_ignores_ambiguous_links(self):
+        from benchmark_inline_pages import samples
+        refs = [{"text": "a", "role": "base", "box": [0, 0, 10, 20]},
+                {"text": "p", "role": "sub", "parent": 0, "box": [11, 12, 18, 28]},
+                {"text": "q", "role": "sub", "parent": 0, "box": [19, 11, 26, 27]}]
+        [(kind, labels, box)] = list(samples(refs))
+        self.assertEqual((kind, reader.latex(labels), box), ("multi", "a_{pq}", (0, 0, 26, 28)))
+        refs[-1]["role"] = "sup"
+        self.assertFalse(list(samples(refs)))
+        controls = [{"text": c, "role": "base", "box": [10*i, 0, 10*i+9, 20]}
+                    for i, c in enumerate("word")]
+        self.assertEqual(list(samples(controls)), [("prose", [], (0, 0, 19, 20))])
 
     def test_paired_scores_count_abstentions_and_regressions(self):
         labels = [reader.token("x"), reader.token("i", "sub")]

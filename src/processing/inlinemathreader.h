@@ -1,6 +1,7 @@
 #pragma once
 
 #include "iocrengine.h"
+#include "inlinesymbols.h"
 #include <QRegion>
 
 namespace yagf::processing {
@@ -11,6 +12,7 @@ struct InlineMathCrop {
     QVector<int> words;
     QRegion shape;
     QRect originalBox{}; // Available when connected ink extended the crop.
+    InlineSymbol measured{}; // Required evidence for a word admitted on layout alone.
 };
 
 // The pilot only proposes alternatives. Never feed unreviewed output back

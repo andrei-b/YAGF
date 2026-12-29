@@ -32,6 +32,8 @@ Reading selectReading(const QJsonObject &output, const QRect &box, const QImage 
     static const QRegularExpression notation(
         R"(^(?:[a-zA-Z0-9()+.,=/\[\] -]|\\[a-zA-Z]+|[_^]\{(?:[a-zA-Z0-9+ -]|\\[a-zA-Z]+)+\})+$)");
     static const QRegularExpression structure(R"([_^=+*/]|\\[a-zA-Z]+)");
+    // A script cannot be attached to a missing operand, as in (_{t}).
+    static const QRegularExpression orphan(R"((?:^|[\(\[=,+./-])[_^])");
     const auto hypotheses = output["readings"].toArray();
     Reading best;
     for (int i=0; i<hypotheses.size() && i<3; ++i) {
@@ -39,7 +41,7 @@ Reading selectReading(const QJsonObject &output, const QRect &box, const QImage 
         const auto text = result["text"].toString();
         const double confidence = result["confidence"].toDouble();
         if (text.isEmpty() || text.size()>160 || confidence<.55 || confidence>1 ||
-            !notation.match(text).hasMatch() || !text.contains(structure) ||
+            !notation.match(text).hasMatch() || !text.contains(structure) || text.contains(orphan) ||
             text.count('(')!=text.count(')') || text.count('[')!=text.count(']')) continue;
         core::OcrWord word;
         word.page=anchor.page;
@@ -139,8 +141,18 @@ std::expected<void,OcrError> suggestInlineMath(const QString &model, core::OcrPa
                 (before.support==best.support && before.confidence>best.confidence))
                 best=before;
         }
-        const auto &text=best.text;
+        auto text=best.text;
         if (text.isEmpty()) continue;
+        if (!crop.measured.run.isEmpty()) {
+            SymbolCrop candidate;
+            candidate.words=crop.words;
+            candidate.symbol=crop.measured;
+            core::OcrWord reading;
+            reading.text=text;
+            reading.confidence=100*best.confidence;
+            if (!preferSymbolReading(candidate,page,reading)) continue;
+            text+=crop.measured.suffix;
+        }
         QStringList tokens;
         for (int j : crop.words) tokens.append(page.words[j].text);
         if (text==tokens.join(' ') || text==tokens.join("")) continue;

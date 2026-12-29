@@ -426,6 +426,55 @@ private slots:
         QVERIFY(p.words[0].alternative.text.isEmpty());
     }
 
+    void neuralReaderChecksLongIndicesWithoutLosingPunctuation()
+    {
+        const auto oldModel=qgetenv("YAGF_INLINE_MATH_MODEL");
+        const auto oldPython=qgetenv("YAGF_INLINE_MATH_PYTHON");
+        const auto restore=qScopeGuard([&]{
+            if (oldModel.isNull()) qunsetenv("YAGF_INLINE_MATH_MODEL");
+            else qputenv("YAGF_INLINE_MATH_MODEL",oldModel);
+            if (oldPython.isNull()) qunsetenv("YAGF_INLINE_MATH_PYTHON");
+            else qputenv("YAGF_INLINE_MATH_PYTHON",oldPython);
+        });
+        const auto model=temporary.filePath("run.json");
+        const auto runner=temporary.filePath("run-python");
+        write(runner,"#!/usr/bin/python3\nimport sys\nassert len(sys.argv)==4\nprint(open(sys.argv[2]).read())\n");
+        QVERIFY(QFile::setPermissions(runner,QFileDevice::ReadOwner|QFileDevice::ExeOwner));
+        qputenv("YAGF_INLINE_MATH_PYTHON",QFile::encodeName(runner));
+        qputenv("YAGF_INLINE_MATH_MODEL",QFile::encodeName(model));
+        response("plain");
+
+        // Both words pass the dictionary check. Only the first has a
+        // lowered run, followed by a separate sentence period.
+        auto p=page({word("Hello",10),word("world.",75),word("world",160),word("Hello",240)},"eng");
+        for (auto &w : p.words) w.bounds.setHeight(20);
+        p.words[1].bounds={75,10,57,24};
+        p.words[2].bounds.setWidth(50);
+        auto scan=image(p);
+        p.imageRegions={{"mix",scan.rect(),{},false,"mixed"}};
+        QPainter ink(&scan);
+        for (int x : {75,160}) {
+            ink.fillRect(x,10,57,24,Qt::white);
+            ink.fillRect(x,10,13,20,Qt::black);
+            for (int k=0;k<4;++k)
+                ink.fillRect(x+16+9*k,x==75 ? 24 : 20,6,10,Qt::black);
+        }
+        ink.fillRect(129,27,3,3,Qt::black);
+        ink.end();
+        const auto check=[&](QByteArray text, QString expected) {
+            auto copy=p;
+            write(model,"[{\"math\":0.97,\"readings\":[{\"text\":\""+text+"\",\"confidence\":0.95}]}]");
+            const auto result=processing::collectSpellingFormulaReadings(copy,scan,{},{},nullptr,{});
+            QVERIFY(result && result->isEmpty());
+            QCOMPARE(copy.words[1].text,"world.");
+            QCOMPARE(copy.words[1].alternative.text,expected);
+            QVERIFY(copy.words[2].alternative.text.isEmpty());
+        };
+        check("w_{orld}","w_{orld}.");
+        check("w_{o}","");
+        check("w^{orld}","");
+    }
+
     void neuralReaderChecksTheBaseOfAPowerAgainstBookInk()
     {
         const auto oldPython=qgetenv("YAGF_INLINE_MATH_PYTHON");
@@ -509,6 +558,9 @@ private slots:
         };
         compare(.82,.97,"K^{m}");
         compare(.98,.88,"K^{n}");
+        write(model,R"json([{"math":0.99,"readings":[{"text":"(_{n})","confidence":0.97}]}])json");
+        run(nullptr);
+        QVERIFY(p.words[0].alternative.text.isEmpty());
     }
 
     void shortAssignmentsBypassDictionaryIdentifierExclusions()
