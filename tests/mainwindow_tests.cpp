@@ -1892,7 +1892,9 @@ int main(int argc, char **argv)
     assert(selectWords->isCheckable() && !selectWords->isChecked());
     assert(regionWindow.findChild<QMenu *>("pageToolsMenu")->actions().contains(selectWords));
     auto *selectWordsButton = qobject_cast<QToolButton *>(imageTools->widgetForAction(selectWords));
-    assert(selectWordsButton);
+    assert(selectWordsButton && selectWordsButton->toolButtonStyle() == Qt::ToolButtonIconOnly);
+    assert(!selectWordsButton->icon().pixmap(imageTools->iconSize()).isNull());
+    assert(selectWordsButton->toolTip().contains(selectWords->text()));
     selectWordsButton->click();
     assert(selectWords->isChecked());
     {

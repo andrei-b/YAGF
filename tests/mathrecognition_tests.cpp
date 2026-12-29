@@ -10,6 +10,7 @@
 #include "wordeditor.h"
 
 #include <QFile>
+#include <QPainter>
 #include <QProcess>
 #include <QScopeGuard>
 #include <QStandardPaths>
@@ -126,6 +127,47 @@ private slots:
         QCOMPARE(word.text, QString("x_{i}"));
         QCOMPARE(word.readingEngine, QString("unimernet"));
         QCOMPARE(page->recognitionEvidence.front().provenance.model, QString("UniMERNet"));
+    }
+
+    void fastImrReadsSingleLineCrops()
+    {
+        if (processing::MathOcrEngine::fastImrPythonPath().isEmpty()) QSKIP("Requires FastIMR 0.2");
+        processing::MathOcrEngine engine(processing::MathOcrEngine::Backend::FastIMR);
+        QImage strip(scans[0].width(), scans[0].height()*6, QImage::Format_RGB32);
+        strip.fill(Qt::white);
+        QPainter painter(&strip);
+        QList<QRect> boxes;
+        for (int i=0; i<6; ++i) {
+            boxes.append(QRect(0, i*scans[0].height(), scans[0].width(), scans[0].height()));
+            if (i<5) painter.drawImage(boxes.last().topLeft(), scans[i]);
+        }
+        painter.end();
+        QStringList warnings;
+        const auto page=processing::recognizeFormulaBoxes(&engine,strip,{}, {},boxes,&warnings);
+        QVERIFY2(page, qPrintable(page ? QString() : page.error().message));
+        QCOMPARE(page->words.size(),5);
+        QCOMPARE(warnings.size(),1);
+        QCOMPARE(page->engineId,"fastimr");
+        QCOMPARE(page->recognitionEvidence.size(),1);
+        QCOMPARE(page->recognitionEvidence.first().provenance.model,"FastIMR 0.2 (line)");
+        for (int i=0; i<5; ++i) {
+            const auto &word=page->words[i];
+            QCOMPARE(word.bounds,boxes[i]);
+            QCOMPARE(word.text,QString(references[i]).remove(' '));
+            QCOMPARE(word.readingEngine,"fastimr");
+            QVERIFY(word.geometryInferred && word.confidence>=80 && word.confidence<=100);
+        }
+        auto single=engine.recognizeResult(scans[3],{}, {});
+        QVERIFY(single);
+        QCOMPARE(single->formulas.size(),1);
+        QCOMPARE(single->formulas.first().latex,"x^{2}+1=10");
+        const core::ImageRegion region{"line",scans[4].rect(),{},false,"math"};
+        auto block=processing::recognizeSmartBlocks(scans[4],{}, {region},false,{},false,
+                                                    nullptr,nullptr,nullptr,&engine,false,true);
+        QVERIFY2(block,qPrintable(block ? QString() : block.error().message));
+        QCOMPARE(block->words.size(),1);
+        QCOMPARE(block->words.first().readingEngine,"fastimr");
+        QCOMPARE(block->words.first().text,"a_{1}+a_{2}=7");
     }
 
     void localOcr_data()

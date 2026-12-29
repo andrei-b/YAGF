@@ -58,6 +58,7 @@ approve corrections before exporting your document.
 | **Surya** | Text, mathematics, ordered layout blocks, and tables | Optional OCR service |
 | **Kraken** | Text OCR with a selected recognition model | Optional OCR service |
 | **Rapid LaTeX OCR** | Formula images to LaTeX | Optional local Python runtime |
+| **FastIMR 0.2** | Single-line printed equations to LaTeX | Optional local CPU reader |
 | **PP-FormulaNet_plus-L** | Dedicated formula recognition | Optional formula-only worker |
 | **PP-DocLayoutV3** | AI page-region detection | Optional layout worker |
 | **Adapted native OCR profiles** | Tesseract, Kraken, and configured PaddleOCR training/inference profiles | Native training worker |
@@ -137,6 +138,25 @@ Formula previews use `pdflatex` and `pdftoppm`. LaTeX source editing and export
 remain available without a TeX installation. Scanning uses `sane-utils` and,
 for AirScan discovery, `sane-airscan`; DjVu uses `djvulibre-bin`; PDF/A uses
 `ocrmypdf`. Spelling checks use Enchant 2 and installed dictionaries.
+
+### FastIMR for single-line equations
+
+Install the [FastIMR](https://github.com/andrei-b/fastimr) 0.2 wheel in the
+local math OCR environment. From the directory containing the wheel, run
+
+```sh
+"$HOME/.local/share/yagf2/math-ocr/venv/bin/python" -m pip install ./fastimr-0.2.0-py3-none-any.whl
+```
+
+For a separate environment, set `YAGF_FASTIMR_PYTHON` to the absolute path
+of its Python executable before launching YAGF. In **Tools → Recognition settings…**
+choose **FastIMR 0.2 (single-line equations)** under **Formula recognition**
+and save. The text engine and the default formula selection on other installations
+stay unchanged.
+
+Use one **Math** block per printed equation. FastIMR runs locally on the CPU.
+Review the result against the image. For stacked fractions, roots or multiple
+rows, switch back to a general formula model.
 
 ## First document
 

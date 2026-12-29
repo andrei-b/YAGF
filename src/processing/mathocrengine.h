@@ -6,10 +6,14 @@ namespace yagf::processing {
 
 class MathOcrEngine final : public IOcrEngine {
 public:
-    QString id() const override { return QStringLiteral("rapid-latex-ocr"); }
+    enum class Backend { Default, FastIMR };
+    explicit MathOcrEngine(Backend backend = Backend::Default) : fastImr(backend == Backend::FastIMR) {}
+    QString id() const override { return fastImr ? QStringLiteral("fastimr") : QStringLiteral("rapid-latex-ocr"); }
+    QString modelIdentifier() const override;
     EngineCapabilities capabilities() const override
-    { return {.supportsRegions = true, .supportsLayout = true, .supportsFormulas = true}; }
+    { return {.supportsRegions = true, .supportsConfidence = fastImr, .supportsLayout = !fastImr, .supportsFormulas = true}; }
     static QString pythonPath();
+    static QString fastImrPythonPath();
     static bool useUniMERNet();
     QJsonObject lastStructuredOutput() const override { return structuredOutput; }
     // With warnings, individual failed crops are omitted so the caller can
@@ -20,6 +24,7 @@ public:
     std::expected<RecognitionResult, OcrError> recognizeResult(
         const QImage &image, const OcrOptions &options, std::stop_token stop) override;
 private:
+    bool fastImr;
     QJsonObject structuredOutput;
 };
 
@@ -27,7 +32,7 @@ private:
 // prefer page text OCR for prose inside the corresponding child crop.
 QString formulaRowLatex(const core::RecognitionResult &row, const QVector<core::OcrWord> &pageWords = {});
 
-// Uses the selected remote recognizer, or batches through the local model when null.
+// Batch local crops together. A null provider uses the default local model.
 std::expected<core::OcrPage, OcrError> recognizeFormulaBoxes(
     IOcrEngine *provider, const QImage &image, const OcrOptions &options, std::stop_token stop,
     const QList<QRect> &boxes, QStringList *warnings = nullptr, int timeBudgetMs = 30000);

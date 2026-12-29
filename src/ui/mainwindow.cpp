@@ -231,6 +231,33 @@ QIcon removeBlockIcon()
                            QApplication::style()->standardIcon(QStyle::SP_TrashIcon));
 }
 
+QIcon selectWordsIcon()
+{
+    QIcon icon;
+    for (int size : {16, 20, 24, 32, 40, 48, 64}) {
+        QPixmap pixmap(size, size);
+        pixmap.fill(Qt::transparent);
+        QPainter painter(&pixmap);
+        painter.setRenderHint(QPainter::Antialiasing);
+        painter.scale(size / 20., size / 20.);
+        // A highlighted letter beside the I-beam used in word selection mode.
+        painter.setPen(Qt::NoPen);
+        painter.setBrush(QColor("#216ec1"));
+        painter.drawRoundedRect(QRectF(0, 3, 14, 14), 2, 2);
+        painter.setPen(QPen(Qt::white, 1.8, Qt::SolidLine, Qt::RoundCap));
+        painter.drawLine(QPointF(3.5, 14), QPointF(7, 6));
+        painter.drawLine(QPointF(7, 6), QPointF(10.5, 14));
+        painter.drawLine(QPointF(5, 11), QPointF(9, 11));
+        painter.setPen(QPen(QColor("#334962"), 2, Qt::SolidLine, Qt::RoundCap));
+        painter.drawLine(17, 2, 17, 18);
+        painter.drawLine(15, 2, 19, 2);
+        painter.drawLine(15, 18, 19, 18);
+        painter.end();
+        icon.addPixmap(pixmap);
+    }
+    return icon;
+}
+
 QIcon toolbarPinIcon()
 {
     QPixmap pixmap(24, 24);
@@ -409,12 +436,11 @@ PageView::PageView(QWidget *parent) : QGraphicsView(parent), rubberBand(new QRub
     qobject_cast<QToolButton *>(imageToolbar->widgetForAction(fit))->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
     auto *in = imageToolbar->addAction(QIcon(":/legacy/larger.png"), tr("Zoom in"), this, [this] { zoomBy(1.25); });
     in->setObjectName("zoomInAction");
-    selectWordsAction = imageToolbar->addAction(tr("Select words"));
+    selectWordsAction = imageToolbar->addAction(selectWordsIcon(), tr("Select words"));
     selectWordsAction->setObjectName("selectWordsAction");
     selectWordsAction->setCheckable(true);
     selectWordsAction->setChecked(QSettings("YAGF", "YAGF Revival").value("view/selectWords", false).toBool());
-    selectWordsAction->setToolTip(tr("Click a recognized word or drag around several words. Turn off to draw or edit blocks."));
-    qobject_cast<QToolButton *>(imageToolbar->widgetForAction(selectWordsAction))->setToolButtonStyle(Qt::ToolButtonTextOnly);
+    selectWordsAction->setToolTip(tr("Select words\nClick a recognized word or drag around several words. Turn off to draw or edit blocks."));
     viewport()->setCursor(selectWordsAction->isChecked() ? Qt::IBeamCursor : Qt::CrossCursor);
     connect(selectWordsAction, &QAction::toggled, this, [this](bool enabled) {
         QSettings("YAGF", "YAGF Revival").setValue("view/selectWords", enabled);

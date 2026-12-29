@@ -539,13 +539,43 @@ private slots:
         VisionServer server;auto remote=server.service();remote.token="session-only";
         processing::OcrService primary;primary.provider="tesseract";primary.label="Local text";
         ui::OcrServicesDialog dialog({remote},primary,nullptr,remote);
-        auto *selector=dialog.findChild<QComboBox *>("formulaOcrEngine");QVERIFY(selector);QCOMPARE(selector->count(),2);
+        auto *selector=dialog.findChild<QComboBox *>("formulaOcrEngine");QVERIFY(selector);QCOMPARE(selector->count(),3);
         QCOMPARE(dialog.formulaService().key(),remote.key());QCOMPARE(dialog.formulaService().token,"session-only");QVERIFY(!dialog.primaryService());
         QVERIFY(std::ranges::none_of(dialog.services(),[](const auto &s){return s.enabled;}));
         selector->setCurrentIndex(0);QCOMPARE(dialog.formulaService().provider,"rapid-latex-ocr");
         QVERIFY(!QJsonDocument(processing::ocrServicesJson({remote})).toJson().contains("session-only"));
         processing::DocumentProcessor processor;QVERIFY(processor.setFormulaOcrService(remote));QCOMPARE(processor.engineId(),"tesseract");
         QCOMPARE(processor.formulaOcrService().key(),remote.key());QVERIFY(!processor.setFormulaOcrService(primary));
+    }
+    void fastImrIsAnOptInLocalFormulaReader() {
+        processing::OcrService primary; primary.provider="tesseract"; primary.label="Local text";
+        ui::OcrServicesDialog dialog({},primary);
+        auto *selector=dialog.findChild<QComboBox *>("formulaOcrEngine");
+        auto *text=dialog.findChild<QComboBox *>("textOcrEngine");
+        QVERIFY(selector && text);
+        QCOMPARE(dialog.formulaService().provider,"rapid-latex-ocr");
+        const auto local=processing::fastImrService();
+        const int row=selector->findData(local.key());
+        QVERIFY(row>0 && selector->itemText(row).contains("FastIMR"));
+        QCOMPARE(text->findData(local.key()),-1);
+        selector->setCurrentIndex(row);
+        const auto chosen=dialog.formulaService();
+        QCOMPARE(chosen.provider,"fastimr");
+        QVERIFY(chosen.supportsFormulas() && !chosen.supportsText());
+        QVERIFY(processing::localOcrProvider(chosen.provider));
+        QVERIFY(processing::ocrDiscoveryTargets({}, {chosen}).isEmpty());
+        const auto saved=processing::readOcrServices(processing::ocrServicesJson({chosen}));
+        QCOMPARE(saved.size(),1);
+        ui::OcrServicesDialog reopened({},primary,nullptr,saved.first());
+        QCOMPARE(reopened.formulaService().key(),local.key());
+        auto engine=processing::makeOcrServiceEngine(saved.first());
+        QVERIFY(engine);
+        QCOMPARE((*engine)->id(),"fastimr");
+        QVERIFY((*engine)->capabilities().supportsFormulas && !(*engine)->capabilities().supportsLayout);
+        processing::DocumentProcessor processor;
+        QVERIFY(processor.setFormulaOcrService(saved.first()));
+        QCOMPARE(processor.engineId(),"tesseract");
+        QCOMPARE(processor.formulaOcrService().key(),local.key());
     }
     void settingsShowAllModelsWithSeparateTextAndFormulaChoices() {
         VisionServer server;auto vision=server.service();vision.model="PaddleOCR-VL-1.6";
@@ -558,7 +588,7 @@ private slots:
         ui::OcrServicesDialog dialog({text1,text2,formula,vision,layout},primary,nullptr,vision);
         auto *text=dialog.findChild<QComboBox *>("textOcrEngine"),*math=dialog.findChild<QComboBox *>("formulaOcrEngine");
         auto *tabs=dialog.findChild<QTabWidget *>("recognitionSettingsTabs");QVERIFY(tabs);QCOMPARE(tabs->currentIndex(),0);
-        QCOMPARE(text->count(),6);QCOMPARE(math->count(),3);
+        QCOMPARE(text->count(),6);QCOMPARE(math->count(),4);
         QVERIFY(text->findText("Tesseract auto-detect language (local)") >= 0);
         QVERIFY(text->findData(formula.key())<0);QVERIFY(text->findData(layout.key())<0);QVERIFY(math->findData(text1.key())<0);
         QVERIFY(math->itemText(math->findData(formula.key())).contains(formula.model));

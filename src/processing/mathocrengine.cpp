@@ -83,6 +83,8 @@ std::expected<core::OcrPage, OcrError> recognizeFormulaBoxes(
         MathOcrEngine local;
         return local.recognizeBoxes(image, options, stop, boxes, warnings, timeBudgetMs);
     }
+    if (auto *local = dynamic_cast<MathOcrEngine *>(provider))
+        return local->recognizeBoxes(image, options, stop, boxes, warnings, timeBudgetMs);
     core::OcrPage page;
     page.number = options.pageNumber;
     page.id = QStringLiteral("page-%1").arg(page.number);
@@ -149,9 +151,20 @@ bool MathOcrEngine::useUniMERNet()
     return !qEnvironmentVariableIsEmpty("YAGF_UNIMERNET_PYTHON");
 }
 
-static QString localModelName()
+QString MathOcrEngine::modelIdentifier() const
 {
+    if (fastImr) return QStringLiteral("FastIMR 0.2 (line)");
     return MathOcrEngine::useUniMERNet() ? QStringLiteral("UniMERNet") : QStringLiteral("Rapid LaTeX OCR");
+}
+
+QString MathOcrEngine::fastImrPythonPath()
+{
+    if (qEnvironmentVariableIsSet("YAGF_FASTIMR_PYTHON"))
+        return qEnvironmentVariable("YAGF_FASTIMR_PYTHON");
+    const auto executable = QStandardPaths::locate(QStandardPaths::GenericDataLocation,
+        QStringLiteral("yagf2/math-ocr/venv/bin/fastimr"));
+    if (executable.isEmpty()) return {};
+    return QFileInfo(executable).absolutePath() + "/python";
 }
 
 QString MathOcrEngine::pythonPath()
@@ -167,7 +180,7 @@ std::expected<RecognitionResult, OcrError> MathOcrEngine::recognizeResult(
     auto page = recognizeBoxes(image, options, stop, {});
     if (!page) return std::unexpected(page.error());
     auto result = recognitionFromPage(*page);
-    result.provenance.model = localModelName();
+    result.provenance.model = modelIdentifier();
     result.provenance.task = "formula";
     return result;
 }
@@ -177,18 +190,23 @@ std::expected<core::OcrPage, OcrError> MathOcrEngine::recognizeBoxes(
     QStringList *warnings, int timeBudgetMs)
 {
     const bool record=options.history && !options.historyNativeCall;
-    core::RecognitionRun run;if(record)run=options.history->begin(id(),localModelName(),image,options);
+    core::RecognitionRun run;if(record)run=options.history->begin(id(),modelIdentifier(),image,options);
     QElapsedTimer elapsed;elapsed.start();
     auto perform=[&]() -> std::expected<core::OcrPage,OcrError> {
     if (stop.stop_requested()) return std::unexpected(OcrError{{}, true});
     QJsonArray requested;for(const auto &box:boxes)requested.append(QJsonArray{box.x(),box.y(),box.width(),box.height()});
-    structuredOutput={{"requested_crops",requested},{"time_budget_ms",timeBudgetMs},{"crop_timeout_seconds",useUniMERNet()?40:(timeBudgetMs<=30000?5:15)}};
-    const QString python = pythonPath();
+    const bool uniMERNet = !fastImr && useUniMERNet();
+    const int cropTimeout = uniMERNet ? 40 : (timeBudgetMs <= 30000 ? 5 : 15);
+    structuredOutput={{"requested_crops",requested},{"time_budget_ms",timeBudgetMs}};
+    if (!fastImr) structuredOutput["crop_timeout_seconds"] = cropTimeout;
+    const QString python = fastImr ? fastImrPythonPath() : pythonPath();
+    if (fastImr && !QFileInfo(python).isExecutable())
+        return std::unexpected(OcrError{QStringLiteral("Install FastIMR 0.2 or set YAGF_FASTIMR_PYTHON to its Python executable.")});
     if (!QFileInfo(python).isExecutable())
         return std::unexpected(OcrError{QStringLiteral("Local math OCR is not installed. See Local math OCR in the YAGF README.")});
     QTemporaryDir temporary;
     const QString input = temporary.filePath("page.png");
-    const QString helper = useUniMERNet() ? "unimernet_ocr.py" : "math_ocr.py";
+    const QString helper = fastImr ? "fastimr_ocr.py" : uniMERNet ? "unimernet_ocr.py" : "math_ocr.py";
     const QString script = temporary.filePath(helper);
     if (!temporary.isValid()) return std::unexpected(OcrError{temporary.errorString()});
     if (!image.save(input, "PNG")) return std::unexpected(OcrError{QStringLiteral("Could not save the formula page image.")});
@@ -213,7 +231,7 @@ std::expected<core::OcrPage, OcrError> MathOcrEngine::recognizeBoxes(
         arguments.append(file.fileName());
     }
     arguments << "--time-budget" << QString::number(std::max(1,timeBudgetMs)/1000.0);
-    arguments << "--crop-timeout" << QString::number(useUniMERNet() ? 40 : (timeBudgetMs<=30000 ? 5 : 15));
+    if (!fastImr) arguments << "--crop-timeout" << QString::number(cropTimeout);
     QByteArray diagnostics,progressBytes;
     const auto report=[&] {
         const auto data=process.readAllStandardError(); diagnostics+=data; progressBytes+=data;
@@ -287,7 +305,7 @@ std::expected<core::OcrPage, OcrError> MathOcrEngine::recognizeBoxes(
                 .arg(bounds.x()).arg(bounds.y()).arg(entry.value("error").toString()));
             continue;
         }
-        if (useUniMERNet() && !validFormula(text)) {
+        if ((uniMERNet || fastImr) && !validFormula(text)) {
             failures.append(QStringLiteral("Incomplete formula at %1,%2").arg(bounds.x()).arg(bounds.y()));
             continue;
         }
@@ -299,7 +317,14 @@ std::expected<core::OcrPage, OcrError> MathOcrEngine::recognizeBoxes(
         word.layoutBlock = true;
         word.bounds = bounds;
         word.text = word.originalText = text;
-        word.readingEngine = useUniMERNet() ? QStringLiteral("unimernet") : id();
+        word.readingEngine = uniMERNet ? QStringLiteral("unimernet") : id();
+        if (fastImr) {
+            const double score = entry["confidence"].toDouble(-1);
+            if (!(score >= 0 && score <= 1))
+                return std::unexpected(OcrError{QStringLiteral("Invalid FastIMR confidence.")});
+            word.confidence = 100 * score;
+            word.geometryInferred = true;
+        }
         page.words.append(std::move(word));
     }
     if (!boxes.isEmpty() && seen.size() != boxes.size())
@@ -313,7 +338,7 @@ std::expected<core::OcrPage, OcrError> MathOcrEngine::recognizeBoxes(
     for (auto &region : page.regions) region.type = QStringLiteral("equation");
     auto evidence = recognitionFromPage(page);
     evidence.structuredOutput=structuredOutput;
-    evidence.provenance.model = localModelName(); evidence.provenance.task = "formula";
+    evidence.provenance.model = modelIdentifier(); evidence.provenance.task = "formula";
     page.recognitionEvidence.append(std::move(evidence));
     return page;
     };
