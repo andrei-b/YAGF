@@ -5,6 +5,7 @@
 #include "formulatext.h"
 
 #include <QRegularExpression>
+#include <QMap>
 #include <algorithm>
 #include <cmath>
 
@@ -236,7 +237,8 @@ Example example(const QImage &gray, const Pair &pair, const OcrWord &word,
 {
     const auto shape = sample(gray,pair);
     return {base,index,shape.base,shape.index,pair.base.size(),pair.index.size(),
-            shape.shift,page,word.fontFamily,word.bold,word.italic,word.reviewed || word.confidence>=80,false};
+            shape.shift,page,word.fontFamily,word.bold,word.italic,word.reviewed || word.confidence>=80,false,
+            pair.base | pair.index,word.reviewed};
 }
 
 using Examples = QHash<QChar,QVector<Sample>>;
@@ -499,10 +501,11 @@ void collectExamples(BookSubscripts &book, const QImage &gray, const OcrWord &wo
         if (!word.reviewed || word.scripts.size()!=1 || word.text.size()!=2 ||
             !word.text[0].isLetter() || !word.text[1].isLetterOrNumber()) return;
         const auto &s=word.scripts.first();
-        if (s.position!=ScriptPosition::Subscript || s.start!=1 || s.length!=1) return;
-        const auto pairs=loweredPairs(gray,word.bounds,true);
+        if (s.start!=1 || s.length!=1) return;
+        const bool raised=s.position==ScriptPosition::Superscript;
+        const auto pairs=raised ? raisedPairs(gray,word.bounds) : loweredPairs(gray,word.bounds,true);
         if (pairs.size()==1 && s.imageBox(word.bounds).contains(pairs[0].index.center()))
-            book.examples.append(example(gray,pairs[0],word,page,word.text[0],word.text[1]));
+            (raised ? book.powers : book.examples).append(example(gray,pairs[0],word,page,word.text[0],word.text[1]));
         return;
     }
     if (!word.reviewed && word.confidence>=0 && word.confidence<65) return;
@@ -789,6 +792,14 @@ void verifyFormulaIndices(core::OcrPage &page, const QImage &gray, const BookSub
     }
 }
 
+void limitExamples(BookSubscripts &book)
+{
+    // Bound the in-memory dictionary even for a book with hundreds of pages.
+    if (book.examples.size()>512) book.examples.remove(0,book.examples.size()-512);
+    if (book.powers.size()>512) book.powers.remove(0,book.powers.size()-512);
+    if (book.sequences.size()>64) book.sequences.remove(0,book.sequences.size()-64);
+}
+
 void collectSubscripts(core::OcrPage &page, const QImage &gray, BookSubscripts &book, std::stop_token stop)
 {
     book.pending.removeIf([&](const auto &s){return s.page==page.number;});
@@ -800,9 +811,7 @@ void collectSubscripts(core::OcrPage &page, const QImage &gray, BookSubscripts &
         collectExamples(book,gray,word,page.number);
     }
     collectScriptRuns(page,gray,book,stop);
-    // Bound the in-memory dictionary even for a book with hundreds of pages.
-    if (book.examples.size()>512) book.examples.remove(0,book.examples.size()-512);
-    if (book.sequences.size()>64) book.sequences.remove(0,book.sequences.size()-64);
+    limitExamples(book);
 }
 
 void matchSubscripts(core::OcrPage &page, const QImage &gray, const BookSubscripts &book, std::stop_token stop)
@@ -989,6 +998,58 @@ bool confirmsMissingDot(const core::OcrPage &page, const OcrWord &word,
     return false;
 }
 
+QString bookPairCandidate(const QImage &gray, QRect box, const OcrWord &word, int page,
+                          const BookSubscripts &book)
+{
+    if (gray.isNull() || !gray.rect().contains(box) || box.isEmpty() || word.reviewed ||
+        (book.examples.isEmpty() && book.powers.isEmpty())) return {};
+    const auto parts=inkComponents(gray,box);
+    if (parts.size()<2 || parts.size()>4) return {};
+    struct Match {
+        double error=100.;
+        bool reviewed=false;
+        QVector<QPair<int,QRect>> locations;
+    };
+    QMap<QString,Match> matches;
+    for (bool raised : {false,true}) {
+        const auto &refs=raised ? book.powers : book.examples;
+        if (refs.isEmpty()) continue;
+        const auto pairs=raised ? raisedPairs(gray,box) : loweredPairs(gray,box,true);
+        if (pairs.size()!=1) continue;
+        const auto &pair=pairs.front();
+        const auto target=example(gray,pair,word,page);
+        if (std::ranges::any_of(parts,[&](QRect r) {
+            return !target.printedBox.contains(r.center()) && r.height()>.25*box.height();
+        })) continue;
+        for (const auto &ref : refs) {
+            if (ref.printedBox.isEmpty() || (ref.page==page && ref.printedBox.intersects(box)) ||
+                !compatible(target,ref) || !indexSizeMatches(target,ref) ||
+                (pair.dotted && ref.index!='i' && ref.index!='j')) continue;
+            const double body=difference(target.body,ref.body);
+            const double mark=difference(target.mark,ref.mark);
+            if (body>43 || mark>48) continue;
+            const double error=.42*body+.58*mark+45*std::abs(target.shift-ref.shift);
+            const QString label=QString(ref.base)+(raised ? '^' : '_')+ref.index;
+            auto &m=matches[label];
+            m.error=std::min(m.error,error);
+            if (error>34) continue;
+            m.reviewed |= ref.reviewed;
+            if (m.locations.size()<2 && std::ranges::none_of(m.locations,[&](const auto &location) {
+                return location.first==ref.page && location.second.intersects(ref.printedBox);
+            })) m.locations.append({ref.page,ref.printedBox});
+        }
+    }
+    QString best;
+    double first=100,second=100;
+    for (const auto &[label,m] : matches.asKeyValueRange()) {
+        if (m.error<first) { second=first; first=m.error; best=label; }
+        else second=std::min(second,m.error);
+    }
+    if (best.isEmpty() || first+7>=second) return {};
+    const auto &winner=matches[best];
+    return winner.reviewed || winner.locations.size()>=2 ? best : QString{};
+}
+
 bool applyBookScript(OcrWord &word, const QString &latex, const QImage &gray, const BookSubscripts &book)
 {
     // A longer expression, a stacked script or a change to the base needs review.
@@ -1024,6 +1085,7 @@ bool applyBookScript(OcrWord &word, const QString &latex, const QImage &gray, co
     int hits=0;
     bool confirmed=false;
     for (const auto &ref : refs) {
+        if (ref.page==word.page && ref.printedBox.intersects(word.bounds)) continue;
         if (!compatible(target,ref) || !indexSizeMatches(target,ref)) continue;
         const double body=difference(target.body,ref.body);
         const double mark=difference(target.mark,ref.mark);
@@ -1126,6 +1188,72 @@ bool keepNativePower(const QImage &gray, const OcrWord &word, const OcrWord &for
         !reading.mid(2).contains(word.text[1]);
 }
 
+void learnReviewedPairs(BookSubscripts &book, int page, const QImage &image,
+                        const QVector<core::OcrWord> &reviewed, std::stop_token stop)
+{
+    if (reviewed.isEmpty()) return;
+    const auto gray=image.convertToFormat(QImage::Format_Grayscale8);
+    Examples powers;
+    for (const auto &word : reviewed) {
+        if (stop.stop_requested()) return;
+        if (!word.reviewed || word.geometryInferred || word.bounds.isEmpty() ||
+            !gray.rect().contains(word.bounds)) continue;
+        // A fresh OCR guess for these pixels must not compete with, or
+        // count as a second confirmation of, the user's transcription.
+        const auto covered=[&](const auto &ref) {
+            return ref.page==page && ref.printedBox.intersects(word.bounds);
+        };
+        book.examples.removeIf(covered);
+        book.powers.removeIf(covered);
+        book.sequences.removeIf([&](const auto &series){return std::ranges::any_of(series,covered);});
+        collectExamples(book,gray,word,page);
+        if (word.layoutBlock || !word.latexText.isEmpty())
+            learnPowers(gray,word,core::formulaSourceText(word),powers,&book,page);
+    }
+    limitExamples(book);
+}
+
+bool revisitInlinePairs(core::OcrPage &page, const QImage &image, const BookSubscripts &book,
+                        const QVector<PendingInlinePair> &pending, std::stop_token stop)
+{
+    if (pending.isEmpty() || (book.examples.isEmpty() && book.powers.isEmpty())) return false;
+    const auto gray=image.convertToFormat(QImage::Format_Grayscale8);
+    QHash<QString,int> indices;
+    for (int i=0; i<page.words.size(); ++i) indices.insert(page.words.at(i).id,i);
+    bool changed=false;
+    for (const auto &saved : pending) {
+        if (stop.stop_requested()) return false;
+        const int i=indices.value(saved.wordId,-1);
+        if (i<0) continue;
+        const auto &word=page.words.at(i);
+        const auto &alt=word.alternative;
+        if (word.text!=saved.source || word.bounds!=saved.bounds || alt.text!=saved.suggestion ||
+            (!alt.text.isEmpty() && (alt.engine!=inlineMathEngine || !alt.formula ||
+                alt.sourceTokens!=QStringList{word.text} || page.specialistSpan(i).isEmpty()))) continue;
+        auto candidate=word;
+        candidate.alternative={};
+        if (!editable(candidate) || !candidate.scripts.isEmpty()) continue;
+        const auto hint=bookPairCandidate(gray,word.bounds,word,page.number,book);
+        if (hint.isEmpty()) continue;
+        for (const auto &choice : saved.choices) {
+            if (choice.label!=hint || !applyBookScript(candidate,choice.latex,gray,book)) continue;
+            if (choice.unambiguous) {
+                candidate.readingEngine=inlineMathEngine;
+                page.words[i]=std::move(candidate);
+            } else {
+                // A later reference may settle the ordering for review. A
+                // runner-up still lacks independent automatic-edit confidence.
+                const auto text=choice.latex+word.text.mid(2);
+                if (alt.text==text) break;
+                page.words[i].alternative={inlineMathEngine,text,{saved.source},true,{}};
+            }
+            changed=true;
+            break;
+        }
+    }
+    return changed;
+}
+
 bool revisitSubscripts(core::OcrPage &page, const QImage &image, const BookSubscripts &book, std::stop_token stop)
 {
     const auto gray=image.convertToFormat(QImage::Format_Grayscale8);
@@ -1211,7 +1339,7 @@ void refinePageSymbols(core::OcrPage &page, const QImage &image, std::stop_token
         if (!boundIndexPattern().match(source).hasMatch()) learnFormula(gray,word,source,examples);
         learnPowers(gray,word,source,powers,book,page.number);
     }
-    if (book && book->powers.size()>512) book->powers.remove(0,book->powers.size()-512);
+    if (book) limitExamples(*book);
     verifyFormulaIndices(page,gray,dictionary,stop);
     for (int i=0; i<page.words.size(); ++i) {
         if (stop.stop_requested()) return;

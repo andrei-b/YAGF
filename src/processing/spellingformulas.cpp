@@ -308,6 +308,8 @@ QVector<InlineMathCrop> neuralCrops(const core::OcrPage &page, const QImage &ima
         for (int i : candidates[j].indices) covered.insert(i);
     }
     static const QRegularExpression compact(R"(^(?:[A-Z][a-z]|[a-z][ijk])[.,;:]?$)");
+    static const QRegularExpression singlePair(
+        R"(^\\\((?:\\[a-zA-Z]+|\p{L})\s*[_^]\{(?:\\[a-zA-Z]+|[\p{L}\d])\}\\\)[.,]?$)");
     static const QRegularExpression longWord(R"(\p{L}{5,})");
     static const QRegularExpression letters(R"(^\p{L}{2,8}[)!.,]?$)");
     static const QRegularExpression bracketed(R"(^\(\p{L}{2,4}\)[.,\p{L}]?$)");
@@ -393,21 +395,27 @@ QVector<InlineMathCrop> neuralCrops(const core::OcrPage &page, const QImage &ima
                 mask &= box;
             }
         }
-        if (mask.isEmpty() && !formula) {
+        const bool single=detected && !formula && word.text.size()==1 && word.text[0].isLetter();
+        const bool pair=indices.size()==1 && (formula ? singlePair.match(word.text).hasMatch() :
+            single || (word.text.size()==2 && word.text[0].isLetter() && word.text[1].isLetterOrNumber()));
+        QRect original;
+        if ((mask.isEmpty() && !formula) || (pair && (mask.isEmpty() || mask==QRegion(box)))) {
             if (gray.isNull()) gray=image.convertToFormat(QImage::Format_Grayscale8);
-            mask=completeInlineStrokes(gray,box);
+            const bool expectScript=pair && (detected || !measured.run.isEmpty() ||
+                (mathPage && (word.text[0].isUpper() || word.text[1].isDigit())));
+            mask=completeInlineStrokes(gray,box,expectScript);
             const auto extra=mask-box;
             if (!extra.isEmpty()) {
                 // Expanded strokes must not borrow a neighbor's or a protected block's ink.
                 if (excluded.intersects(extra) || std::ranges::any_of(windows,[&](const auto *r){
-                    return r->shape().intersects(extra);
+                    return !r->shape().contains(box.center()) && r->shape().intersects(extra);
                 })) mask=box;
                 for (int j=0; j<page.words.size(); ++j)
                     if (!indices.contains(j) && extra.intersects(page.words[j].bounds)) { mask=box; break; }
             }
+            if (mask.boundingRect()!=box) original=box;
         }
         if (mask.isEmpty()) mask=box;
-        const auto original=!detected && mask.boundingRect()!=box ? box : QRect{};
         crops.append({indices,mask,original,measured});
     }
     return crops;
@@ -473,7 +481,7 @@ QVector<SpellingCandidate> spellingCandidates(const core::OcrPage &page, const Q
 std::expected<QStringList, OcrError> collectSpellingFormulaReadings(
     core::OcrPage &page, const QImage &image, std::stop_token stop, OcrProgress progress,
     IOcrEngine *formulaProvider, const OcrOptions &context, const BookSubscripts *dictionary,
-    const QRegion &protectedWords)
+    const QRegion &protectedWords, QVector<PendingInlinePair> *pending)
 {
     if (stop.stop_requested()) return std::unexpected(OcrError{{}, true});
     if (progress) progress(QStringLiteral("Checking spelling and special symbols"),0,page.words.size());
@@ -633,7 +641,7 @@ std::expected<QStringList, OcrError> collectSpellingFormulaReadings(
         if (stop.stop_requested()) return std::unexpected(OcrError{{},true});
         if (!crops.isEmpty()) {
             if (progress) progress(QStringLiteral("Checking short inline formulas"),0,crops.size());
-            const auto result=suggestInlineMath(model,page,image,crops,dictionary,stop);
+            const auto result=suggestInlineMath(model,page,image,crops,dictionary,stop,pending);
             if (!result) {
                 if (result.error().cancelled) return std::unexpected(result.error());
                 warnings.append(result.error().message);

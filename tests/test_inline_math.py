@@ -372,6 +372,60 @@ class DecoderTests(unittest.TestCase):
         choice = reader.rank_pairs(output("H_{C}"), (body, case, role), [], evidence)
         self.assertEqual(choice["readings"][0]["text"], "H_{C}")
 
+    def test_book_hint_can_complete_a_pair_only_with_visual_support(self):
+        glyphs = np.zeros((2, len(reader.GLYPHS)))
+        glyphs[0, reader.GLYPHS.index("E")] = 1.
+        glyphs[1, reader.GLYPHS.index("γ")] = .75
+        votes = (*glyphs, np.array([0., .999, .001]))
+        value = {"math": .99, "readings": [{"text": "E", "confidence": .88}]}
+        proposal = reader.hinted_pair(value, votes, votes, "E_γ")
+        self.assertEqual(proposal["readings"][0]["text"], r"E_{\gamma}")
+        self.assertLess(proposal["readings"][0]["confidence"], .95)
+        self.assertEqual(proposal["readings"][1], value["readings"][0])
+        for hint in ("", "E^γ", "E_y", "A_γ", "E_00"):
+            self.assertIs(reader.hinted_pair(value, votes, votes, hint), value)
+        for other in ({"math": .79, "readings": []},
+                      {"math": .99, "readings": [{"text": "E+i"}]}):
+            self.assertIs(reader.hinted_pair(other, votes, votes, "E_γ"), other)
+        disagree = (*glyphs, np.array([0., .1, .9]))
+        self.assertIs(reader.hinted_pair(value, votes, disagree, "E_γ"), value)
+
+    def test_measured_position_can_resolve_repeated_disagreement(self):
+        glyphs = np.zeros((2, len(reader.GLYPHS)))
+        glyphs[0, reader.GLYPHS.index("σ")] = 1.
+        glyphs[1, reader.GLYPHS.index("2")] = .98
+        votes = (*glyphs, np.array([0., .001, .999]))
+        value = {"math": .99, "readings": [{"text": r"\sigma _{4}", "confidence": .72}]}
+        retry = {"math": .99, "readings": [{"text": r"\sigma ^{2}", "confidence": .90}]}
+        evidence = {2: (glyphs, glyphs, [1., .3, .46, .5])}
+        for retries, measured in (([retry], evidence), ([retry, retry], {})):
+            self.assertIs(reader.verify_placement(value, votes, retries, measured, votes), value)
+        revised = reader.verify_placement(value, votes, [retry, retry], evidence, votes)
+        self.assertEqual(revised["readings"][0]["text"], r"\sigma ^{2}")
+        self.assertEqual(revised["readings"][1], value["readings"][0])
+        self.assertLess(revised["readings"][0]["confidence"], .95)
+        weak = {"math": .99, "readings": [{"text": "G", "confidence": .88}]}
+        self.assertIs(reader.verify_placement(weak, votes, [], evidence, votes), weak)
+
+    def test_neural_ranking_requires_independent_evidence_for_a_power(self):
+        glyphs = np.zeros((2, len(reader.GLYPHS)))
+        glyphs[0, reader.GLYPHS.index("p")] = 1.
+        glyphs[1, reader.GLYPHS.index("t")] = .99
+        votes = (*glyphs, np.array([0., .001, .999]))
+        value = {"math": .99, "readings": [{"text": "p^{i}", "confidence": .68}]}
+        def rank(evidence, hint, scores):
+            rows = reader.candidate_features(value, votes, [], evidence, votes, hint)
+            self.assertEqual([x[0] for x in rows], [("p", "i", 2), ("p", "t", 2)])
+            result = reader.choose_candidate(value, rows, np.asarray(scores), votes, [], evidence, votes, hint)
+            self.assertLess(result["readings"][0]["confidence"], .95)
+            return result["readings"][0]["text"]
+        details = {2: (glyphs, glyphs, [1., .3, .46, .5])}
+        self.assertEqual(rank({}, "", [.01, .99]), "p^{i}")
+        self.assertEqual(rank(details, "", [.01, .99]), "p^{t}")
+        self.assertEqual(rank({}, "p^t", [.03, .86]), "p^{t}")
+        self.assertEqual(rank(details, "p^t", [.68, .90]), "p^{i}")
+        self.assertEqual(rank({}, "p_t", [.01, .99]), "p^{i}")
+
     def test_candidate_list_is_bounded_unique_and_marks_new_bases(self):
         scores = np.zeros((2, len(reader.GLYPHS)))
         scores[0, :2] = [.62, .38]
@@ -529,6 +583,8 @@ class NetworkTests(unittest.TestCase):
         model = Path(__file__).resolve().parents[1]/"models"/"inline-book-paired.onnx"
         paired = reader.Reader(model)
         self.assertEqual(paired.candidates.get_providers(), ["CPUExecutionProvider"])
+        self.assertEqual(paired.focus.get_providers(), ["CPUExecutionProvider"])
+        self.assertEqual(paired.ranker.get_providers(), ["CPUExecutionProvider"])
         def patch(body, mark):
             image = Image.new("L", (48, 40), 255)
             draw = ImageDraw.Draw(image)

@@ -626,6 +626,90 @@ private slots:
         QVERIFY(p.words[0].alternative.text.isEmpty());
     }
 
+    void frozenBookRechecksBothScriptRolesAndProtectsEdits()
+    {
+        const auto oldPython=qgetenv("YAGF_INLINE_MATH_PYTHON");
+        const auto restore=qScopeGuard([&]{
+            if (oldPython.isNull()) qunsetenv("YAGF_INLINE_MATH_PYTHON");
+            else qputenv("YAGF_INLINE_MATH_PYTHON",oldPython);
+        });
+        const auto runner=temporary.filePath("batch-pairs-python");
+        write(runner,R"(#!/usr/bin/python3
+import os, json
+hints = json.loads(os.environ.get("YAGF_INLINE_PAIR_HINTS", "{}"))
+assert not hints or hints == {"0":"H_1", "1":"S^3"}
+print('[{"math":0.99,"readings":[{"text":"H_{l}","confidence":0.82},{"text":"H_{1}","confidence":0.70}]},'
+      '{"math":0.99,"readings":[{"text":"S^{3}","confidence":0.97}]}]')
+)");
+        QVERIFY(QFile::setPermissions(runner,QFileDevice::ReadOwner|QFileDevice::ExeOwner));
+        qputenv("YAGF_INLINE_MATH_PYTHON",QFile::encodeName(runner));
+        auto p=page({word("Hl",10),word("S3",60)},"eng");
+        p.words[0].bounds={10,10,23,20};
+        p.words[1].bounds={60,10,23,20};
+        auto scan=image(p);
+        scan.fill(Qt::white);
+        QPainter ink(&scan);
+        ink.fillRect(10,10,15,16,Qt::black);
+        ink.fillRect(27,20,6,10,Qt::black);
+        ink.fillRect(60,14,15,16,Qt::black);
+        ink.fillRect(77,10,6,10,Qt::black);
+        ink.end();
+        const QVector<processing::InlineMathCrop> input{{{0},p.words[0].bounds},{{1},p.words[1].bounds}};
+        QVector<processing::PendingInlinePair> pending;
+        const auto raw=p;
+        QVERIFY(processing::suggestInlineMath(runner,p,scan,input,nullptr,{},&pending));
+        QCOMPARE(pending.size(),2);
+        QCOMPARE(p.words[0].alternative.text,"H_{l}");
+        processing::BookSubscripts book;
+        auto reference=raw;
+        for (auto &w : reference.words) {
+            w.layoutBlock=true;
+            w.text=w.originalText=w.text=="S3" ? "\\(S^{3}\\)" : "\\(H_{1}\\)";
+        }
+        auto gray=scan.convertToFormat(QImage::Format_Grayscale8);
+        const auto match=[&](int i) {
+            return processing::bookPairCandidate(gray,p.words[i].bounds,p.words[i],p.number,book);
+        };
+        reference.number=2;
+        processing::refinePageSymbols(reference,scan,{},&book);
+        book.examples.append(book.examples.first());
+        QVERIFY(match(0).isEmpty()); // duplicate of the same ink
+        QVERIFY(!processing::revisitInlinePairs(p,scan,book,pending));
+        reference.number=3;
+        processing::refinePageSymbols(reference,scan,{},&book);
+        QCOMPARE(match(0),"H_1");
+        QCOMPARE(match(1),"S^3");
+        QVERIFY(processing::bookPairCandidate(gray,p.words[1].bounds,p.words[1],3,book).isEmpty());
+        auto withHints=raw;
+        QVERIFY(processing::suggestInlineMath(runner,withHints,scan,input,&book,{}));
+        auto conflict=book;
+        auto other=book.examples.first();
+        other.index='7';
+        conflict.examples.append(other);
+        QVERIFY(processing::bookPairCandidate(gray,p.words[0].bounds,p.words[0],p.number,conflict).isEmpty());
+        auto edited=p;
+        edited.words[0].reviewed=true;
+        edited.words[1].bounds.translate(1,0);
+        QVERIFY(!processing::revisitInlinePairs(edited,scan,book,pending));
+        QVERIFY(processing::revisitInlinePairs(p,scan,book,pending));
+        QCOMPARE(p.words[0].text,"Hl");
+        QCOMPARE(p.words[0].alternative.text,"H_{1}");
+        QCOMPARE(p.words[1].htmlText(),"S<sup>3</sup>");
+        QCOMPARE(p.words[1].readingEngine,processing::inlineMathEngine);
+        QVERIFY(!processing::revisitInlinePairs(p,scan,book,pending));
+        processing::BookSubscripts reviewed;
+        processing::refinePageSymbols(p,scan,{},&reviewed);
+        QVERIFY(reviewed.powers.isEmpty());
+        p.words[1].reviewed=true;
+        reference.number=p.number;
+        reference.words[1].text=reference.words[1].originalText="\\(S^{2}\\)";
+        processing::refinePageSymbols(reference,scan,{},&reviewed);
+        QCOMPARE(reviewed.powers.first().index,'2');
+        processing::learnReviewedPairs(reviewed,p.number,scan,p.words);
+        QCOMPARE(reviewed.powers.size(),1);
+        QCOMPARE(processing::bookPairCandidate(gray,raw.words[1].bounds,raw.words[1],4,reviewed),"S^3");
+    }
+
     void automaticScriptsRequireConfidenceGeometryAndBookAgreement()
     {
         const auto oldPython=qgetenv("YAGF_INLINE_MATH_PYTHON");

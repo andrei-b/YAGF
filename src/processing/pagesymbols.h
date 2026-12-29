@@ -22,6 +22,8 @@ struct BookSubscripts {
         int page;
         QString family;
         bool bold, italic, confirmed, hasArgument;
+        QRect printedBox; // Distinguish repeated detections from independent ink.
+        bool reviewed = false;
     };
     QVector<Example> examples;
     QVector<Example> powers; // Never use raised marks as subscript references.
@@ -51,16 +53,34 @@ struct BookSubscripts {
 };
 
 bool matchesBookBase(const core::OcrWord &reading, const QImage &gray, const BookSubscripts &book);
+// A compact Unicode pair (base, _ or ^, mark) or empty if the evidence conflicts.
+QString bookPairCandidate(const QImage &gray, QRect box, const core::OcrWord &word,
+                          int page, const BookSubscripts &book);
 QRect shortDigitPair(const QImage &gray, QRect bounds);
 bool confirmsMissingDot(const core::OcrPage &page, const core::OcrWord &word,
                         const QImage &gray, QRect crop, QChar base, const BookSubscripts &book);
 // Require a unique match for the base, index and vertical role together.
 bool applyBookScript(core::OcrWord &word, const QString &latex, const QImage &gray,
                      const BookSubscripts &book);
+// Kept with the scan hash only until batch review. Never used as training examples.
+struct PendingInlinePair {
+    QString wordId, source, suggestion;
+    QRect bounds;
+    struct Choice {
+        QString label, latex;
+        bool unambiguous;
+    };
+    QVector<Choice> choices;
+};
+bool revisitInlinePairs(core::OcrPage &page, const QImage &image, const BookSubscripts &book,
+                        const QVector<PendingInlinePair> &pending, std::stop_token stop = {});
 int formulaIndexSupport(const core::OcrWord &reading, const QImage &gray, const BookSubscripts &book);
 
 void refinePageSymbols(core::OcrPage &page, const QImage &image, std::stop_token stop = {},
                        BookSubscripts *book = nullptr);
+// Reuse confirmed transcriptions in the current scan's coordinate system.
+void learnReviewedPairs(BookSubscripts &book, int page, const QImage &image,
+                        const QVector<core::OcrWord> &reviewed, std::stop_token stop = {});
 // Reuse a frozen dictionary. Repaired text must never feed back into it.
 bool revisitSubscripts(core::OcrPage &page, const QImage &image, const BookSubscripts &book,
                        std::stop_token stop = {});

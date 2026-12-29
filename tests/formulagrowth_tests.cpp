@@ -67,6 +67,42 @@ private slots:
         QCOMPARE(yagf::processing::completeInlineStrokes(gray,{60,5,20,20}),QRegion(60,5,20,20));
     }
 
+    void detachedScriptRequiresAnUnambiguousNeighbor()
+    {
+        QImage gray(100,80,QImage::Format_Grayscale8);
+        gray.fill(Qt::white);
+        const QRect box(22,25,18,24), power(42,21,6,11), index(42,43,6,11);
+        QPainter ink(&gray);
+        ink.fillRect(box,Qt::black);
+        ink.fillRect(power,Qt::black);
+        ink.end();
+        using yagf::processing::completeInlineStrokes;
+        QCOMPARE(completeInlineStrokes(gray,box),QRegion(box));
+        QCOMPARE(completeInlineStrokes(gray,box,true),QRegion(box)+power);
+        ink.begin(&gray);
+        ink.fillRect(index,Qt::black);
+        ink.end();
+        QCOMPARE(completeInlineStrokes(gray,box,true),QRegion(box));
+        ink.begin(&gray);
+        ink.fillRect(power,Qt::white);
+        ink.end();
+        QVERIFY((completeInlineStrokes(gray,box,true) ^ (QRegion(box)+index)).isEmpty());
+    }
+
+    void recoverDetachedDotWithoutFillingTheGap()
+    {
+        QImage gray(90,60,QImage::Format_Grayscale8);
+        gray.fill(Qt::white);
+        const QRect box(20,18,30,20), dot(43,14,3,2);
+        QPainter ink(&gray);
+        ink.fillRect(22,19,15,18,Qt::black);
+        ink.fillRect(43,20,3,10,Qt::black);
+        ink.fillRect(dot,Qt::black);
+        ink.fillRect(32,14,3,2,Qt::black);
+        ink.end();
+        QCOMPARE(yagf::processing::completeInlineStrokes(gray,box,true),QRegion(box)+dot);
+    }
+
     void fractionColumnStaysInsideItsOwnOutline()
     {
         QImage image(225,105,QImage::Format_Grayscale8);

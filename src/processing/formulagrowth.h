@@ -18,8 +18,8 @@ QVector<core::ImageRegion> growFormulaBlocks(const QImage &image,
 // Connected foreground components in page coordinates. Negative selects local Otsu.
 QVector<QRect> inkComponents(const QImage &gray, QRect area, int threshold = -1);
 
-// Only include ink connected across an edge of the original OCR rectangle.
-QRegion completeInlineStrokes(const QImage &gray, QRect box);
+// Follow clipped strokes. For a known pair also look for a detached index.
+QRegion completeInlineStrokes(const QImage &gray, QRect box, bool expectScript = false);
 
 // Bounding box of dark ink in a grayscale image, clipped to the image frame.
 QRect inkBox(const QImage &gray, QRect area);

@@ -62,6 +62,7 @@ DocumentProcessor::DocumentProcessor(QObject *parent, const core::OcrDocument *s
             cancellationRequested = false;
             job = Job::None;
             batchPages.clear();
+            batchScans.clear();
             emit busyChanged(false);
             emit cancelled();
             return;
@@ -104,6 +105,7 @@ DocumentProcessor::DocumentProcessor(QObject *parent, const core::OcrDocument *s
     connect(&process, &QProcess::errorOccurred, this, [this](QProcess::ProcessError error) {
         if (error == QProcess::FailedToStart) {
             batchPages.clear();
+            batchScans.clear();
             job = Job::None;
             emit busyChanged(false);
             emit failed(tr("Could not start %1.").arg(process.program()));
@@ -122,6 +124,7 @@ DocumentProcessor::DocumentProcessor(QObject *parent, const core::OcrDocument *s
             const bool keepPage = batch && result.outcome.has_value();
             cancellationRequested = false;
             batchPages.clear();
+            batchScans.clear();
             job = Job::None;
             emit busyChanged(false);
             if (keepPage) emit batchPageRecognized(std::move(*result.outcome), batchSourceSize);
@@ -151,7 +154,7 @@ DocumentProcessor::DocumentProcessor(QObject *parent, const core::OcrDocument *s
             emit specialistWarning(tr("Page %1, specialist OCR: %2").arg(result.outcome->number)
                                    .arg(result.warnings.join(QStringLiteral(" / "))));
         if (batch) {
-            if (!result.scanHash.isEmpty()) batchScans.insert(result.outcome->number,result.scanHash);
+            if (!result.scan.hash.isEmpty()) batchScans.insert(result.outcome->number,std::move(result.scan));
             emit batchPageRecognized(std::move(*result.outcome), batchSourceSize);
             if (batchPages.isEmpty() || job != Job::BatchOcr) return;
             ++batchIndex;
@@ -576,9 +579,14 @@ void DocumentProcessor::startOcrImage(const QString &path, const QImage &image,
         const auto originalSettings = preprocessing;
         const auto originalCoordinates = savedCoordinates;
         QRegion protectedWords;
+        QVector<core::OcrWord> reviewed;
         const auto protectCorrections = [&](const core::OcrPage &page) {
-            for (const auto &w : page.words)
+            for (const auto &w : page.words) {
                 if (w.reviewed || w.text!=w.originalText) protectedWords |= w.bounds;
+                if (w.reviewed && options.refineInlineScripts && region.isEmpty() && selected.isEmpty() &&
+                    page.number==options.pageNumber && input.size()==QSize(page.width,page.height))
+                    reviewed.append(w);
+            }
         };
         if (deskewLayout) {
             QImage raw = input;
@@ -801,9 +809,10 @@ void DocumentProcessor::startOcrImage(const QString &path, const QImage &image,
             }
             if (result.outcome && !tableService && !rawOutput && !splitOnly) {
                 if (!smart) refinePageSymbols(page,input,token,&subscripts);
-                if (batch) result.scanHash=scanHash(input);
+                learnReviewedPairs(subscripts,page.number,input,reviewed,token);
+                if (batch) result.scan.hash=scanHash(input);
                 auto retries = collectSpellingFormulaReadings(page, input, token, options.progress, formulaRecognizer.get(),
-                    options, &subscripts, protectedWords.translated(-result.offset));
+                    options, &subscripts, protectedWords.translated(-result.offset), batch ? &result.scan.pairs : nullptr);
                 if (region.isEmpty() && selected.isEmpty()) result.subscripts=std::move(subscripts);
                 if (!retries) result.outcome = std::unexpected(retries.error());
                 else result.warnings += *retries;
@@ -924,17 +933,19 @@ void DocumentProcessor::startNextBatchPage()
 void DocumentProcessor::reviewNextBatchPage()
 {
     if (batchPages.isEmpty()) return;
-    // The last page already saw all the evidence. Reload one earlier scan at
-    // a time and leave the first pass intact if the image has changed.
-    while (book && (!bookSubscripts.examples.isEmpty() || !bookSubscripts.runs.isEmpty()) &&
-           reviewIndex+1<batchPages.size()) {
+    // Review against a frozen snapshot. Never feed repairs back into the book.
+    while (book && (!bookSubscripts.examples.isEmpty() || !bookSubscripts.powers.isEmpty() ||
+                    !bookSubscripts.runs.isEmpty()) && reviewIndex<batchPages.size()) {
         const int number=batchPages.at(reviewIndex++).number;
         const auto *saved=book->page(number);
         if (!saved || !batchScans.contains(number) || saved->words.isEmpty()) continue;
+        auto scan=batchScans.take(number);
+        const bool earlier=reviewIndex<batchPages.size();
+        if (!earlier && scan.pairs.isEmpty()) continue;
         const auto path=isPagedSource(sourcePath(number)) ? pageFile(number) : sourcePath(number);
         job=Job::BatchReview;
         ocrStop=std::stop_source{};
-        auto review=[page=*saved, path, expected=batchScans.value(number), dictionary=bookSubscripts, unicode=book->unicodeFormulas,
+        auto review=[page=*saved, path, scan=std::move(scan), earlier, dictionary=bookSubscripts, unicode=book->unicodeFormulas,
                      token=ocrStop.get_token()]() mutable {
             OcrJobResult result;
             QImageReader reader(path);
@@ -942,10 +953,12 @@ void DocumentProcessor::reviewNextBatchPage()
             const auto source=reader.read();
             if (source.isNull() || token.stop_requested()) return result;
             const auto image=ImageProcessor::apply(source,page.preprocessing);
-            if (!image || image->size()!=QSize(page.width,page.height) || scanHash(*image)!=expected) return result;
+            if (!image || image->size()!=QSize(page.width,page.height) || scanHash(*image)!=scan.hash) return result;
             const auto original=page;
-            const bool patterns=revisitInlinePatterns(page,*image,dictionary,unicode,token);
-            if (revisitSubscripts(page,*image,dictionary,token) || patterns) {
+            const bool patterns=earlier && revisitInlinePatterns(page,*image,dictionary,unicode,token);
+            const bool pairs=revisitInlinePairs(page,*image,dictionary,scan.pairs,token);
+            const bool scripts=earlier && revisitSubscripts(page,*image,dictionary,token);
+            if (!token.stop_requested() && (pairs || scripts || patterns)) {
                 core::attachRecognitionCoordinates(page);
                 result.beforeReview=original;
                 result.outcome=std::move(page);
@@ -953,7 +966,7 @@ void DocumentProcessor::reviewNextBatchPage()
             return result;
         };
         ocrWatcher.setFuture(QtConcurrent::run(std::move(review)));
-        emit recognitionStage(number,tr("Checking subscripts against later pages"),reviewIndex,batchPages.size()-1);
+        emit recognitionStage(number,tr("Checking scripts against the book"),reviewIndex,batchPages.size());
         return;
     }
     batchPages.clear();
@@ -987,6 +1000,7 @@ void DocumentProcessor::prepareBatchImage(const QString &path)
 void DocumentProcessor::finishBatchError(const QString &message)
 {
     batchPages.clear();
+    batchScans.clear();
     job = Job::None;
     emit busyChanged(false);
     emit failed(message);
@@ -1005,6 +1019,7 @@ void DocumentProcessor::cancel()
     }
     cancellationRequested = false;
     batchPages.clear();
+    batchScans.clear();
     job = Job::None;
     emit busyChanged(false);
     emit cancelled();

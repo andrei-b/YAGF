@@ -39,7 +39,7 @@ class CandidateReader(nn.Module):
         return torch.split(self.predict(features), (len(GLYPHS), len(GLYPHS), 3), dim=1)
 
 
-def synthetic(rng, families):
+def synthetic(rng, families, *, focus=False):
     """Print pairs at varying weights, sometimes cutting off strokes or adding a neighbor."""
     letters = string.ascii_letters
     digits = string.digits
@@ -49,6 +49,15 @@ def synthetic(rng, families):
         script = families[1] if family == 0 and rng.random() < .75 else face
         body = rng.choice(letters+digits)
         mark = rng.choice(letters+digits*2+"ijmnklr")
+        # Mix hard negatives with full-alphabet pairs. Draw the other
+        # letter independently to avoid memorizing specific expressions.
+        if focus and rng.random() < .62:
+            if family >= 4 and rng.random() < .18:
+                body = rng.choice(rng.choice(("LΛA", "σoO", "νv", "γy", "κk")))
+            elif rng.random() < .36:
+                body = rng.choice(rng.choice(("WVMN", "xyvw", "IJLT", "1lIt", "mnru", "CGOS")))
+            else:
+                mark = rng.choice(rng.choice(("CcOo", "R1Il", "ijtl", "mnra", "0CO", "2zZ", "kKxX")))
         if rng.random() < .07 and family >= 4:
             if rng.random() < .5:
                 body = rng.choice(list(face))
@@ -153,7 +162,9 @@ def main():
     parser.add_argument("--threads", type=int, default=3)
     parser.add_argument("--epochs", type=int, default=30)
     parser.add_argument("--seed", type=int, default=887)
-    parser.add_argument("--resume", type=Path, help="continue from a training checkpoint")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--resume", type=Path, help="continue from a training checkpoint")
+    mode.add_argument("--focus-from", type=Path, help="fine-tune a checkpoint on easily confused glyphs")
     args = parser.parse_args()
     if args.epochs < 1 or args.threads < 1 or (args.additional_gtdb and not args.gtdb):
         parser.error("use positive epochs and threads and provide --gtdb for additional articles")
@@ -161,14 +172,18 @@ def main():
     cv2.setNumThreads(1)
     rng = random.Random(args.seed)
     torch.manual_seed(args.seed)
-    simulated = synthetic(rng, list(fonts(args.tex)))
     real = list(real_samples(args))
     print("Training crops:", len(real), flush=True)
     model = CandidateReader().to(memory_format=torch.channels_last)
-    opt = torch.optim.AdamW(model.parameters(), lr=.0025)
+    focus = args.focus_from is not None
+    if focus:
+        weights = torch.load(args.focus_from, map_location="cpu", weights_only=True)
+        model.load_state_dict(weights["model"])
+    opt = torch.optim.AdamW(model.parameters(), lr=.00025 if focus else .0025)
     start = 0
     if args.resume:
         checkpoint = torch.load(args.resume, map_location="cpu", weights_only=True)
+        focus = checkpoint.get("focus", False)
         model.load_state_dict(checkpoint["model"])
         opt.load_state_dict(checkpoint["optimizer"])
         start = checkpoint["epoch"]
@@ -176,6 +191,7 @@ def main():
         torch.set_rng_state(checkpoint["torch"])
         if start >= args.epochs:
             parser.error("--epochs must be greater than the completed epoch count")
+    simulated = synthetic(rng, list(fonts(args.tex)), focus=focus)
     for epoch in range(start, args.epochs):
         if epoch in {int(args.epochs*.68), int(args.epochs*.89)}:
             opt.param_groups[0]["lr"] *= .3
@@ -198,7 +214,7 @@ def main():
             matches += (top[:120] == target[:120]).all(1).sum().item()
         print(epoch+1, round(matches/(batches*120), 4), flush=True)
         if (epoch+1) % 5 == 0 or epoch+1 == args.epochs:
-            torch.save({"model": model.state_dict(), "optimizer": opt.state_dict(), "epoch": epoch+1,
+            torch.save({"model": model.state_dict(), "optimizer": opt.state_dict(), "epoch": epoch+1, "focus": focus,
                         "rng": rng.getstate(), "torch": torch.get_rng_state()}, args.output.with_suffix(".pt"))
             export(model, args.output)
 

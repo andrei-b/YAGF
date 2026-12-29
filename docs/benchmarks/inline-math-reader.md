@@ -10,7 +10,7 @@ For a low-confidence word containing parentheses, YAGF also reads the ink betwee
 
 ## Run locally
 
-The standard installation includes the paired ONNX model, the stem verifier and the whole-crop candidate model. It embeds the Python helper. The paired model combines a sequence reader, a glyph classifier and a joint base and script classifier. Keep inline script refinement enabled. When running from the build directory, set the path explicitly.
+The standard installation includes the paired ONNX model, the stem verifier, two whole-crop classifiers and the candidate ranker. It embeds the Python helper. The paired model combines a sequence reader, a glyph classifier and a joint base and script classifier. Keep inline script refinement enabled. When running from the build directory, set the path explicitly.
 
 ```sh
 YAGF_INLINE_MATH_MODEL="$PWD/models/inline-book-paired.onnx" ./out/yagf2
@@ -382,3 +382,59 @@ Reaching 99.5% on the full crop set requires 1,455 exact matches. Of the 128 rem
 On the 148 marked pairs from pages 99–108, both isolated recognition and the final page text went from 147 to 148 correct. The isolated reader stopped appending a comma to `\lambda_{n}` after a second reading without a narrow fragment at the right edge. For page text, the reader isolated a parenthesized pair at the beginning of a longer formula. The leading bracket touched the letter at the usual threshold. Darker strokes separated them. Two other printed examples matched in appearance, text OCR, formula OCR and the inner neural reading. Only the subscript changed, from `j_{+}` to `j_{i}` on page 100. The previous formula remains available for review.
 
 The page replay reused the saved text OCR, layout and formula inputs on pages 79 and 99–125. This was the only change to extracted text on those 28 pages. The 126 subscripts and 22 superscripts are selected locations. Their scores exclude other characters in each formula, unmarked expressions and errors in prose.
+
+## Book context and focused recognition
+
+The reader compares the base and script with examples from this document. It checks typeface, size, vertical displacement and the two normalized images. A new hint requires one human-reviewed match or two nonoverlapping printed examples. The target cannot count itself. A close competing label suppresses the hint. The dictionary retains up to 512 examples of each script position. The application passes the matching labels to the local reader for this invocation only.
+
+The crop search can add a detached dot or one uniquely positioned index beside an isolated base. Only the foreground of the recovered component is added. The original scan stays at its existing resolution. Neighboring word boxes, manual regions and protected words block growth. The reader retains the original crop as a check on the expanded view.
+
+The small ranking network has two hidden layers of 48 and 24 units. It scores the candidate's visual evidence, measured layout, agreement across retries, character classes and book support. Its output can reorder the readings but cannot authorize a text edit by itself. A separate position check can recover a missing script or correct the direction of a script when two retries agree with both whole-crop classifiers. Changing the mark and its position together also requires strong agreement from the two segmented classifiers.
+
+During batch review the application uses the completed dictionary without adding inferred repairs. It saves up to five choices per eligible unresolved word and checks the scan hash, word identity, source text, bounds and previous suggestion before applying a result. A supported runner-up can become a review suggestion. Only an unambiguous original first reading can update text automatically. Batch review makes no further OCR calls.
+
+### Training and deployment
+
+The focused classifier starts from the 30-epoch checkpoint above. Eight additional epochs used 69,120 synthetic pairs plus 4,608 draws from the real training pool. The generator emphasizes confusions such as `C/c`, `R/1`, `W/V`, `n/a` and `L/Λ` while retaining general examples. The ranker used 7,575 eligible training crops, 28,616 candidate rows and 11,251 positive labels. Training included simulated matching and conflicting book hints. The runtime keeps the original classifier because replacing it with the fine-tuned classifier caused regressions.
+
+```sh
+python tools/train_inline_candidates.py models/inline-focus.onnx \
+  --focus-from models/inline-candidates.pt --epochs 8 --seed 4701 --threads 3 \
+  --tex /usr/share/texlive/texmf-dist/fonts/type1/public/amsfonts \
+  --manifest /path/to/IBEM/example-candidates.json \
+  --gtdb /path/to/gtdb-inline-scripts --additional-gtdb /path/to/gtdb-mixed-round2
+python tools/train_inline_ranker.py models/inline-ranker.onnx \
+  --model models/inline-book-paired.onnx \
+  --tex /usr/share/texlive/texmf-dist/fonts/type1/public/amsfonts \
+  --manifest /path/to/IBEM/example-candidates.json \
+  --gtdb /path/to/gtdb-inline-scripts --additional-gtdb /path/to/gtdb-mixed-round2
+```
+
+The focused ONNX file adds 4,948,239 bytes and the ranker adds 16,043 bytes. The five deployed models total 21,748,006 bytes. If either additional file is absent, inference uses the previous candidate decoder.
+
+### Regression comparison with `21afe71`
+
+| Sample | Earlier exact | New exact | New top five |
+| --- | ---: | ---: | ---: |
+| Original GTDB | 365/379 | 366/379 | 371/379 |
+| IBEM | 82/97 | 82/97 | 82/97 |
+| Additional GTDB | 562/654 | 569/654 | 593/654 |
+| PDF test pages | 325/332 | 327/332 | 329/332 |
+| Total | 1,334/1,462 (91.24%) | 1,344/1,462 (91.93%) | 1,375/1,462 (94.05%) |
+
+These are exact readings above the 0.8 math threshold. The reader gained ten first choices and lost none. Subscript cases improved from 1,071 to 1,079 of 1,176. Superscript cases improved from 236 to 238 of 253. Prose false positives stayed at 87 of 1,848. The separate later PDF set improved from 173 to 174 of 188, with six false positives among 359 controls. Development crops improved from 715 to 727 of 821.
+
+The fixed crops lack neighboring scan pixels and book hints, so these numbers measure the local reader. These examples informed the decoding safeguards. They measure regression performance on familiar material. An independent set of unseen books would be needed to estimate generalization. The 99.5% target requires 1,455 exact readings here. Of the 118 remaining misses, 31 contain the correct candidate in the first five.
+
+The Knots comparison kept all 148 marked pairs correct in isolation and in the page text. Across 28 replayed scans (79 and 99–125), the extracted text was unchanged. The additional book review considered five unresolved words and made no changes. Six equation retries on scans 108, 112, 114 and 119 still had no valid reading in either version. The replay used cached OCR, layout and formula inputs. It does not measure full-book or whole-page accuracy.
+
+### Crop recovery on known GTDB locations
+
+This experiment holds the new reader fixed. It uses the two GTDB sets above and the original line images. For the damaged view, move the right edge of each pair box left by 30% of its index width, rounded to the nearest pixel. Compare the raw reading with the reading from each recovered crop. Keep the higher confidence when both views pass the 0.8 math gate and have a reading, with ties going to the recovered view. Otherwise keep the raw result.
+
+| Pair boxes | Raw | Crossing strokes only | Extended search |
+| --- | ---: | ---: | ---: |
+| Original | 935/1,033 | 952/1,033 | 953/1,033 |
+| Artificially clipped | 760/1,033 | 873/1,033 | 881/1,033 |
+
+The extended search gained one original and eight clipped pairs over the previous search, with no losses in either comparison. This probe assumes the position of each pair is known. It does not apply the application's word ownership, protected region, dictionary or automatic editing checks.

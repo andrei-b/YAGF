@@ -206,7 +206,8 @@ void learnRuns(const OcrWord &word, int page, const QImage &gray, BookSubscripts
             const auto body=ink[offset+s.start-1].box, mark=ink[offset+s.start].box;
             book.examples.append({run.text[s.start-1],'i',shape(gray,body),shape(gray,mark),
                 body.size(),mark.size(),(mark.bottom()-body.bottom())/double(body.height()),
-                page,word.fontFamily,word.bold,word.italic,word.reviewed || word.confidence>=80,false});
+                page,word.fontFamily,word.bold,word.italic,word.reviewed || word.confidence>=80,false,
+                body | mark,word.reviewed});
         }
         book.runs.append(std::move(run));
     }

@@ -503,29 +503,64 @@ QVector<QRect> inkComponents(const QImage &gray, QRect area, int threshold)
     return boxes;
 }
 
-QRegion completeInlineStrokes(const QImage &gray, QRect box)
+QRegion completeInlineStrokes(const QImage &gray, QRect box, bool expectScript)
 {
     QRegion shape(box);
     if (gray.format()!=QImage::Format_Grayscale8 || !gray.rect().contains(box) ||
-        box.height()<6 || box.width()<3 || !hasInk(gray,shape-box.adjusted(1,1,-1,-1),175))
+        box.height()<6 || box.width()<3 || (!expectScript && !hasInk(gray,shape-box.adjusted(1,1,-1,-1),175)))
         return shape;
 
     // A clipped script is often less than half the height of its base.
     // Reject strokes continuing outside the search window or mostly outside
     // the OCR box. In particular, never follow a rule across the page.
     const int margin=std::clamp(box.height()*2/5,3,48);
-    const auto window=gray.rect().intersected(box.adjusted(-margin,-margin,margin,margin));
+    const auto window=gray.rect().intersected(box.adjusted(-margin,-margin,expectScript ? 2*margin : margin,margin));
     cv::Mat labels;
     const auto data=components(gray,window,-1,&labels);
+    // A clipped dot can be separated from its stem by white space. An
+    // entire index can also fall just outside a tight single-letter box.
+    // Only extend to a unique match. Do not copy its bounding rectangle.
+    int detached=-1;
+    if (expectScript && data.glyphs.size()<=24) {
+        const double h=box.height();
+        QVector<QRect> letters;
+        for (const auto &g : data.glyphs)
+            if (box.contains(g.box.center()) && g.box.height()>=.25*h) letters.append(g.box);
+        std::ranges::sort(letters,{},&QRect::left);
+        for (int i=0;i<data.glyphs.size();++i) {
+            const auto &[r,ink]=data.glyphs[i];
+            if (box.intersects(r) || ink<2 || !window.adjusted(1,1,-1,-1).contains(r)) continue;
+            bool plausible=false;
+            if (letters.size()==2) {
+                const auto stem=letters.last();
+                plausible=stem.width()<=.4*h && stem.height()<=.65*h &&
+                    r.width()<=.23*h && r.height()<=.23*h &&
+                    std::abs(r.center().x()-stem.center().x())<=.16*h &&
+                    r.bottom()<stem.top() && r.bottom()>=stem.top()-.35*h;
+            } else if (letters.size()==1) {
+                const auto base=letters.first();
+                const double shift=(r.center().y()-base.center().y())/h;
+                plausible=base.height()>=.7*h && r.left()>base.right() &&
+                    r.left()-base.right()<=.31*h && r.width()>=.12*h && r.width()<=.65*h &&
+                    r.height()>=.28*h && r.height()<=.75*h &&
+                    ((shift>=.26 && r.bottom()>base.bottom()) || (shift<=-.26 && r.top()<base.top()));
+            }
+            if (!plausible) continue;
+            if (detached>=0) { detached=-1; break; }
+            detached=i;
+        }
+    }
     for (int i=0; i<data.glyphs.size(); ++i) {
         const auto &[bounds,ink]=data.glyphs[i];
-        if (box.contains(bounds) || !box.intersects(bounds) || ink<5 ||
-            !window.adjusted(1,1,-1,-1).contains(bounds)) continue;
+        if (box.contains(bounds) || !window.adjusted(1,1,-1,-1).contains(bounds)) continue;
         const int label=i+1;
-        const auto inside=bounds.intersected(box);
-        const cv::Rect overlap(inside.x()-window.x(),inside.y()-window.y(),inside.width(),inside.height());
-        const int kept=cv::countNonZero(labels(overlap)==label);
-        if (kept<3 || kept*3<ink) continue;
+        if (i!=detached) {
+            if (!box.intersects(bounds) || ink<5) continue;
+            const auto inside=bounds.intersected(box);
+            const cv::Rect overlap(inside.x()-window.x(),inside.y()-window.y(),inside.width(),inside.height());
+            const int kept=cv::countNonZero(labels(overlap)==label);
+            if (kept<3 || kept*3<ink) continue;
+        }
         // Only add runs of the crossing component. A rectangular extension
         // can also pick up detached pieces of the next word.
         for (const auto &strip : QRegion(bounds)-box) {

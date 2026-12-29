@@ -96,6 +96,10 @@ private:
     void startOcrImage(const QString &path, const QImage &image, OcrOptions options,
                        const QRect &region, bool batch, bool splitOnly = false, QVector<core::ImageRegion> selected = {}, std::optional<OcrService> tableService = {}, const QString &blockId = {});
 
+    struct BatchScan {
+        QByteArray hash;
+        QVector<PendingInlinePair> pairs;
+    };
     struct OcrJobResult {
         std::expected<core::OcrPage, OcrError> outcome;
         core::OcrPage historyPage;
@@ -105,7 +109,7 @@ private:
         QString blockId;
         QVector<core::ImageRegion> selected;
         std::optional<BookSubscripts> subscripts;
-        QByteArray scanHash;
+        BatchScan scan;
         std::optional<core::OcrPage> beforeReview;
     };
 
@@ -137,7 +141,7 @@ private:
     QVector<BatchPageOptions> batchPages;
     qsizetype batchIndex = 0;
     qsizetype reviewIndex = 0;
-    QHash<int,QByteArray> batchScans;
+    QHash<int,BatchScan> batchScans;
     QSize batchSourceSize;
     core::CoordinatePipeline batchCoordinates;
     QHash<int, int> renderedDpis;

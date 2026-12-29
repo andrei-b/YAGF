@@ -6,6 +6,7 @@
 
 namespace yagf::processing {
 struct BookSubscripts;
+struct PendingInlinePair;
 inline constexpr auto inlineMathEngine = "inline-math-onnx";
 QString inlineMathModelPath();
 
@@ -24,5 +25,5 @@ struct InlineMathCrop {
 // Keep ambiguous readings as alternatives and the book dictionary read-only.
 std::expected<void, OcrError> suggestInlineMath(
     const QString &model, core::OcrPage &page, const QImage &image, const QVector<InlineMathCrop> &crops,
-    const BookSubscripts *book, std::stop_token stop);
+    const BookSubscripts *book, std::stop_token stop, QVector<PendingInlinePair> *pending = nullptr);
 }

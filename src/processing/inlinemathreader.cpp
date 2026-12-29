@@ -11,6 +11,7 @@
 #include <QJsonDocument>
 #include <QPainter>
 #include <QProcess>
+#include <QProcessEnvironment>
 #include <QRegularExpression>
 #include <QTemporaryDir>
 #include <algorithm>
@@ -28,6 +29,36 @@ bool likelyMath(const QJsonObject &output)
 {
     const auto math = output["math"].toDouble();
     return math >= .8 && math <= 1;
+}
+
+void rememberPair(const core::OcrWord &word, const QJsonObject &output, QVector<PendingInlinePair> &pending)
+{
+    if (word.reviewed || word.layoutBlock || word.geometryInferred || word.text!=word.originalText ||
+        !word.scripts.isEmpty() || word.text.size()<2 || word.text.size()>3 ||
+        !word.text[0].isLetter() || !word.text[1].isLetterOrNumber() ||
+        (word.text.size()==3 && !QStringLiteral(".,").contains(word.text[2])) ||
+        (!word.alternative.text.isEmpty() && word.alternative.engine!=inlineMathEngine) ||
+        !likelyMath(output) || output["math"].toDouble()<.98) return;
+    static const QRegularExpression pair(R"(^([a-zA-Z]|\\[a-zA-Z]+)\s*([_^])\{([a-zA-Z0-9]|\\[a-zA-Z]+)\}$)");
+    PendingInlinePair saved{word.id,word.text,word.alternative.text,word.bounds,{}};
+    const auto choices=output["readings"].toArray();
+    for (int j=0; j<choices.size() && j<5; ++j) {
+        const auto choice=choices[j].toObject();
+        const auto latex=choice["text"].toString();
+        const auto confidence=choice["confidence"].toDouble();
+        if (confidence<.55 || confidence>1 || latex.size()>48 || choice["stem"].toBool()) continue;
+        const auto match=pair.match(latex);
+        if (!match.hasMatch()) continue;
+        const auto base=core::unicodeMath(match.captured(1));
+        const auto mark=core::unicodeMath(match.captured(3));
+        if (!base || *base!=word.text.left(1) || !mark || mark->size()!=1 || !mark->front().isLetterOrNumber()) continue;
+        const bool strong=j==0 && confidence>=.95 && std::ranges::none_of(choices,[&](const auto &other) {
+            return other.toObject()["text"].toString()!=latex &&
+                   other.toObject()["confidence"].toDouble()>confidence-.10;
+        });
+        saved.choices.append({*base+match.captured(2)+*mark,latex,strong});
+    }
+    if (!saved.choices.isEmpty()) pending.append(std::move(saved));
 }
 
 Reading selectReading(const QJsonObject &output, const QRect &box, const QImage &gray,
@@ -275,7 +306,8 @@ QString inlineMathModelPath()
 }
 
 std::expected<void,OcrError> suggestInlineMath(const QString &model, core::OcrPage &page,
-    const QImage &image, const QVector<InlineMathCrop> &crops, const BookSubscripts *book, std::stop_token stop)
+    const QImage &image, const QVector<InlineMathCrop> &crops, const BookSubscripts *book, std::stop_token stop,
+    QVector<PendingInlinePair> *pending)
 {
     if (crops.isEmpty()) return {};
     if (stop.stop_requested()) return std::unexpected(OcrError{{},true});
@@ -321,6 +353,23 @@ std::expected<void,OcrError> suggestInlineMath(const QString &model, core::OcrPa
             return std::unexpected(OcrError{QStringLiteral("Could not save an inline math crop.")});
     }
     QProcess process;
+    QJsonObject hints;
+    if (book && (!book->examples.isEmpty() || !book->powers.isEmpty())) {
+        if (gray.isNull()) gray=image.convertToFormat(QImage::Format_Grayscale8);
+        for (int i=0;i<crops.size();++i) {
+            const auto &crop=crops[i];
+            if (crop.formulaIndex>=0 || crop.words.size()!=1) continue;
+            const auto &word=page.words[crop.words.first()];
+            for (int view : {i,originals[i]}) {
+                if (view<0 || views[view].rectCount()!=1) continue;
+                const auto hint=bookPairCandidate(gray,views[view].boundingRect(),word,page.number,*book);
+                if (!hint.isEmpty()) hints.insert(QString::number(view),hint);
+            }
+        }
+    }
+    auto env=QProcessEnvironment::systemEnvironment();
+    env.insert("YAGF_INLINE_PAIR_HINTS",QString::fromUtf8(QJsonDocument(hints).toJson(QJsonDocument::Compact)));
+    process.setProcessEnvironment(env);
     process.start(python,args);
     if (!process.waitForStarted(3000)) return std::unexpected(OcrError{process.errorString()});
     QElapsedTimer timer;
@@ -339,8 +388,6 @@ std::expected<void,OcrError> suggestInlineMath(const QString &model, core::OcrPa
     const auto outputs=QJsonDocument::fromJson(process.readAllStandardOutput()).array();
     if (outputs.size()!=views.size())
         return std::unexpected(OcrError{QStringLiteral("Unexpected inline math reader output.")});
-    if (gray.isNull() && book && (!book->examples.isEmpty() || !book->powers.isEmpty()))
-        gray=image.convertToFormat(QImage::Format_Grayscale8);
     for (int i=0; i<crops.size(); ++i) {
         const auto &crop=crops[i];
         auto &anchor=page.words[crop.words.first()];
@@ -395,8 +442,8 @@ std::expected<void,OcrError> suggestInlineMath(const QString &model, core::OcrPa
                 continue;
             }
         }
-        if (!likelyMath(output)) continue;
-        auto best=selectReading(output,crop.shape.boundingRect(),gray,book,anchor);
+        if (!likelyMath(output) && originals[i]<0) continue;
+        auto best=likelyMath(output) ? selectReading(output,crop.shape.boundingRect(),gray,book,anchor) : Reading{};
         if (originals[i]>=0) {
             // Recovering a stroke cannot turn rejected prose into a formula.
             // Compare the two views against their own book evidence.
@@ -457,6 +504,14 @@ std::expected<void,OcrError> suggestInlineMath(const QString &model, core::OcrPa
     }
     if (book && !gray.isNull())
         checkRepeatedArguments(page,crops,arguments,views,outputs,gray,*book);
+    if (pending) for (int i=0; i<crops.size() && pending->size()<128; ++i) {
+        const auto &crop=crops[i];
+        if (crop.words.size()!=1 || crop.formulaIndex>=0 || !crop.measured.run.isEmpty()) continue;
+        const auto &word=page.words.at(crop.words.first());
+        // Only replay readings of exactly the same, unmasked ink.
+        if (crop.shape==QRegion(word.bounds))
+            rememberPair(word,outputs[i].toObject(),*pending);
+    }
     return {};
 }
 }

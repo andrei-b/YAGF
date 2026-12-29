@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import os
 from pathlib import Path
 import re
 import string
@@ -27,6 +28,7 @@ SCHEMA = "yagf-inline-v2:" + GLYPHS + ":" + ",".join(ROLES)
 GLYPH_SCHEMA = "yagf-glyph-v1:" + GLYPHS
 PAIR_SCHEMA = "yagf-pair-v1:" + GLYPHS
 CANDIDATE_SCHEMA = "yagf-candidates-v1:" + GLYPHS + ":" + ",".join(ROLES)
+RANK_SCHEMA = "yagf-pair-rank-v1"
 PAIR_TEXT = re.compile(r"([a-zA-Z0-9]|\\[a-zA-Z]+) ?([_^])\{([a-zA-Z0-9]|\\[a-zA-Z]+)\}")
 SYMBOLS = {latex_name: char for char, latex_name in COMMANDS.items()}
 
@@ -803,8 +805,193 @@ def rank_pairs(result, votes, retries, evidence):
     return {**result, "readings": ranked}
 
 
+def hinted_pair(result, votes, focused, hint):
+    """Recover a missing mark for review if the book and both visual models agree."""
+    readings = result["readings"]
+    if (len(hint) != 3 or hint[1] not in "_^" or result["math"] < .98 or
+            any(c not in GLYPHS or not operand(c) for c in hint[::2]) or
+            (readings and (readings[0]["text"] != hint[0] or readings[0].get("stem")))):
+        return result
+    role = 1 if hint[1] == "_" else 2
+    for base, mark, position in (votes, focused):
+        if (position[role] < .95 or base[GLYPHS.index(hint[0])] < .70 or
+                mark[GLYPHS.index(hint[2])] < .30):
+            return result
+    text = latex([token(hint[0]), token(hint[2], ROLES[role])])
+    return {**result, "readings": [{"text": text, "confidence": .80},
+                                   *(r for r in readings if r["text"] != text)][:5]}
+
+
+def verify_placement(result, votes, retries, evidence, focused):
+    """Recheck a missing or displaced script against independent measurements."""
+    readings = result["readings"]
+    if not readings or readings[0].get("stem") or result["math"] < .98:
+        return result
+    text = readings[0]["text"]
+    pair = parse_pair(text)
+    if not pair and (len(text) != 1 or not operand(text)):
+        return result
+    base = pair[0] if pair else text
+    role = int(votes[2].argmax())
+    if not role or min(votes[2][role], focused[2][role]) < .98 or (pair and role == pair[2]):
+        return result
+    detail, joint, _ = evidence.get(role, (None, None, None))
+    mark = int(focused[1].argmax())
+    if not pair:
+        if detail is None or min(votes[0].max(), focused[0].max()) < .9:
+            return result
+        if any(GLYPHS[model[0].argmax()] != base for model in (votes, focused)):
+            return result
+        local = int(joint[1].argmax())
+        if joint[1][local] >= .98 and detail[1][local] >= .8:
+            mark = local
+        elif (votes[1][mark] < .65 or focused[1][mark] < .75 or
+              (joint[1].max() > .75 and mark != local)):
+            return result
+    else:
+        # A role disagreement needs two matching retries. Keep the same
+        # base, and require measured ink for a simultaneous change of mark.
+        if readings[0]["confidence"] >= .85:
+            return result
+        if GLYPHS[mark] != pair[1] and (detail is None or
+                min(detail[1][mark], joint[1][mark], votes[1][mark], focused[1][mark]) < .90):
+            return result
+        if sum(bool(r["math"] >= .9 and r["readings"] and not r["readings"][0].get("stem") and
+                    parse_pair(r["readings"][0]["text"]) == (base, GLYPHS[mark], role))
+               for r in retries) < 2:
+            return result
+    if not operand(GLYPHS[mark]):
+        return result
+    proposal = latex([token(base), token(GLYPHS[mark], ROLES[role])])
+    return {**result, "readings": [{"text": proposal, "confidence": .80},
+                                   *(r for r in readings if r["text"] != proposal)][:5]}
+
+
+def candidate_features(result, votes, retries, evidence, focused, hint=""):
+    """Score only single pairs. Never replace both glyphs or switch script roles."""
+    readings = result["readings"]
+    if (result["math"] < .8 or not readings or readings[0].get("stem") or
+            not (pair := parse_pair(readings[0]["text"]))):
+        return []
+    body, mark, role = pair
+    labels = {}
+    for row in readings:
+        choice = parse_pair(row["text"])
+        if choice and choice[2] == role:
+            labels.setdefault(choice, row["confidence"])
+    details = evidence.get(role)
+    if details:
+        local, joint, layout = details
+    else:
+        local = joint = np.zeros((2, len(GLYPHS)), np.float32)
+        layout = (0., 0., 0., 0.)
+    if (len(hint) == 3 and hint[1] == "_^"[role-1] and
+            hint[0] in GLYPHS and hint[2] in GLYPHS and operand(hint[0]) and operand(hint[2])):
+        labels.setdefault((hint[0], hint[2], role), .65)
+    for i, dist in enumerate(votes[:2]):
+        for probabilities_ in (dist, focused[i], joint[i], local[i]):
+            k = int(probabilities_.argmax())
+            if probabilities_[k] >= .28 and operand(GLYPHS[k]):
+                labels.setdefault((body if i else GLYPHS[k], GLYPHS[k] if i else mark, role), .25)
+    variants = [parse_pair(r["readings"][0]["text"]) for r in retries
+                if r["math"] >= .8 and r["readings"] and not r["readings"][0].get("stem")]
+    rows = []
+    for choice, confidence in labels.items():
+        a, b, _ = choice
+        if a != body and b != mark:
+            continue
+        supported = hint == a+"_^"[role-1]+b
+        vector = [choice == pair, confidence, readings[0]["confidence"], result["math"],
+                  votes[2][role], details is not None, len(variants)/4, variants.count(choice)/4,
+                  supported, bool(hint), focused[2][role], *layout]
+        for i, c in enumerate((a, b)):
+            k = GLYPHS.index(c)
+            vector.extend([c == pair[i], c.isdigit(), c.isupper(), c.isascii(),
+                           sum(v is not None and v[i] == c for v in variants)/4])
+            for dist in (votes[i], focused[i], joint[i], local[i]):
+                vector.extend([dist[k], dist.max(), dist[k] == dist.max()])
+        rows.append((choice, vector))
+    return rows
+
+
+def promotion_threshold(pair, choice, votes, retries, evidence, focused, hint, confidence):
+    """Return a minimum ranker score, or infinity if a change is unsafe."""
+    a, b, role = choice
+    supported = hint == a+"_^"[role-1]+b
+    if supported:
+        return .70
+    if confidence >= .90:
+        return np.inf
+    change = int(a == pair[0])
+    index = GLYPHS.index((a, b)[change])
+    # The whole-crop models share a training lineage. For a raised
+    # character, also require a vote from a separately segmented glyph.
+    visual = False
+    if role in evidence:
+        detail, joint, _ = evidence[role]
+        visual = max(detail[change][index], joint[change][index]) >= .75
+    old, new = pair[change], (a, b)[change]
+    whole = min(votes[change][index], focused[change][index])
+    repeats = any(r["math"] >= .8 and r["readings"] and not r["readings"][0].get("stem") and
+                  parse_pair(r["readings"][0]["text"]) == choice for r in retries)
+    # Case alone is particularly ambiguous on a small subscript. A digit
+    # must not turn into a similarly shaped letter on a single model vote.
+    if old.isdigit() and new.isalpha() and not repeats:
+        return np.inf
+    if not change and old.isalpha() != new.isalpha():
+        return np.inf
+    if role in evidence:
+        if change and old.lower() == new.lower() and not repeats and whole < .98:
+            return np.inf
+        # A clipped tail on a Greek letter can look like a Latin capital
+        # in both whole-crop models. Protect the intact segmented reading.
+        if joint[change][GLYPHS.index(old)] >= .90 and not (repeats and whole >= .95):
+            return np.inf
+        if change and new.isalpha() and not (visual or repeats):
+            return np.inf
+    if role == 1 and whole >= .70:
+        return .75
+    return .93 if visual else np.inf
+
+
+def choose_candidate(result, rows, scores, votes, retries, evidence, focused, hint):
+    """Keep the original on disagreement. Cap new proposals below auto-edit confidence."""
+    if len(rows) < 2:
+        return result
+    order = np.argsort(-scores, kind="stable")
+    winner = order[0]
+    promote = (winner != 0 and result["math"] >= .98 and scores[winner]-scores[order[1]] >= .30 and
+               scores[winner] >= promotion_threshold(rows[0][0], rows[winner][0], votes, retries, evidence,
+                                                     focused, hint, result["readings"][0]["confidence"]))
+    if not promote:
+        winner = 0
+    selected = rows[winner][0]
+    existing = {r["text"]: r for r in result["readings"]}
+    ranked = []
+    for k in dict.fromkeys([winner, 0, *order]):
+        a, b, role = rows[k][0]
+        if a != selected[0] and b != selected[1]:
+            continue
+        text = latex([token(a), token(b, ROLES[role])])
+        entry = dict(existing.get(text, {}))
+        if k == winner and promote:
+            entry = {"text": text, "confidence": min(.92, float(scores[k]))}
+        elif not entry:
+            if scores[k] < .02 and hint != a+"_^"[role-1]+b:
+                continue
+            entry = {"text": text, "confidence": min(.84, float(scores[k]))}
+        if a != selected[0]:
+            entry["alternate"] = "base"
+        else:
+            entry.pop("alternate", None)
+        ranked.append(entry)
+        if len(ranked) == 5:
+            break
+    return {**result, "readings": ranked}
+
+
 class Reader:
-    def __init__(self, path):
+    def __init__(self, path, *, training_ranker=False):
         import onnxruntime as ort
         options = ort.SessionOptions()
         options.intra_op_num_threads = 2
@@ -829,8 +1016,19 @@ class Reader:
             self.candidates = ort.InferenceSession(str(candidate), options, providers=["CPUExecutionProvider"])
             if self.candidates.get_modelmeta().custom_metadata_map.get("candidate_schema") != CANDIDATE_SCHEMA:
                 raise ValueError("incompatible inline candidate classifier")
+        ranker = Path(path).with_name("inline-ranker.onnx")
+        focus = Path(path).with_name("inline-focus.onnx")
+        self.ranker = self.focus = None
+        if self.candidates and focus.is_file() and (ranker.is_file() or training_ranker):
+            self.focus = ort.InferenceSession(str(focus), options, providers=["CPUExecutionProvider"])
+            if self.focus.get_modelmeta().custom_metadata_map.get("candidate_schema") != CANDIDATE_SCHEMA:
+                raise ValueError("incompatible focused inline classifier")
+        if self.focus and not training_ranker:
+            self.ranker = ort.InferenceSession(str(ranker), options, providers=["CPUExecutionProvider"])
+            if self.ranker.get_modelmeta().custom_metadata_map.get("rank_schema") != RANK_SCHEMA:
+                raise ValueError("incompatible inline candidate ranker")
 
-    def read(self, pixels):
+    def read(self, pixels, hints=None):
         evidence = []
         results = self._pass(pixels, evidence) if self.pairs and self.candidates is not None else self._pass(pixels)
         if not self.glyphs:
@@ -859,10 +1057,10 @@ class Reader:
         if self.pairs:
             self._verify_touching(pixels, results, chosen)
             if self.candidates is not None:
-                self._candidates(pixels, chosen, groups, evidence)
+                self._candidates(pixels, chosen, groups, evidence, hints)
         return chosen
 
-    def _candidates(self, pixels, chosen, groups, evidence):
+    def _candidates(self, pixels, chosen, groups, evidence, hints):
         rows, clipped = [], []
         for i, (image, result) in enumerate(zip(pixels, chosen, strict=True)):
             if result["math"] < .8:
@@ -894,8 +1092,35 @@ class Reader:
         indices, ink, widths = zip(*rows)
         inputs = {"image": np.stack(ink), "width": np.asarray(widths, np.float32)[:, None]}
         predictions = self.candidates.run(["base", "index", "role"], inputs)
-        for i, *votes in zip(indices, *map(probabilities, predictions), strict=True):
+        focused = list(map(probabilities, self.focus.run(["base", "index", "role"], inputs))) if self.focus else None
+        cases = []
+        for j, (i, *votes) in enumerate(zip(indices, *map(probabilities, predictions), strict=True)):
             chosen[i] = rank_pairs(chosen[i], votes, groups[i], evidence[i])
+            if focused is not None:
+                cases.append((i, votes, groups[i], evidence[i], [d[j] for d in focused]))
+        self._rank(chosen, cases, hints)
+
+    def _rank(self, chosen, cases, hints):
+        if self.ranker is None:
+            return
+        groups, inputs = [], []
+        for i, votes, retries, evidence, focused in cases:
+            hint = hints[i] if hints else ""
+            complete = hinted_pair(chosen[i], votes, focused, hint)
+            if complete is chosen[i]:
+                complete = verify_placement(chosen[i], votes, retries, evidence, focused)
+            if complete is not chosen[i]:
+                chosen[i] = complete
+                continue
+            rows = candidate_features(chosen[i], votes, retries, evidence, focused, hint)
+            if len(rows) > 1:
+                groups.append((i, rows, len(inputs), (votes, retries, evidence, focused, hint)))
+                inputs.extend(features for _, features in rows)
+        if not inputs:
+            return
+        scores = self.ranker.run(["score"], {"features": np.asarray(inputs, np.float32)})[0]
+        for i, rows, start, context in groups:
+            chosen[i] = choose_candidate(chosen[i], rows, scores[start:start+len(rows)], *context)
 
     def _verify_touching(self, pixels, original, chosen):
         """Check disagreements on touching scripts without boosting confidence."""
@@ -986,6 +1211,7 @@ def main():
     parser.add_argument("images", type=Path, nargs="+")
     args = parser.parse_args()
     reader = Reader(args.model)
+    hints = json.loads(os.environ.get("YAGF_INLINE_PAIR_HINTS", "{}"))
     results = [None] * len(args.images)
     for start in range(0, len(results), 32):
         batch, positions = [], []
@@ -997,7 +1223,8 @@ def main():
                     continue
                 positions.append(index)
         if batch:
-            for index, result in zip(positions, reader.read(batch), strict=True):
+            context = [hints.get(str(i), "") for i in positions]
+            for index, result in zip(positions, reader.read(batch, context), strict=True):
                 results[index] = result
     print(json.dumps(results, allow_nan=False))
 
