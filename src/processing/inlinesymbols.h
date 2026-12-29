@@ -20,8 +20,10 @@ struct InlineSymbol {
 // Baseline and midline are in page coordinates. Ink measurements are
 // independent of the character segmentation supplied by the OCR engine.
 InlineSymbol measureInlineSymbol(const QImage &gray, const core::OcrWord &word,
-                                 double height, double baseline, double midline);
-InlineSymbol measureLineSymbol(const QImage &gray, const QVector<core::OcrWord> &words, int index);
+                                 double height, double baseline, double midline,
+                                 bool allowLetterRuns = false);
+InlineSymbol measureLineSymbol(const QImage &gray, const QVector<core::OcrWord> &words, int index,
+                               bool allowLetterRuns = false);
 
 struct SymbolCrop {
     QVector<int> words;

@@ -1,5 +1,7 @@
 #include "spellingformulas.h"
 #include "nestedformula.h"
+#include "inlinemathreader.h"
+#include "pagesymbols.h"
 #include "documentprocessor.h"
 #include "spellchecker.h"
 #include "verificationqueue.h"
@@ -10,6 +12,7 @@
 #include <QFile>
 #include <QJsonDocument>
 #include <QPainter>
+#include <QScopeGuard>
 #include <QSignalSpy>
 #include <QTemporaryDir>
 #include <QtTest>
@@ -512,6 +515,397 @@ private slots:
         QVERIFY(processing::collectSpellingFormulaReadings(p,image(p),{}));
         QCOMPARE(crops().size(),2);
         for (const auto &w : p.words) QCOMPARE(w.text,"\\(\\operatorname{Ker}\\gamma\\)");
+    }
+
+    void neuralReaderOffersOnlyUnresolvedCropsAndUsesTheBook()
+    {
+        const auto oldModel=qgetenv("YAGF_INLINE_MATH_MODEL");
+        const auto oldPython=qgetenv("YAGF_INLINE_MATH_PYTHON");
+        const auto restore=qScopeGuard([&]{
+            if (oldModel.isNull()) qunsetenv("YAGF_INLINE_MATH_MODEL");
+            else qputenv("YAGF_INLINE_MATH_MODEL",oldModel);
+            if (oldPython.isNull()) qunsetenv("YAGF_INLINE_MATH_PYTHON");
+            else qputenv("YAGF_INLINE_MATH_PYTHON",oldPython);
+        });
+        const auto model=temporary.filePath("model.json");
+        const auto runner=temporary.filePath("inline-python");
+        write(runner,"#!/usr/bin/python3\nimport json,sys\n"
+            "assert sys.argv[1].endswith('inline_math.py')\n"
+            "assert len(sys.argv) in (5,6) and sys.argv[3].endswith('0.png')\n"
+            "import shutil\n"
+            "shutil.copyfile(sys.argv[4],sys.argv[2]+'.png')\n"
+            "out=json.load(open(sys.argv[2]))\n"
+            "if len(sys.argv)==6 and out:\n"
+            "    out.append(out[1])\n"
+            "    out[1]=dict(out[1],math=.97)\n"
+            "print(json.dumps(out))\n");
+        QVERIFY(QFile::setPermissions(runner,QFileDevice::ReadOwner|QFileDevice::ExeOwner));
+        write(model,R"([{"math":0.97,"readings":[{"text":"H_{7}","confidence":0.94},
+                     {"text":"H_{1}","confidence":0.69}]},
+                     {"math":0.12,"readings":[{"text":"I_{n}","confidence":0.99}]}])");
+        qputenv("YAGF_INLINE_MATH_PYTHON",QFile::encodeName(runner));
+        qputenv("YAGF_INLINE_MATH_MODEL",QFile::encodeName(model));
+        response("plain");
+        auto p=page({word("H1",10),word("In",60),word("H2",110),word("H3",160),
+                     word("H4",210),word("H5",260),word("[Burde-Murasugi",360)},"eng");
+        p.words[0].bounds={10,10,23,20};
+        p.words[2].reviewed=true;
+        p.words[3].alternative={"prior","H_{3}",{"H3"},true};
+        p.imageRegions={{"mix",image(p).rect(),{},false,"mixed"},
+                        {"manual",p.words[4].bounds,{},false,"text"}};
+        auto scan=image(p);
+        QPainter ink(&scan);
+        ink.fillRect(p.words[0].bounds,Qt::white);
+        ink.fillRect(10,10,15,16,Qt::black);
+        ink.fillRect(27,20,6,10,Qt::black);
+        ink.fillRect(100,16,2,2,Qt::black); // connected to the second word
+        ink.end();
+        processing::BookSubscripts book;
+        auto reference=page({word("\\(H_{1}\\)",10)});
+        reference.words[0].bounds=p.words[0].bounds;
+        reference.words[0].layoutBlock=true;
+        processing::refinePageSymbols(reference,scan,{},&book);
+        QCOMPARE(book.examples.size(),1);
+        auto original=p;
+        const auto run=[&]{
+            return processing::collectSpellingFormulaReadings(p,scan,{}, {},nullptr,{},&book,p.words[5].bounds);
+        };
+        auto result=run();
+        QVERIFY(result);
+        QVERIFY2(result->isEmpty(),qPrintable(result->join(' ')));
+        QCOMPARE(p.words[0].text,"H1");
+        QCOMPARE(p.words[0].alternative.engine,processing::inlineMathEngine);
+        QCOMPARE(p.words[0].alternative.text,"H_{1}");
+        QCOMPARE(p.specialistSpan(0),QVector<int>{0});
+        for (int i=1;i<p.words.size();++i)
+            QCOMPARE(p.words[i].alternative.text,original.words[i].alternative.text);
+        processing::revisitSubscripts(p,scan,book);
+        QCOMPARE(p.words[0].alternative.text,"H_{1}");
+        const auto secondCrop=[&]{ return QImage(model+".png"); };
+        QCOMPARE(secondCrop().size(),QSize(42,12));
+        QCOMPARE(secondCrop().pixelColor(41,6),QColor(Qt::black));
+        QCOMPARE(secondCrop().pixelColor(41,2),QColor(Qt::white));
+        // The same ink is unavailable when a reviewed neighbor owns it.
+        p=original;
+        p.words[2].bounds.moveLeft(101);
+        result=run();
+        QVERIFY(result && result->isEmpty());
+        QCOMPARE(secondCrop().size(),QSize(40,12));
+        p=original;
+        write(model,"[]");
+        result=run();
+        QVERIFY(result && !result->isEmpty());
+        QVERIFY(p.words[0].alternative.text.isEmpty());
+        p=original;
+        qunsetenv("YAGF_INLINE_MATH_MODEL");
+        result=run();
+        QVERIFY(result && result->isEmpty());
+        QVERIFY(p.words[0].alternative.text.isEmpty());
+    }
+
+    void automaticScriptsRequireConfidenceGeometryAndBookAgreement()
+    {
+        const auto oldPython=qgetenv("YAGF_INLINE_MATH_PYTHON");
+        const auto restore=qScopeGuard([&]{
+            if (oldPython.isNull()) qunsetenv("YAGF_INLINE_MATH_PYTHON");
+            else qputenv("YAGF_INLINE_MATH_PYTHON",oldPython);
+        });
+        const auto model=temporary.filePath("pairs.json");
+        const auto runner=temporary.filePath("pairs-python");
+        write(runner,"#!/usr/bin/python3\nimport sys\nprint(open(sys.argv[2]).read())\n");
+        QVERIFY(QFile::setPermissions(runner,QFileDevice::ReadOwner|QFileDevice::ExeOwner));
+        qputenv("YAGF_INLINE_MATH_PYTHON",QFile::encodeName(runner));
+        auto p=page({word("Hl.",10),word("S3",60)},"zz_ZZ");
+        p.words[0].bounds={10,10,30,20};
+        p.words[1].bounds={60,10,23,20};
+        auto scan=image(p);
+        scan.fill(Qt::white);
+        QPainter ink(&scan);
+        ink.fillRect(10,10,15,16,Qt::black);
+        ink.fillRect(27,20,6,10,Qt::black);
+        ink.fillRect(37,23,3,3,Qt::black);
+        ink.fillRect(60,14,15,16,Qt::black);
+        ink.fillRect(77,10,6,10,Qt::black);
+        ink.end();
+        processing::BookSubscripts book;
+        auto reference=p;
+        reference.number=2;
+        for (auto &w : reference.words) {
+            w.layoutBlock=true;
+            w.text=w.originalText=w.text=="S3" ? "\\(S^{3}\\)" : "\\(H_{1}\\)";
+        }
+        processing::refinePageSymbols(reference,scan,{},&book);
+        QCOMPARE(book.examples.size(),1);
+        QCOMPARE(book.powers.size(),1);
+        const QVector<processing::InlineMathCrop> input{{{0},p.words[0].bounds},{{1},p.words[1].bounds}};
+        const auto run=[&](core::OcrPage &copy, const processing::BookSubscripts *refs, double math, double confidence) {
+            const QString output=R"([{"math":%1,"readings":[{"text":"H_{1}","confidence":%2}]},
+                {"math":%1,"readings":[{"text":"S^{3}","confidence":%2}]}])";
+            write(model,output.arg(math).arg(confidence).toUtf8());
+            QVERIFY(processing::suggestInlineMath(model,copy,scan,input,refs,{}));
+        };
+        auto accepted=p;
+        run(accepted,&book,.99,.97);
+        QCOMPARE(accepted.words[0].htmlText(),"H<sub>1</sub>.");
+        QCOMPARE(accepted.words[1].htmlText(),"S<sup>3</sup>");
+        QCOMPARE(accepted.words[0].scripts.first().imageBox(accepted.words[0].bounds),QRect(27,20,6,10));
+        for (int i=0;i<2;++i) {
+            QCOMPARE(accepted.words[i].readingEngine,processing::inlineMathEngine);
+            QCOMPARE(accepted.words[i].sourceWordIds,p.words[i].sourceWordIds);
+            QCOMPARE(accepted.words[i].bounds,p.words[i].bounds);
+            QVERIFY(accepted.words[i].alternative.text.isEmpty());
+            QVERIFY(!accepted.words[i].reviewed);
+        }
+        processing::BookSubscripts empty;
+        processing::refinePageSymbols(accepted,scan,{},&empty);
+        QVERIFY(empty.examples.isEmpty() && empty.powers.isEmpty());
+        for (int reason=0;reason<4;++reason) {
+            auto copy=p;
+            auto refs=book;
+            if (reason==3) {
+                auto competing=refs.examples.front();
+                competing.index='7';
+                refs.examples.append(competing);
+                refs.powers.first().confirmed=false;
+            }
+            run(copy,reason==0 ? nullptr : &refs,reason==1 ? .94 : .99,reason==2 ? .90 : .97);
+            QCOMPARE(copy.words[0].htmlText(),"Hl.");
+            QCOMPARE(copy.words[1].htmlText(),"S3");
+            QVERIFY(copy.words[0].alternative.formula && copy.words[1].alternative.formula);
+        }
+        auto flat=scan;
+        QPainter baseline(&flat);
+        baseline.fillRect(p.words[1].bounds,Qt::white);
+        baseline.fillRect(60,14,15,16,Qt::black);
+        baseline.fillRect(77,20,6,10,Qt::black);
+        baseline.end();
+        QVERIFY(!processing::applyBookScript(p.words[1],"S^{3}",flat.convertToFormat(QImage::Format_Grayscale8),book));
+        auto other=p.words[0];
+        other.text=other.originalText="H2.";
+        QVERIFY(!processing::applyBookScript(other,"H_{1}",scan.convertToFormat(QImage::Format_Grayscale8),book));
+        write(model,R"([{"math":0.99,"readings":[{"text":"H_{1}","confidence":0.99},
+            {"text":"H_{l}","confidence":0.94}]},{"math":0.99,"readings":[{"text":"S^{3}","confidence":0.99}]}])");
+        auto disputed=p;
+        disputed.words[1].reviewed=true;
+        QVERIFY(processing::suggestInlineMath(model,disputed,scan,input,&book,{}));
+        QCOMPARE(disputed.words[0].htmlText(),"Hl.");
+        QCOMPARE(disputed.words[0].alternative.text,"H_{1}.");
+        QCOMPARE(disputed.words[1].htmlText(),"S3");
+        QVERIFY(disputed.words[1].alternative.text.isEmpty());
+    }
+
+    void neuralPassSharesDetectedWindowsAndLeavesLongFormulasIntact()
+    {
+        const auto oldModel=qgetenv("YAGF_INLINE_MATH_MODEL");
+        const auto oldPython=qgetenv("YAGF_INLINE_MATH_PYTHON");
+        const auto restore=qScopeGuard([&]{
+            if (oldModel.isNull()) qunsetenv("YAGF_INLINE_MATH_MODEL");
+            else qputenv("YAGF_INLINE_MATH_MODEL",oldModel);
+            if (oldPython.isNull()) qunsetenv("YAGF_INLINE_MATH_PYTHON");
+            else qputenv("YAGF_INLINE_MATH_PYTHON",oldPython);
+        });
+        const auto model=temporary.filePath("windows.json");
+        const auto runner=temporary.filePath("windows-python");
+        write(runner,"#!/usr/bin/python3\nimport sys,shutil\nassert len(sys.argv)==5\n"
+            "shutil.copyfile(sys.argv[3],sys.argv[2]+'.png')\nprint(open(sys.argv[2]).read())\n");
+        QVERIFY(QFile::setPermissions(runner,QFileDevice::ReadOwner|QFileDevice::ExeOwner));
+        write(model,R"([{"math":0.99,"readings":[{"text":"H_{1}","confidence":0.99}]},
+                         {"math":0.99,"readings":[{"text":"S^{3}","confidence":0.99}]}])");
+        qputenv("YAGF_INLINE_MATH_PYTHON",QFile::encodeName(runner));
+        qputenv("YAGF_INLINE_MATH_MODEL",QFile::encodeName(model));
+        response("plain");
+        auto p=page({word("Hl",10),word("\\(S^{3}\\)",70),word("\\(x_{1}+x_{2}+x_{3}=0\\)",140),
+                     word("H1",330),word("S3",380),word("H1",430)},"zz_ZZ");
+        p.words[0].bounds={10,10,23,20};
+        p.words[1].layoutBlock=p.words[2].layoutBlock=true;
+        p.words[2].bounds.setWidth(170);
+        p.words[4].scripts={{1,1,{.5,0,.4,.5},core::ScriptPosition::Superscript}};
+        p.words[5].reviewed=true;
+        auto scan=image(p);
+        p.imageRegions={{"mix",scan.rect(),{},false,"mixed"},
+                        {"detected",p.words[0].bounds,{},false,"math",true,"inline_formula_scan"},
+                        {"short",p.words[1].bounds,{},false,"math",true,"inline_formula_scan"},
+                        {"long",p.words[2].bounds,{},false,"math",true,"inline_formula_scan"},
+                        {"manual",p.words[3].bounds,{},false,"math"}};
+        const QRegion shape=QRegion(p.words[0].bounds)-QRect(10,10,3,3);
+        p.imageRegions[1].setShape(shape);
+        auto original=p;
+        const auto result=processing::collectSpellingFormulaReadings(p,scan,{});
+        QVERIFY(result && result->isEmpty());
+        QImage saved(model+".png");
+        QCOMPARE(saved.size(),p.words[0].bounds.size());
+        QCOMPARE(saved.pixelColor(0,0),QColor(Qt::white));
+        QCOMPARE(saved.pixelColor(10,10),QColor(Qt::black));
+        QCOMPARE(p.words[0].alternative.text,"H_{1}");
+        for (int i=1;i<p.words.size();++i) {
+            QCOMPARE(p.words[i].htmlText(),original.words[i].htmlText());
+            QVERIFY(p.words[i].alternative.text.isEmpty());
+        }
+        QCOMPARE(p.imageRegions.size(),original.imageRegions.size());
+
+        // A separate reference confirms the same pair on a later pass.
+        // An ordinary formula retry may also have suggested a different index.
+        auto reference=page({word("\\(H_{1}\\)",10)});
+        reference.number=2;
+        reference.words[0].bounds=p.words[0].bounds;
+        reference.words[0].layoutBlock=true;
+        QPainter ink(&scan);
+        ink.fillRect(p.words[0].bounds,Qt::white);
+        ink.fillRect(10,10,15,16,Qt::black);
+        ink.fillRect(27,20,6,10,Qt::black);
+        ink.end();
+        processing::BookSubscripts book;
+        processing::refinePageSymbols(reference,scan,{},&book);
+        QCOMPARE(book.examples.size(),1);
+        auto retry=original;
+        retry.imageRegions.removeAt(1);
+        retry.words[0].text=retry.words[0].originalText="H1";
+        response("H_{7}");
+        const auto checked=processing::collectSpellingFormulaReadings(retry,scan,{},{},nullptr,{},&book);
+        QVERIFY(checked && checked->isEmpty());
+        QCOMPARE(retry.words[0].htmlText(),"H<sub>1</sub>");
+        QCOMPARE(retry.words[0].readingEngine,processing::inlineMathEngine);
+        QVERIFY(retry.words[0].alternative.text.isEmpty());
+        QCOMPARE(retry.imageRegions.size(),original.imageRegions.size()-1);
+        qputenv("YAGF_INLINE_MATH_MODEL","");
+        QVERIFY(processing::inlineMathModelPath().isEmpty());
+    }
+
+    void neuralReaderChecksLongIndicesWithoutLosingPunctuation()
+    {
+        const auto oldModel=qgetenv("YAGF_INLINE_MATH_MODEL");
+        const auto oldPython=qgetenv("YAGF_INLINE_MATH_PYTHON");
+        const auto restore=qScopeGuard([&]{
+            if (oldModel.isNull()) qunsetenv("YAGF_INLINE_MATH_MODEL");
+            else qputenv("YAGF_INLINE_MATH_MODEL",oldModel);
+            if (oldPython.isNull()) qunsetenv("YAGF_INLINE_MATH_PYTHON");
+            else qputenv("YAGF_INLINE_MATH_PYTHON",oldPython);
+        });
+        const auto model=temporary.filePath("run.json");
+        const auto runner=temporary.filePath("run-python");
+        write(runner,"#!/usr/bin/python3\nimport sys\nassert len(sys.argv)==4\nprint(open(sys.argv[2]).read())\n");
+        QVERIFY(QFile::setPermissions(runner,QFileDevice::ReadOwner|QFileDevice::ExeOwner));
+        qputenv("YAGF_INLINE_MATH_PYTHON",QFile::encodeName(runner));
+        qputenv("YAGF_INLINE_MATH_MODEL",QFile::encodeName(model));
+        response("plain");
+
+        // Both words pass the dictionary check. Only the first has a
+        // lowered run, followed by a separate sentence period.
+        auto p=page({word("Hello",10),word("world.",75),word("world",160),word("Hello",240)},"eng");
+        for (auto &w : p.words) w.bounds.setHeight(20);
+        p.words[1].bounds={75,10,57,24};
+        p.words[2].bounds.setWidth(50);
+        auto scan=image(p);
+        p.imageRegions={{"mix",scan.rect(),{},false,"mixed"}};
+        QPainter ink(&scan);
+        for (int x : {75,160}) {
+            ink.fillRect(x,10,57,24,Qt::white);
+            ink.fillRect(x,10,13,20,Qt::black);
+            for (int k=0;k<4;++k)
+                ink.fillRect(x+16+9*k,x==75 ? 24 : 20,6,10,Qt::black);
+        }
+        ink.fillRect(129,27,3,3,Qt::black);
+        ink.end();
+        const auto check=[&](QByteArray text, QString expected) {
+            auto copy=p;
+            write(model,"[{\"math\":0.97,\"readings\":[{\"text\":\""+text+"\",\"confidence\":0.95}]}]");
+            const auto result=processing::collectSpellingFormulaReadings(copy,scan,{},{},nullptr,{});
+            QVERIFY(result && result->isEmpty());
+            QCOMPARE(copy.words[1].text,"world.");
+            QCOMPARE(copy.words[1].alternative.text,expected);
+            QVERIFY(copy.words[2].alternative.text.isEmpty());
+        };
+        check("w_{orld}","w_{orld}.");
+        check("w_{o}","");
+        check("w^{orld}","");
+    }
+
+    void neuralReaderChecksTheBaseOfAPowerAgainstBookInk()
+    {
+        const auto oldPython=qgetenv("YAGF_INLINE_MATH_PYTHON");
+        const auto restore=qScopeGuard([&]{
+            if (oldPython.isNull()) qunsetenv("YAGF_INLINE_MATH_PYTHON");
+            else qputenv("YAGF_INLINE_MATH_PYTHON",oldPython);
+        });
+        const auto model=temporary.filePath("base-model.json");
+        const auto runner=temporary.filePath("base-python");
+        write(runner,"#!/usr/bin/python3\nimport sys\nprint(open(sys.argv[2]).read())\n");
+        QVERIFY(QFile::setPermissions(runner,QFileDevice::ReadOwner|QFileDevice::ExeOwner));
+        qputenv("YAGF_INLINE_MATH_PYTHON",QFile::encodeName(runner));
+        write(model,R"([{"math":0.97,"readings":[{"text":"K^{n}","confidence":0.76},
+            {"text":"\\Lambda ^{n}","alternate":"base","confidence":0.60}]}])");
+        auto reference=page({word("\\(\\Lambda^{m}\\)",10)});
+        reference.number=1;
+        reference.words[0].layoutBlock=true;
+        const QRect box(10,10,23,20);
+        reference.words[0].bounds=box;
+        auto scan=image(reference);
+        QPainter ink(&scan);
+        ink.fillRect(box,Qt::white);
+        ink.fillRect(10,14,15,16,Qt::black);
+        ink.fillRect(27,10,6,10,Qt::black);
+        ink.end();
+        processing::BookSubscripts book;
+        processing::refinePageSymbols(reference,scan,{},&book);
+        QCOMPARE(book.powers.size(),1);
+        QVERIFY(book.examples.isEmpty());
+        auto p=page({word("Kn",10)});
+        p.words[0].bounds=box;
+        const auto run=[&](const processing::BookSubscripts *dictionary) {
+            p.words[0].alternative={};
+            QVERIFY(processing::suggestInlineMath(model,p,scan,{{{0},QRegion(box)}},dictionary,{}));
+            QCOMPARE(p.words[0].text,"Kn");
+        };
+        run(nullptr);
+        QCOMPARE(p.words[0].alternative.text,"K^{n}");
+        run(&book);
+        QCOMPARE(p.words[0].alternative.text,"\\Lambda ^{n}");
+        // A subscript example can support the same letter in a power.
+        processing::BookSubscripts lower;
+        auto other=reference;
+        other.words[0].text=other.words[0].originalText="\\(\\Lambda_{1}\\)";
+        auto lowered=scan;
+        QPainter lowerInk(&lowered);
+        lowerInk.fillRect(box,Qt::white);
+        lowerInk.fillRect(10,10,15,16,Qt::black);
+        lowerInk.fillRect(27,20,6,10,Qt::black);
+        lowerInk.end();
+        processing::refinePageSymbols(other,lowered,{},&lower);
+        QCOMPARE(lower.examples.size(),1);
+        run(&lower);
+        QCOMPARE(p.words[0].alternative.text,"\\Lambda ^{n}");
+        lower.examples.first().body.invertPixels();
+        run(&lower);
+        QCOMPARE(p.words[0].alternative.text,"K^{n}");
+        p.words[0].bold=true;
+        run(&book);
+        QCOMPARE(p.words[0].alternative.text,"K^{n}");
+        p.words[0].bold=false;
+        auto conflicting=book.powers.first();
+        conflicting.base='K';
+        book.powers.append(conflicting);
+        run(&book);
+        QCOMPARE(p.words[0].alternative.text,"K^{n}");
+        processing::refinePageSymbols(reference,scan,{},&book);
+        QCOMPARE(book.powers.size(),1);
+        book.powers.first().confirmed=false;
+        run(&book);
+        QCOMPARE(p.words[0].alternative.text,"K^{n}");
+        // The clipped and expanded views refer to one word and give at
+        // most one suggestion. Use the stronger accepted reading.
+        const auto compare=[&](double expanded, double original, const QString &expected) {
+            const QString output=R"([{"math":0.97,"readings":[{"text":"K^{n}","confidence":%1}]},
+                {"math":0.97,"readings":[{"text":"K^{m}","confidence":%2}]}])";
+            write(model,output.arg(expanded).arg(original).toUtf8());
+            p.words[0].alternative={};
+            QVERIFY(processing::suggestInlineMath(model,p,scan,{{{0},QRegion(box),box.adjusted(0,0,-2,0)}},nullptr,{}));
+            QCOMPARE(p.words[0].alternative.text,expected);
+        };
+        compare(.82,.97,"K^{m}");
+        compare(.98,.88,"K^{n}");
+        write(model,R"json([{"math":0.99,"readings":[{"text":"(_{n})","confidence":0.97}]}])json");
+        run(nullptr);
+        QVERIFY(p.words[0].alternative.text.isEmpty());
     }
 
     void shortAssignmentsBypassDictionaryIdentifierExclusions()

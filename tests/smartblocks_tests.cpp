@@ -723,6 +723,20 @@ private slots:
         const auto &shape=windows.first();
         for (int i=0;i<raw.words.size();++i)
             QCOMPARE(shape.contains(raw.words[i].bounds.center()),i>0 && i<4);
+        // The document pipeline obtains one full-page baseline, after
+        // dispatching any already known equations, then scans it in place.
+        for (bool protect : {false,true}) {
+            ConcurrentState state;
+            state.overlap=false;
+            ConcurrentEngine native(state,raw,false);
+            const QRegion mask=protect ? QRegion(raw.words[1].bounds) : QRegion{};
+            const QVector<core::ImageRegion> blocks{{"paragraph",image.rect(),{},false,"text",true}};
+            auto result=processing::recognizeSmartBlocks(image,{.language="eng"},blocks,true,{},true,
+                nullptr,nullptr,&native,nullptr,false,false,nullptr,&mask);
+            QVERIFY(result);
+            QCOMPARE(state.started.load(),1);
+            QCOMPARE(std::ranges::count_if(result->imageRegions,processing::isScannedFormula),protect ? 0 : 1);
+        }
         for (const bool nested : {false,true}) {
             QVector<core::ImageRegion> blocks;
             if (nested) blocks.append({"paragraph",image.rect(),{},false,"text",true});

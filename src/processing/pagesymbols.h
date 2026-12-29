@@ -24,6 +24,7 @@ struct BookSubscripts {
         bool bold, italic, confirmed, hasArgument;
     };
     QVector<Example> examples;
+    QVector<Example> powers; // Never use raised marks as subscript references.
     QVector<QVector<Example>> sequences;
     struct Run {
         QString text, family;
@@ -49,6 +50,10 @@ struct BookSubscripts {
     QVector<PendingFormula> pending;
 };
 
+bool matchesBookBase(const core::OcrWord &reading, const QImage &gray, const BookSubscripts &book);
+// Require a unique match for the base, index and vertical role together.
+bool applyBookScript(core::OcrWord &word, const QString &latex, const QImage &gray,
+                     const BookSubscripts &book);
 int formulaIndexSupport(const core::OcrWord &reading, const QImage &gray, const BookSubscripts &book);
 
 void refinePageSymbols(core::OcrPage &page, const QImage &image, std::stop_token stop = {},

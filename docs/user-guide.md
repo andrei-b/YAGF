@@ -192,6 +192,12 @@ Right-click a page miniature or an empty area of the page preview and choose **C
 
 Corrected layout is the default. Enable **Tools → Recognition → Use raw OCR output** to use Tesseract's raw text and reading order without automatic block-layout correction or formula recognition. This applies to page, block and batch recognition and is saved in the project. Turn it off to return to corrected layout.
 
+### Neural reader for short formulas
+
+YAGF checks short detected formulas and suspicious text such as **Hi** or **x2** with the [inline math reader](benchmarks/inline-math-reader.md). The installed reader runs locally on the CPU with the math OCR Python environment. The regular formula engine handles longer expressions and structured equations.
+
+YAGF can correct an isolated subscript or superscript automatically when the neural reading is confident, the mark sits below or above the base, and the book contains matching examples of both glyphs in that position. The result remains editable text with the script positioned in **Page Layout**. Other plausible readings appear in **Review specialist reading…**. Reviewed words, existing alternatives and manually marked **Text** and **Math** regions are protected. Set `YAGF_INLINE_MATH_MODEL` to an empty value to disable the neural pass.
+
 ### Local math OCR
 
 Open [the two-equation example](../examples/math-review/equations.yagf.json) and click **Recognize**. The project enables **Math only** in the **Recognize** dropdown. Use this option for a page or selection made up entirely of equations. Each separated row of printed mathematics becomes an editable LaTeX block. For pages mixing prose and equations, leave **Math only** unchecked. With automatic local recognition, if the formula model is unavailable YAGF keeps the Tesseract reading and the detected block labels for review.

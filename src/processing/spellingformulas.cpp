@@ -4,6 +4,7 @@
 #include "formulagrowth.h"
 #include "inlinesymbols.h"
 #include "pageformulas.h"
+#include "inlinemathreader.h"
 #include "pagesymbols.h"
 #include "mathocrengine.h"
 #include "tesseractengine.h"
@@ -17,6 +18,36 @@
 
 namespace yagf::processing {
 namespace {
+// Common labels, dimensions, ordinals and units are weak evidence of a
+// formula, even when OCR places a digit directly beside a letter.
+bool ordinaryNumberedLabel(const QString &text)
+{
+    static const QRegularExpression label(
+        R"(^[(\[]?(?:[A-Z]{2,}\d{3,}|[vV]\d+(?:\.\d+)+|[23][dD]|\d+-?(?:st|nd|rd|th)|)"
+        R"(\d+(?:[.,]\d+)?(?:mm|cm|km|mg|kg|ml|ms|Hz|MHz|GHz|[KMGT]B))[)\].,;:]*$)");
+    return label.match(text).hasMatch();
+}
+
+// Spell checking deliberately skips identifiers. A digit can instead be an
+// index, a coefficient or a misread symbol, in either order (H1, 3E, 7(Z)).
+bool mixedMathToken(const core::OcrWord &word)
+{
+    const auto &text=word.text;
+    if (text.size()<2 || text.size()>32 ||
+        !std::ranges::any_of(text,[](QChar c){return c.isLetter();})) return false;
+    static const QRegularExpression prose(
+        R"(\s|://|@|\p{L}{4,}|\p{L}\.\p{Nd}|\p{Nd}[-‐‑]\p{L}{2,}|\d{4}\(pp?\.)");
+    // A word can already have a script on a different letter, as in H2(Eᵧ).
+    for (int i=0;i<text.size();++i) {
+        if (!text[i].isDigit()) continue;
+        if (std::ranges::any_of(word.inlineScripts(),[&](const auto &glyph) {
+            return i>=glyph.start && i<glyph.start+glyph.length;
+        })) continue;
+        return !ordinaryNumberedLabel(text) && !prose.match(text).hasMatch();
+    }
+    return false;
+}
+
 bool mathematicalReading(const QString &text)
 {
     // A model can transcribe prose as \\text{...}; that is not a formula.
@@ -62,26 +93,6 @@ bool dictionaryText(const core::OcrPage &reading, core::SpellChecker &checker)
         }
     }
     return lexicalWord;
-}
-
-// Spell checking deliberately skips identifiers. A digit can instead be an
-// index, a coefficient or a misread symbol, in either order (H1, 3E, 7(Z)).
-bool mixedMathToken(const core::OcrWord &word)
-{
-    const auto &text=word.text;
-    if (text.size()<2 || text.size()>32 ||
-        !std::ranges::any_of(text,[](QChar c){return c.isLetter();})) return false;
-    static const QRegularExpression prose(
-        R"(\s|://|@|\p{L}{4,}|\p{L}\.\p{Nd}|\p{Nd}[-‐‑]\p{L}{2,}|\d{4}\(pp?\.)");
-    // A word can already have a script on a different letter, as in H2(Eᵧ).
-    for (int i=0;i<text.size();++i) {
-        if (!text[i].isDigit()) continue;
-        if (std::ranges::any_of(word.inlineScripts(),[&](const auto &glyph) {
-            return i>=glyph.start && i<glyph.start+glyph.length;
-        })) continue;
-        return !ordinaryNumberedLabel(text) && !prose.match(text).hasMatch();
-    }
-    return false;
 }
 
 // Inspect the final line, after the first formula pass and script matching.
@@ -238,6 +249,110 @@ QVector<SymbolCrop> remainingExpressions(const core::OcrPage &page, const QImage
     }
     return result;
 }
+
+struct Candidate { QVector<int> indices; QRect bounds; QString language; bool hasMathEvidence; int expression=-1; };
+
+// Share the standard reader's grouping and masks. A long equation never
+// becomes a set of independently replaceable neural fragments.
+QVector<InlineMathCrop> neuralCrops(const core::OcrPage &page, const QImage &image, QImage gray,
+    bool mathPage, const QRegion &protectedWords, QSet<int> covered,
+    const QVector<Candidate> &candidates, const QVector<SymbolCrop> &expressions, std::stop_token stop)
+{
+    QRegion excluded=protectedWords;
+    QVector<const core::ImageRegion *> windows;
+    for (const auto &block : page.imageRegions) {
+        if (block.notText || block.content=="picture" || (!block.autoDetected && block.content=="text"))
+            excluded |= block.shape();
+        else if (block.content=="math") {
+            if (block.autoDetected && (isScannedFormula(block) || block.detectedLabel=="inline_formula" ||
+                block.detectedLabel=="inline_formula_geometry" || block.detectedLabel=="inline_script" ||
+                block.detectedLabel=="embedding")) windows.append(&block);
+            else excluded |= block.shape();
+        }
+    }
+    for (const auto &r : page.regions)
+        if (r.type=="table" || r.type=="equation" || r.type=="formula" || r.isFigure()) excluded |= r.bounds;
+
+    QHash<int,int> groups;
+    for (int j=0; j<candidates.size(); ++j) {
+        groups.insert(candidates[j].indices.first(),j);
+        for (int i : candidates[j].indices) covered.insert(i);
+    }
+    static const QRegularExpression compact(R"(^(?:[A-Z][a-z]|[a-z][ijk])[.,;:]?$)");
+    static const QRegularExpression longWord(R"(\p{L}{5,})");
+    static const QRegularExpression letters(R"(^\p{L}{2,8}[)!.,]?$)");
+    // Count TeX control words as one glyph. Keep display structures,
+    // fractions and nested groups with the regular formula provider.
+    static const QRegularExpression shortFormula(
+        R"(^\\\((?:(?:\\[a-zA-Z]+|[\p{L}\d()+.,=/\[\]-]|[_^]\{(?:\\[a-zA-Z]+|[\p{L}\d])\})\s*){1,8}\\\)[.,]?$)");
+    QVector<InlineMathCrop> crops;
+    for (int i=0; i<page.words.size() && crops.size()<128; ++i) {
+        if (stop.stop_requested()) return {};
+        const int group=groups.value(i,-1);
+        if (group<0 && covered.contains(i)) continue;
+        const auto &word=page.words[i];
+        const bool formula=word.layoutBlock && shortFormula.match(word.text).hasMatch();
+        auto indices=group<0 ? QVector<int>{i} : candidates[group].indices;
+        if (indices.size()==1 && !word.inlineScripts().empty() && !mixedMathToken(word)) continue;
+        if (std::ranges::any_of(indices,[&](int j) {
+            const auto &w=page.words[j];
+            return w.reviewed || w.geometryInferred || w.text!=w.originalText || w.text.isEmpty() ||
+                !w.alternative.text.isEmpty() || !w.latexText.isEmpty() ||
+                (!formula && (w.layoutBlock || w.readingEngine=="rapid-latex-ocr" || !core::mathTextSpans(w.text).isEmpty()));
+        })) continue;
+
+        QRect box=group<0 ? word.bounds : candidates[group].bounds;
+        if (box.isEmpty() || box.height()>180 || box.width()>4*box.height() || !image.rect().contains(box)) continue;
+        QRegion mask;
+        if (group>=0 && candidates[group].expression>=0)
+            mask=expressions[candidates[group].expression].shape;
+        bool blocked=false;
+        for (const auto *window : windows) {
+            if (!window->bounds.intersects(box) || !window->shape().intersects(box)) continue;
+            if (std::ranges::any_of(indices,[&](int j) {
+                return !window->shape().contains(page.words[j].bounds.center());
+            })) { blocked=true; break; }
+            mask=(mask.isEmpty() ? QRegion(box) : mask) & window->shape();
+        }
+        if (blocked || (mask.isEmpty() ? excluded.intersects(box) : excluded.intersects(mask))) continue;
+        const bool detected=!mask.isEmpty() || formula;
+        const bool requireRun=!formula && (longWord.match(word.text).hasMatch() ||
+            (!detected && group<0 && !mixedMathToken(word) &&
+             !(mathPage && word.inlineScripts().empty() && compact.match(word.text).hasMatch())));
+        InlineSymbol measured;
+        if (requireRun) {
+            // A word that passed spelling needs a separate raised or lowered run.
+            if (!mathPage || indices.size()!=1 || !word.inlineScripts().empty() ||
+                !letters.match(word.text).hasMatch()) continue;
+            if (gray.isNull()) gray=image.convertToFormat(QImage::Format_Grayscale8);
+            measured=measureLineSymbol(gray,page.words,i,true);
+            if (!measured.stackedLower.isEmpty() || measured.run.isEmpty() ||
+                measured.run.size()!=word.text.size()-1-measured.suffix.size()) continue;
+            if (!measured.suffix.isEmpty()) {
+                box.setRight(measured.run.last().right());
+                mask &= box;
+            }
+        }
+        if (mask.isEmpty() && !formula) {
+            if (gray.isNull()) gray=image.convertToFormat(QImage::Format_Grayscale8);
+            mask=completeInlineStrokes(gray,box);
+            const auto extra=mask-box;
+            if (!extra.isEmpty()) {
+                // Expanded strokes must not borrow a neighbor's or a protected block's ink.
+                if (excluded.intersects(extra) || std::ranges::any_of(windows,[&](const auto *r){
+                    return r->shape().intersects(extra);
+                })) mask=box;
+                for (int j=0; j<page.words.size(); ++j)
+                    if (!indices.contains(j) && extra.intersects(page.words[j].bounds)) { mask=box; break; }
+            }
+        }
+        if (mask.isEmpty()) mask=box;
+        const auto original=!detected && mask.boundingRect()!=box ? box : QRect{};
+        crops.append({indices,mask,original,measured});
+    }
+    return crops;
+}
+
 }
 
 QVector<SpellingCandidate> spellingCandidates(const core::OcrPage &page, const QImage &image,
@@ -304,11 +419,12 @@ std::expected<QStringList, OcrError> collectSpellingFormulaReadings(
     if (progress) progress(QStringLiteral("Checking spelling and special symbols"),0,page.words.size());
     const auto checked = spellingCandidates(page,image,context.language,stop);
     if (stop.stop_requested()) return std::unexpected(OcrError{{},true});
-    if (!formulaProvider && MathOcrEngine::pythonPath().isEmpty()) return QStringList{};
+    const bool haveFormulaReader=formulaProvider || !MathOcrEngine::pythonPath().isEmpty();
+    const QString model=context.refineInlineScripts ? inlineMathModelPath() : QString{};
+    if (!haveFormulaReader && model.isEmpty()) return QStringList{};
     QSet<int> existingReadings;
     for (int i = 0; i < page.words.size(); ++i)
         for (int covered : page.specialistSpan(i)) existingReadings.insert(covered);
-    struct Candidate { QVector<int> indices; QRect bounds; QString language; bool hasMathEvidence; int expression=-1; };
     QVector<Candidate> candidates;
     QVector<SymbolCrop> expressions;
     QImage gray;
@@ -362,7 +478,7 @@ std::expected<QStringList, OcrError> collectSpellingFormulaReadings(
         }
         candidates.append({{i}, bounds, language, evidence});
     }
-    if (candidates.isEmpty()) return QStringList{};
+    if (candidates.isEmpty() && model.isEmpty()) return QStringList{};
     // When the model has a time limit, check the strongest visual and
     // mathematical evidence first. Keep source order within each group.
     std::stable_partition(candidates.begin(),candidates.end(),[](const auto &c){return c.hasMathEvidence;});
@@ -370,11 +486,12 @@ std::expected<QStringList, OcrError> collectSpellingFormulaReadings(
     constexpr int batchSize = 128;
     QStringList warnings;
     QVector<QPair<int,core::OcrWord>> accepted;
+    QVector<QPair<int,core::SpecialistReading>> alternatives;
     auto settings = context;
     settings.language = "auto";
     settings.pageNumber = page.number;
     settings.historyRole = "spelling-formula";
-    for (int first=0; first<candidates.size(); first+=batchSize) {
+    for (int first=0; haveFormulaReader && first<candidates.size(); first+=batchSize) {
         if (stop.stop_requested()) return std::unexpected(OcrError{{},true});
         QList<QRect> boxes;
         QRegion excluded, spellingBoxes;
@@ -441,14 +558,36 @@ std::expected<QStringList, OcrError> collectSpellingFormulaReadings(
             }
             if (reading.text.simplified() == tokens.join(' ').simplified()) continue;
             for (const auto &run : result->recognitionHistory.runs) ids.append(run.id);
-            page.words[candidate.indices.first()].alternative = {reading.readingEngine,reading.text,tokens,true,ids};
+            // Defer this pass's suggestions so both readers see the same
+            // untouched words. Pre-existing alternatives remain protected.
+            alternatives.append({candidate.indices.first(),{reading.readingEngine,reading.text,tokens,true,ids}});
+        }
+    }
+    if (!model.isEmpty()) {
+        const auto crops=neuralCrops(page,image,gray,mathPage,protectedWords,existingReadings,
+                                     candidates,expressions,stop);
+        if (stop.stop_requested()) return std::unexpected(OcrError{{},true});
+        if (!crops.isEmpty()) {
+            if (progress) progress(QStringLiteral("Checking short inline formulas"),0,crops.size());
+            const auto result=suggestInlineMath(model,page,image,crops,dictionary,stop);
+            if (!result) {
+                if (result.error().cancelled) return std::unexpected(result.error());
+                warnings.append(result.error().message);
+            }
         }
     }
     if (stop.stop_requested()) return std::unexpected(OcrError{{},true});
+    for (auto &[index,alternative] : alternatives) {
+        auto &anchor=page.words[index];
+        if (anchor.readingEngine!=inlineMathEngine) anchor.alternative=std::move(alternative);
+    }
     if (!accepted.isEmpty()) {
         QSet<int> removed;
-        for (auto &[index,reading] : accepted)
-            acceptInlineReading(page,expressions[index],std::move(reading),{},removed);
+        for (auto &[index,reading] : accepted) {
+            const auto &crop=expressions[index];
+            if (crop.words.size()==1 && page.words[crop.words.first()].readingEngine==inlineMathEngine) continue;
+            acceptInlineReading(page,crop,std::move(reading),{},removed);
+        }
         for (int i=page.words.size()-1;i>=0;--i)
             if (removed.contains(i)) page.words.removeAt(i);
         page.rebuildHierarchy();

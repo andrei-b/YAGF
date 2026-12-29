@@ -551,7 +551,7 @@ void DocumentProcessor::startOcrImage(const QString &path, const QImage &image,
     const bool pageScan = smart && localText && region.isEmpty() && selected.isEmpty() &&
         (splitOnly || formulaRecognizer || !MathOcrEngine::useUniMERNet());
     const bool mathProject = pageScan && book && hasMathContent(*book);
-    const auto layoutBase = (deskewLayout || pageScan) && savedPage ? *savedPage : core::OcrPage{};
+    const auto layoutBase = (deskewLayout || pageScan || options.refineInlineScripts) && savedPage ? *savedPage : core::OcrPage{};
     const auto rawPath = pagedSource ? pageFile(options.pageNumber) : sourcePath;
     ocrWatcher.setFuture(QtConcurrent::run([this, path, image, options, region, token, formulaRegions, pagedSource, jobDpi, savedImageSize, savedDpi, batch, blocks, smart, automatic, localText, splitOnly, selected, rawOutput, symbolRules, unicodeFormulas, layoutService, automaticLayout, deferredCompanion, parallelFormulas, savedCoordinates, preprocessing, sourcePath, rawPath, layoutBase, deskewLayout, tableService, pageScan, mathProject, subscripts=bookSubscripts]() mutable {
         const auto startedUtc=QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs);
@@ -604,12 +604,12 @@ void DocumentProcessor::startOcrImage(const QString &path, const QImage &image,
                 return result;
             }
             input = std::move(layout->image);
-            if (pageScan) protectCorrections(layout->page);
+            protectCorrections(layout->page);
             blocks = std::move(layout->page.imageRegions);
             savedCoordinates = layout->page.coordinates;
             preprocessing = layout->page.preprocessing;
             sourceSize = raw.size();
-        } else if (pageScan) protectCorrections(layoutBase);
+        } else protectCorrections(layoutBase);
         options.history=std::make_shared<RecognitionRecorder>(recognitionSourceHash(sourcePath,token),core::preprocessingEvidence(preprocessing,dpi));
         auditInput=input;
         auditPage.id=QStringLiteral("page-%1").arg(options.pageNumber);auditPage.number=options.pageNumber;
@@ -667,19 +667,6 @@ void DocumentProcessor::startOcrImage(const QString &path, const QImage &image,
             if (options.progress) options.progress(QStringLiteral("Detecting text and formula areas"),0,0);
             auto local = blocks;
             for (auto &block : local) block.bounds.translate(-result.offset);
-            // Analyze the intact page. Reuse this reading for the text pass,
-            // including fallback when a proposed expression cannot be read.
-            std::optional<core::OcrPage> native;
-            QVector<QRegion> windows;
-            if (pageScan && (mathProject || automaticLayout)) {
-                if (options.progress) options.progress(QStringLiteral("Locating inline formulas before splitting"),0,0);
-                auto reading=engine->recognize(input,options,token);
-                if (!reading) { result.outcome=std::unexpected(reading.error()); return result; }
-                native=std::move(*reading);
-                windows=pageFormulaWindows(input,native->words,token);
-                windows.removeIf([&](const auto &w){return protectedWords.intersects(w);});
-                if (token.stop_requested()) { result.outcome=std::unexpected(OcrError{{},true}); return result; }
-            }
             if (automaticLayout) {
                 if (options.progress) options.progress(QStringLiteral("Analyzing AI page layout"),0,0);
                 auto layoutOptions=options;layoutOptions.historyRole="layout";
@@ -696,13 +683,14 @@ void DocumentProcessor::startOcrImage(const QString &path, const QImage &image,
                     result.warnings.append(QStringLiteral("AI page layout failed: %1 Used the existing blocks and local detection.").arg(layout.error().message));
                 } else local=mergePageAreas(local,layout->areas,true);
             }
-            if (mathProject || std::ranges::any_of(local,[](const auto &r) {
+            const bool scanInline=pageScan && (mathProject || std::ranges::any_of(local,[](const auto &r) {
                     return r.content=="mixed" || r.content=="math";
-                })) reservePageFormulas(local, windows);
+                }));
             result.outcome = recognizeSmartBlocks(input, options, local, splitOnly, token,
-                selected.isEmpty(), native ? &*native : nullptr, &result.warnings,
-                (automatic || !localText) && engine->id()!="rapid-latex-ocr" ? engine.get() : nullptr,
-                formulaRecognizer.get(), automatic, parallelFormulas, &subscripts);
+                selected.isEmpty(), nullptr, &result.warnings,
+                (automatic || scanInline || !localText) && engine->id()!="rapid-latex-ocr" ? engine.get() : nullptr,
+                formulaRecognizer.get(), automatic, parallelFormulas, &subscripts,
+                scanInline ? &protectedWords : nullptr);
         } else if (rawOutput && !selected.isEmpty()) {
             core::OcrPage merged;
             merged.id = QStringLiteral("page-%1").arg(options.pageNumber);
@@ -814,8 +802,8 @@ void DocumentProcessor::startOcrImage(const QString &path, const QImage &image,
             if (result.outcome && !tableService && !rawOutput && !splitOnly) {
                 if (!smart) refinePageSymbols(page,input,token,&subscripts);
                 if (batch) result.scanHash=scanHash(input);
-                auto retries = collectSpellingFormulaReadings(page, input, token,options.progress,formulaRecognizer.get(),
-                    options,&subscripts,protectedWords);
+                auto retries = collectSpellingFormulaReadings(page, input, token, options.progress, formulaRecognizer.get(),
+                    options, &subscripts, protectedWords.translated(-result.offset));
                 if (region.isEmpty() && selected.isEmpty()) result.subscripts=std::move(subscripts);
                 if (!retries) result.outcome = std::unexpected(retries.error());
                 else result.warnings += *retries;

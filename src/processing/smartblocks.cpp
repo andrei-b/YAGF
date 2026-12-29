@@ -724,9 +724,9 @@ static QSet<int> coveredFormulas(const QImage &gray, const QVector<core::ImageRe
 }
 
 static std::expected<core::OcrPage, OcrError> recognizeBlocks(const QImage &image, const OcrOptions &options,
-    const QVector<core::ImageRegion> &regions, bool splitOnly, std::stop_token stop, bool includeUnmarked,
+    QVector<core::ImageRegion> regions, bool splitOnly, std::stop_token stop, bool includeUnmarked,
     const core::OcrPage *initialReading, QStringList *warnings, IOcrEngine *textProvider, IOcrEngine *formulaProvider,
-    bool readBaseline, bool parallelFormulas, const core::OcrPage *detectedFormulas)
+    bool readBaseline, bool parallelFormulas, const core::OcrPage *detectedFormulas, const QRegion *scanExclusions)
 {
     // Existing callbacks need not be thread safe. Deliver progress from the two
     // engines one callback at a time, without sharing mutable OCR results.
@@ -1020,12 +1020,32 @@ static std::expected<core::OcrPage, OcrError> recognizeBlocks(const QImage &imag
         formulaReadings.start(formulaProvider, image, settings, boxes, formulaBudget);
     }
     std::optional<core::OcrPage> baseline;
-    if (readBaseline && !initialReading) {
+    if ((readBaseline || scanExclusions) && !initialReading) {
         auto reading = prose.recognize(image, settings, stop);
         if (!reading) return std::unexpected(reading.error());
         baseline = std::move(*reading);
         initialReading = &*baseline;
         baselines.emplace(page.language, *baseline);
+    }
+    if (scanExclusions && initialReading) {
+        // Known equations are already in flight. Discover additional windows
+        // from the same native reading used for text and failed formula crops.
+        if (settings.progress) settings.progress(QStringLiteral("Locating inline formulas before splitting"),0,0);
+        auto windows=pageFormulaWindows(image,initialReading->words,stop);
+        windows.removeIf([&](const auto &w){return scanExclusions->intersects(w);});
+        if (stop.stop_requested()) return std::unexpected(OcrError{{},true});
+        const int first=regions.size();
+        reservePageFormulas(regions,windows);
+        // Reservation only appends children or disjoint new blocks. No
+        // existing formula changes ownership or needs a second request.
+        if (regions.size()>first) {
+            page.imageRegions=regions;
+            QPainter mask(&uncovered);
+            for (int i=first;i<regions.size();++i) {
+                if (core::nestedFormula(regions[i],regions)) generated.insert(i);
+                for (auto part : regions[i].shape()) mask.fillRect(part,Qt::white);
+            }
+        }
     }
     auto suppressed = redundant;
     for (int i = 0; i < page.imageRegions.size(); ++i) {
@@ -1645,7 +1665,7 @@ static void refineInlineSymbols(core::OcrPage &page, const QImage &image, IOcrEn
 std::expected<core::OcrPage, OcrError> recognizeSmartBlocks(const QImage &image, const OcrOptions &options,
     const QVector<core::ImageRegion> &savedRegions, bool splitOnly, std::stop_token stop, bool includeUnmarked,
     const core::OcrPage *initialReading, QStringList *warnings, IOcrEngine *textProvider, IOcrEngine *formulaProvider,
-    bool readBaseline, bool parallelFormulas, BookSubscripts *book)
+    bool readBaseline, bool parallelFormulas, BookSubscripts *book, const QRegion *scanExclusions)
 {
     // Page OCR may borrow ink from adjacent text or unmarked margins. Selected
     // block OCR has a fixed output coordinate frame and stays within that block.
@@ -1708,14 +1728,18 @@ std::expected<core::OcrPage, OcrError> recognizeSmartBlocks(const QImage &image,
         if (warnings) *warnings += failures;
     }
     auto result = recognizeBlocks(image,options,crops,splitOnly,stop,includeUnmarked,initialReading,
-                                  warnings,textProvider,formulaProvider,readBaseline,parallelFormulas,detectedFormulas ? &*detectedFormulas : nullptr);
+                                  warnings,textProvider,formulaProvider,readBaseline,parallelFormulas,
+                                  detectedFormulas ? &*detectedFormulas : nullptr,scanExclusions);
     if (result && adjusted) {
         const core::RegionInk ink(image);
         auto outlines = regions;
         for (const auto &r : result->imageRegions) {
             auto saved = std::ranges::find(outlines,r.id,&core::ImageRegion::id);
             if (saved != outlines.end()) saved->content = r.content;
-            else if (outlines.size() < 1000 && !std::ranges::any_of(regions,[&](const auto &old){return ink.shapeConflicts(old.shape(),r.shape());}))
+            else if (outlines.size() < 1000 && !std::ranges::any_of(regions,[&](const auto &old){
+                if (isScannedFormula(r) && core::containsFormula(old,r)) return false;
+                return ink.shapeConflicts(old.shape(),r.shape());
+            }))
                 outlines.append(r);
         }
         result->imageRegions = std::move(outlines);
