@@ -48,6 +48,25 @@ struct Sample {
 class FormulaGrowthTests : public QObject {
     Q_OBJECT
 private slots:
+    void clippedInlineStrokesDoNotAbsorbOtherInk()
+    {
+        QImage gray(90,60,QImage::Format_Grayscale8);
+        gray.fill(Qt::white);
+        const QRect box(20,18,30,20);
+        QPainter ink(&gray);
+        ink.fillRect(23,14,3,18,Qt::black); // ascender
+        ink.fillRect(46,30,3,12,Qt::black); // lowered index
+        ink.fillRect(46,30,9,2,Qt::black);
+        ink.fillRect(53,34,2,2,Qt::black); // detached ink in the bounding rectangle
+        ink.fillRect(12,34,14,2,Qt::black); // rule crossing search limit
+        ink.end();
+        const auto original=gray.copy();
+        const auto shape=yagf::processing::completeInlineStrokes(gray,box);
+        QCOMPARE(shape,QRegion(box)+QRect(23,14,3,4)+QRect(46,38,3,4)+QRect(50,30,5,2));
+        QCOMPARE(gray,original);
+        QCOMPARE(yagf::processing::completeInlineStrokes(gray,{60,5,20,20}),QRegion(60,5,20,20));
+    }
+
     void fractionColumnStaysInsideItsOwnOutline()
     {
         QImage image(225,105,QImage::Format_Grayscale8);

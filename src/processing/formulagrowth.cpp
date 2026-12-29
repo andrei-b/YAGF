@@ -47,7 +47,7 @@ struct Neighborhood {
     int threshold;
 };
 
-Neighborhood components(const QImage &gray, const QRect &roi, int threshold = -1)
+Neighborhood components(const QImage &gray, const QRect &roi, int threshold = -1, cv::Mat *labelMap = nullptr)
 {
     const cv::Mat pixels(roi.height(), roi.width(), CV_8UC1,
         const_cast<uchar *>(gray.constScanLine(roi.top()) + roi.left()), gray.bytesPerLine());
@@ -60,6 +60,7 @@ Neighborhood components(const QImage &gray, const QRect &roi, int threshold = -1
     cv::threshold(pixels, mask, data.threshold, 255, cv::THRESH_BINARY_INV);
     const int count = cv::connectedComponentsWithStats(mask, labels, stats, centers);
     if (count > 3501) return data;
+    if (labelMap) *labelMap = labels;
     for (int i = 1; i < count; ++i) {
         const int *s = stats.ptr<int>(i);
         data.glyphs.append({QRect(roi.x()+s[cv::CC_STAT_LEFT], roi.y()+s[cv::CC_STAT_TOP],
@@ -499,6 +500,47 @@ QVector<QRect> inkComponents(const QImage &gray, QRect area, int threshold)
     for (const auto &glyph : data.glyphs)
         if (glyph.ink >= 2) boxes.append(glyph.box);
     return boxes;
+}
+
+QRegion completeInlineStrokes(const QImage &gray, QRect box)
+{
+    QRegion shape(box);
+    if (gray.format()!=QImage::Format_Grayscale8 || !gray.rect().contains(box) ||
+        box.height()<6 || box.width()<3 || !hasInk(gray,shape-box.adjusted(1,1,-1,-1),175))
+        return shape;
+
+    // A clipped script is often less than half the height of its base.
+    // Reject strokes continuing outside the search window or mostly outside
+    // the OCR box. In particular, never follow a rule across the page.
+    const int margin=std::clamp(box.height()*2/5,3,48);
+    const auto window=gray.rect().intersected(box.adjusted(-margin,-margin,margin,margin));
+    cv::Mat labels;
+    const auto data=components(gray,window,-1,&labels);
+    for (int i=0; i<data.glyphs.size(); ++i) {
+        const auto &[bounds,ink]=data.glyphs[i];
+        if (box.contains(bounds) || !box.intersects(bounds) || ink<5 ||
+            !window.adjusted(1,1,-1,-1).contains(bounds)) continue;
+        const int label=i+1;
+        const auto inside=bounds.intersected(box);
+        const cv::Rect overlap(inside.x()-window.x(),inside.y()-window.y(),inside.width(),inside.height());
+        const int kept=cv::countNonZero(labels(overlap)==label);
+        if (kept<3 || kept*3<ink) continue;
+        // Only add runs of the crossing component. A rectangular extension
+        // can also pick up detached pieces of the next word.
+        for (const auto &strip : QRegion(bounds)-box) {
+            for (int y=strip.top(); y<=strip.bottom(); ++y) {
+                const auto *row=labels.ptr<int>(y-window.y());
+                int x=strip.left();
+                while (x<=strip.right()) {
+                    if (row[x-window.x()]!=label) { ++x; continue; }
+                    const int start=x;
+                    while (x<=strip.right() && row[x-window.x()]==label) ++x;
+                    shape+=QRect(start,y,x-start,1);
+                }
+            }
+        }
+    }
+    return shape;
 }
 
 QRect inkBox(const QImage &gray, QRect area)

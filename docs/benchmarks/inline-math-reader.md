@@ -4,10 +4,10 @@ The reader is an optional CPU model for short, single-line expressions. The stan
 
 ## Run locally
 
-Build YAGF normally. The Python helper is embedded in the application. Set the model path when starting the program and keep inline script refinement enabled. The hybrid model includes an independent glyph classifier and requires the updated Python helper. The earlier balanced reader uses `models/inline-book-balanced.onnx`. The original weights remain in `models/inline-book.onnx`. For the additional training experiment, choose `models/inline-book-retrained.onnx` (compact) or `models/inline-book-wide.onnx` (wide).
+Build YAGF normally. The Python helper is embedded in the application. Set the model path when starting the program and keep inline script refinement enabled. The paired model includes the sequence reader, an individual glyph classifier and a joint base and script classifier. Use the updated Python helper. The previous hybrid model is available at `models/inline-book-hybrid.onnx`. The earlier balanced reader uses `models/inline-book-balanced.onnx`. The original weights remain in `models/inline-book.onnx`. For the additional training experiment, choose `models/inline-book-retrained.onnx` (compact) or `models/inline-book-wide.onnx` (wide).
 
 ```sh
-YAGF_INLINE_MATH_MODEL="$PWD/models/inline-book-hybrid.onnx" ./out/yagf2
+YAGF_INLINE_MATH_MODEL="$PWD/models/inline-book-paired.onnx" ./out/yagf2
 ```
 
 By default YAGF uses its local math OCR Python. To choose another environment with NumPy, Pillow and ONNX Runtime installed, set `YAGF_INLINE_MATH_PYTHON` to its Python executable. No GPU or PyTorch installation is needed for inference. Unset the model path to disable the reader. A missing model, helper failure or timeout leaves the existing OCR results in place.
@@ -15,7 +15,7 @@ By default YAGF uses its local math OCR Python. To choose another environment wi
 To inspect the raw predictions on individual crops, run the helper directly.
 
 ```sh
-python tools/inline_math.py models/inline-book-hybrid.onnx crop1.png crop2.png
+python tools/inline_math.py models/inline-book-paired.onnx crop1.png crop2.png
 ```
 
 Each result includes a math probability and candidate LaTeX readings. A blank or excessively wide crop returns `null`. These scores are model estimates. They are not calibrated accuracy percentages.
@@ -198,3 +198,54 @@ An exact match requires the entire top reading, including script position and pu
 The hybrid reader fixed 76 original benchmark crops and regressed on three. Both models classified 15 of 410 prose samples as math. Median CPU time per crop on the original set rose from 1.07 ms to 3.35 ms. The hybrid reader gained ten Knots pairs and lost two. It read all sampled pairs on scans 103 and 107 correctly, but still read one partial derivative as a delta on scan 105.
 
 Observed errors on the original benchmark and Knots informed development. Those figures measure regression performance on familiar material. The four additional articles had no role in training or selecting the weights. The first run and the rerun after fixing a Knots derivative disagreement produced the same total. This check covers 630 subscript pairs and 24 superscript pairs. Many samples have clipped indices or extra ink from an adjacent script. Both models misclassified 61 of 744 additional prose crops. None of these isolated-crop figures measures the fraction of all formulas found on a page.
+
+## Paired reader
+
+The new classifier sees the base and index together. A shared convolutional encoder reads both 24 × 24 ink images. The additional inputs are the widths of both letters, the script height and the signed vertical distance between their centers, all relative to base height. The vertical distance is measured from the middle of the base. This retains information lost when letters are scaled to the same size, especially for similar shapes such as c and C.
+
+The classifier only revisits the letters of an existing two-token reading with a matching script position. It skips competing components at the same script height. A change of alphabet needs extra evidence when both earlier readings agree on the alphabet. The original sequence model still determines whether the crop contains mathematics. Older ONNX files continue to use their existing decoders.
+
+### Training the additional classifier
+
+The paired reader adds 1,248,741 bytes to the hybrid file. The hybrid weights stay frozen. The new classifier used 26 epochs of 10,752 synthetic pairs, 279,552 in total. Training varies typeface, optical size, placement, blur, ink spread and clipping. Some printed samples include a bar or hat over the base, or a lost dot on a small i or j. The target alphabet does not encode accents. The reader can recover the base letter without transcribing its accent. The second run scored 529 of 656 development math crops, compared with 525 for the initial 18-epoch run.
+
+Use the hybrid model above with the training dependencies, OpenCV, Computer Modern Type 1 fonts, and the Liberation Serif, DejaVu Serif and FreeSerif font families.
+
+```bash
+python tools/train_inline_pairs.py out/paired.onnx \
+  --hybrid models/inline-book-hybrid.onnx \
+  --tex /usr/share/texlive/texmf-dist/fonts/type1/public/amsfonts
+python tools/benchmark_inline_math.py models/inline-book-hybrid.onnx \
+  models/inline-book-paired.onnx --repeats 3 \
+  --manifest /path/to/IBEM/example-candidates.json \
+  --gtdb /path/to/gtdb-inline-scripts --additional-gtdb /path/to/gtdb-mixed-round2
+```
+
+### Results on unchanged crops
+
+All rows use the same boxes, labels and math probability threshold of 0.8 for both readers. Errors from the original benchmark, the four additional articles and Knots informed development. These are regression results. The new classifier used no images from these sets for fitting. The four additional articles contain many repeated instances of the same expression, including G with subscript R and V with subscript C.
+
+| Exact top reading | Hybrid | Paired |
+| --- | ---: | ---: |
+| IBEM | 82 / 97 | 82 / 97 |
+| GTDB subscripts | 239 / 264 | 247 / 264 |
+| GTDB superscripts | 108 / 115 | 108 / 115 |
+| Original general benchmark | 429 / 476 (90.1%) | 437 / 476 (91.8%) |
+| Four additional GTDB articles | 421 / 654 (64.4%) | 530 / 654 (81.0%) |
+| Knots subscripts | 118 / 126 | 120 / 126 |
+| Knots superscripts | 22 / 22 | 22 / 22 |
+| All Knots pairs | 140 / 148 (94.6%) | 142 / 148 (95.9%) |
+
+Eight readings improved on the original benchmark and two on Knots, with no regressions in either set. On Knots scan 105 the two corrected bases were accented u with subscripts 1 and 2. Scan 103 stayed at 20 of 20. The additional articles gained 111 and lost two exact matches. The prose false positive counts stayed at 15 of 410 and 61 of 744 respectively. The paired file occupies 11,786,634 bytes. In a separate CPU timing run alternating models over all 886 original math and prose crops, median inference and decoding time rose from 3.73 to 3.89 ms per crop across three runs. This excludes the cost of processing additional views in the application.
+
+### Recovering clipped strokes in YAGF
+
+When the optional neural reader is enabled, YAGF follows connected ink crossing an OCR box by up to 40% of its height, with a 48-pixel limit. It only adds the foreground runs of the crossing component. It rejects extensions that would take ink from another word or protected region. A stroke cut by the search boundary is left alone. Neither the page image nor the editable word geometry changes.
+
+YAGF reads the original box and the expanded mask in one batch when ink extends outside the box. Both views must pass the math threshold. It ranks accepted readings by support from the book dictionary and then by confidence. Each candidate produces at most one suggestion for review. The previous section's fixed-crop numbers exclude this step.
+
+A separate check used 96 linked pairs and 66 prose controls from JMS 1975, pages 497–506. The article is marked for training in the older mixed verification manifest, but neither inline reader used it for fitting. The hybrid and paired models read 76 and 87 pairs correctly on the original boxes. Comparing the two views from the paired model gave 90 correct pairs and reduced prose false positives from four to three. Cutting 30% of the index box width off the right edge reduced the paired model to 63 correct. Using the source line to recover crossing strokes raised that to 81. This experiment used the stronger top reading when both views passed the math threshold, before the application's confidence, protected-region and dictionary checks. It measures recovery on known boxes. It does not measure how many formulas YAGF locates on a page.
+
+On GTDB lines, the same comparison of original and recovered crops changed the paired reader's score from 355 to 356 of 379 original pairs and from 530 to 548 of 654 additional pairs. Among the latter, 42 improved and 24 regressed. The math threshold rejected more prose, leaving 10 of 410 and 47 of 744 false positives respectively.
+
+Replaying the full review workflow on Knots scans 79 and 99–113 yielded the same 19 neural suggestions as the previous hybrid run. No changes were applied to the source text. The existing equation recognition warnings on scans 108 and 112 remained. Improved recognition of isolated pairs has yet to produce additional suggestions on this replay.

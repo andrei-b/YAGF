@@ -13,18 +13,27 @@
 
 namespace yagf::processing {
 namespace {
-QString selectReading(const QJsonObject &output, const QRect &box, const QImage &gray,
-                      const BookSubscripts *book, const core::OcrWord &anchor)
+struct Reading {
+    QString text;
+    int support = -1;
+    double confidence = 0;
+};
+
+bool likelyMath(const QJsonObject &output)
 {
     const auto math = output["math"].toDouble();
-    if (math < .8 || math > 1) return {};
+    return math >= .8 && math <= 1;
+}
+
+Reading selectReading(const QJsonObject &output, const QRect &box, const QImage &gray,
+                      const BookSubscripts *book, const core::OcrWord &anchor)
+{
     // The decoder emits only one level of scripts and a restricted alphabet.
     static const QRegularExpression notation(
         R"(^(?:[a-zA-Z0-9()+.,=/\[\] -]|\\[a-zA-Z]+|[_^]\{(?:[a-zA-Z0-9+ -]|\\[a-zA-Z]+)+\})+$)");
     static const QRegularExpression structure(R"([_^=+*/]|\\[a-zA-Z]+)");
     const auto hypotheses = output["readings"].toArray();
-    QString best;
-    int bestSupport = -1;
+    Reading best;
     for (int i=0; i<hypotheses.size() && i<3; ++i) {
         const auto result = hypotheses[i].toObject();
         const auto text = result["text"].toString();
@@ -48,9 +57,8 @@ QString selectReading(const QJsonObject &output, const QRect &box, const QImage 
             if (!book || !matchesBookBase(word,gray,*book)) continue;
             ++support;
         }
-        if (support<=bestSupport || (i>0 && !support) || (!support && confidence<.75)) continue;
-        best=text;
-        bestSupport=support;
+        if (support<=best.support || (i>0 && !support) || (!support && confidence<.75)) continue;
+        best={text,support,confidence};
     }
     return best;
 }
@@ -73,9 +81,17 @@ std::expected<void,OcrError> suggestInlineMath(const QString &model, core::OcrPa
         return std::unexpected(OcrError{QStringLiteral("Could not prepare the inline math reader.")});
     script.close();
     QStringList args{script.fileName(),QFileInfo(model).absoluteFilePath()};
+    QVector<QRegion> views;
+    QVector<int> originals(crops.size(),-1);
+    for (const auto &crop : crops) views.append(crop.shape);
     for (int i=0; i<crops.size(); ++i) {
+        if (crops[i].originalBox.isEmpty()) continue;
+        originals[i]=views.size();
+        views.append(crops[i].originalBox);
+    }
+    for (int i=0; i<views.size(); ++i) {
         if (stop.stop_requested()) return std::unexpected(OcrError{{},true});
-        const auto &shape=crops[i].shape;
+        const auto &shape=views[i];
         const auto bounds=shape.boundingRect();
         auto crop=image.copy(bounds).convertToFormat(QImage::Format_RGB32);
         if (shape.rectCount()>1) {
@@ -104,13 +120,26 @@ std::expected<void,OcrError> suggestInlineMath(const QString &model, core::OcrPa
         return std::unexpected(OcrError{QStringLiteral("Inline math reader failed. %1")
             .arg(QString::fromUtf8(process.readAllStandardError()).trimmed().section('\n',-1).left(240))});
     const auto outputs=QJsonDocument::fromJson(process.readAllStandardOutput()).array();
-    if (outputs.size()!=crops.size())
+    if (outputs.size()!=views.size())
         return std::unexpected(OcrError{QStringLiteral("Unexpected inline math reader output.")});
     const auto gray=book && (!book->examples.isEmpty() || !book->powers.isEmpty()) ? image.convertToFormat(QImage::Format_Grayscale8) : QImage{};
     for (int i=0; i<crops.size(); ++i) {
         const auto &crop=crops[i];
         auto &anchor=page.words[crop.words.first()];
-        const auto text=selectReading(outputs[i].toObject(),crop.shape.boundingRect(),gray,book,anchor);
+        const auto output=outputs[i].toObject();
+        if (!likelyMath(output)) continue;
+        auto best=selectReading(output,crop.shape.boundingRect(),gray,book,anchor);
+        if (originals[i]>=0) {
+            // Recovering a stroke cannot turn rejected prose into a formula.
+            // Compare the two views against their own book evidence.
+            const auto original=outputs[originals[i]].toObject();
+            if (!likelyMath(original)) continue;
+            const auto before=selectReading(original,crop.originalBox,gray,book,anchor);
+            if (before.support>best.support ||
+                (before.support==best.support && before.confidence>best.confidence))
+                best=before;
+        }
+        const auto &text=best.text;
         if (text.isEmpty()) continue;
         QStringList tokens;
         for (int j : crop.words) tokens.append(page.words[j].text);

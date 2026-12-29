@@ -1,6 +1,7 @@
 #include "spellingformulas.h"
 #include "compactassignment.h"
 #include "formulatext.h"
+#include "formulagrowth.h"
 #include "inlinesymbols.h"
 #include "inlinemathreader.h"
 #include "pagesymbols.h"
@@ -232,24 +233,42 @@ std::expected<QStringList, OcrError> collectSpellingFormulaReadings(
         // A spelling miss such as a hyphenated author name is far outside
         // the reader's training distribution, even on a math-heavy page.
         static const QRegularExpression longWord(R"(\p{L}{5,})");
-        const auto add=[&](const QVector<int> &indices, const QRegion &shape) {
-            const auto box=shape.boundingRect();
-            if (box.isEmpty() || box.height()>180 || box.width()>10*box.height() ||
-                !image.rect().contains(box) || protectedWords.intersects(box)) return;
+        QImage gray;
+        const auto excluded=[&](const QRegion &shape) {
+            if (protectedWords.intersects(shape)) return true;
             for (const auto &block : page.imageRegions)
                 if ((block.notText || block.content=="picture" || block.content=="math" ||
-                     (!block.autoDetected && block.content=="text")) && block.bounds.intersects(box) &&
-                     block.shape().intersects(shape)) return;
+                     (!block.autoDetected && block.content=="text")) && shape.intersects(block.bounds) &&
+                     block.shape().intersects(shape)) return true;
             for (const auto &r : page.regions)
                 if ((r.type=="table" || r.type=="equation" || r.type=="formula" || r.isFigure()) &&
-                    shape.intersects(r.bounds)) return;
+                    shape.intersects(r.bounds)) return true;
+            return false;
+        };
+        const auto add=[&](const QVector<int> &indices, const QRect &box) {
+            if (box.isEmpty() || box.height()>180 || box.width()>10*box.height() ||
+                !image.rect().contains(box) || excluded(box)) return;
             for (int j : indices) {
                 const auto &w=page.words[j];
                 if (w.layoutBlock || w.reviewed || w.geometryInferred || w.text!=w.originalText ||
                     w.readingEngine=="rapid-latex-ocr" || w.text.isEmpty() || longWord.match(w.text).hasMatch() ||
                     !w.alternative.text.isEmpty() || !w.latexText.isEmpty() || !core::mathTextSpans(w.text).isEmpty()) return;
             }
-            crops.append({indices,shape});
+            if (gray.isNull()) gray=image.convertToFormat(QImage::Format_Grayscale8);
+            auto shape=completeInlineStrokes(gray,box);
+            const auto extra=shape-box;
+            if (!extra.isEmpty()) {
+                // Keep the original reading area if an extension would borrow
+                // ink from another word, a reviewed area or a separate block.
+                if (excluded(extra)) shape=box;
+                for (int j=0; j<page.words.size(); ++j) {
+                    if (!indices.contains(j) && extra.intersects(page.words[j].bounds)) {
+                        shape=box;
+                        break;
+                    }
+                }
+            }
+            crops.append({indices,shape,shape.boundingRect()==box ? QRect{} : box});
         };
         // Reuse spelling groups, including whole assignments, then check
         // identifiers that the spell checker deliberately skipped.

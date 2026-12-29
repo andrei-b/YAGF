@@ -89,6 +89,62 @@ class DecoderTests(unittest.TestCase):
         roles[1] = [-20., 0., -20.]
         self.assertEqual([r["text"] for r in reader.decode(glyphs, roles, parts)], ["x_{k}", "x_{d}"])
 
+    def test_pair_uses_relative_size_and_keeps_book_alternate(self):
+        glyphs = np.full((2, len(reader.GLYPHS)+1), -20.)
+        roles = np.full((2, 3), -20.)
+        roles[0, 0] = roles[1, 1] = 0
+        shapes = np.zeros((2, len(reader.GLYPHS)))
+        for i, char in enumerate("Vc"):
+            shapes[i, reader.GLYPHS.index(char)] = 1.
+            glyphs[i, reader.GLYPHS.index(char)+1] = 0
+        for height, expected in ((13, ["V_{C}", "V_{c}"]), (8, ["V_{c}"])):
+            parts = [((2, 2, 19, 20), shapes[0]), ((21, 15, 10, height), shapes[1])]
+            pairs = {role: (candidate, shapes) for role, candidate in reader.script_candidates(parts)}
+            readings = reader.decode(glyphs, roles, parts, pair=pairs)
+            self.assertEqual([r["text"] for r in readings], expected)
+        self.assertIsNone(reader.script_case("V", "c", .51))
+        self.assertEqual(reader.script_case("r", "O", .65), "o")
+
+    def test_pair_never_changes_script_position_or_multiple_indices(self):
+        parts = [((2, 9, 15, 20), None), ((18, 1, 8, 12), None)]
+        votes = np.zeros((2, len(reader.GLYPHS)))
+        votes[0, reader.GLYPHS.index("x")] = votes[1, reader.GLYPHS.index("k")] = 1.
+        pairs = {role: (candidate, votes) for role, candidate in reader.script_candidates(parts)}
+        self.assertEqual(set(pairs), {2})
+        for tokens in ([reader.token("x"), reader.token("d", "sub")],
+                       [reader.token("x"), reader.token("d")],
+                       [reader.token("x"), reader.token("d", "sup"), reader.token("2", "sup")]):
+            self.assertEqual(reader.check_pair(tokens, parts, pairs)[0], tokens)
+        self.assertFalse(list(reader.script_candidates(parts + [((24, 1, 7, 11), None)])))
+        self.assertFalse(list(reader.script_candidates([parts[0], ((40, 1, 7, 11), None)])))
+
+    def test_pair_preserves_strong_contradictory_shape_evidence(self):
+        parts = [((2, 8, 16, 20), None), ((19, 0, 8, 12), None)]
+        tokens = [reader.token("n"), reader.token("2", "sup")]
+        votes = np.zeros((2, len(reader.GLYPHS)))
+        votes[0, reader.GLYPHS.index("m")] = votes[1, reader.GLYPHS.index("2")] = 1.
+        pairs = {role: (candidate, votes) for role, candidate in reader.script_candidates(parts)}
+        detail = np.zeros(len(reader.GLYPHS))
+        detail[reader.GLYPHS.index("n")] = .98
+        parts = [(parts[0][0], detail), (parts[1][0], votes[1])]
+        self.assertEqual(reader.check_pair(tokens, parts, pairs)[0], tokens)
+        detail[reader.GLYPHS.index("n")] = .50
+        self.assertEqual(reader.latex(reader.check_pair(tokens, parts, pairs)[0]), "m^{2}")
+
+    def test_switching_alphabets_needs_support(self):
+        parts = [((2, 8, 16, 20), None), ((19, 0, 8, 12), None)]
+        tokens = [reader.token("v"), reader.token("2", "sup")]
+        votes = np.zeros((2, len(reader.GLYPHS)))
+        votes[0, reader.GLYPHS.index("ν")] = .95
+        votes[1, reader.GLYPHS.index("2")] = 1.
+        pairs = {role: (candidate, votes) for role, candidate in reader.script_candidates(parts)}
+        detail = np.zeros(len(reader.GLYPHS))
+        detail[reader.GLYPHS.index("v")] = .75
+        parts = [(parts[0][0], detail), (parts[1][0], votes[1])]
+        self.assertEqual(reader.check_pair(tokens, parts, pairs)[0], tokens)
+        detail[reader.GLYPHS.index("ν")] = .20
+        self.assertEqual(reader.check_pair(tokens, parts, pairs)[0][0], reader.token("ν"))
+
     def test_partial_derivative_has_independent_ink_support(self):
         glyphs = np.full((2, len(reader.GLYPHS)+1), -20.)
         roles = np.full((2, 3), -20.)
@@ -170,6 +226,7 @@ class NetworkTests(unittest.TestCase):
     def test_bundled_model_is_batch_independent(self):
         try:
             import train_inline_glyphs as detail
+            import train_inline_pairs as pairs
         except ImportError as exc:
             self.skipTest(str(exc))
         torch.manual_seed(38)
@@ -195,6 +252,19 @@ class NetworkTests(unittest.TestCase):
             self.assertAlmostEqual(mixed[1]["math"], single["math"], places=5)
             with self.assertRaises(ValueError):
                 detail.bundle(deployed, onnx.load(glyphs), root / "bad.onnx")
+
+            with_pairs = root / "paired.onnx"
+            pairs.bundle(deployed, pairs.PairReader(), with_pairs)
+            paired = reader.Reader(with_pairs)
+            self.assertTrue(paired.pairs)
+            self.assertFalse(combined.pairs)
+            self.assertEqual(paired.read([blank])[0], single)
+            results = paired.read([pair, blank, pair])
+            self.assertEqual(results[0], results[2])
+            self.assertAlmostEqual(results[1]["math"], single["math"], places=5)
+            self.assertAlmostEqual(results[0]["math"], mixed[0]["math"], places=5)
+            with self.assertRaises(ValueError):
+                pairs.bundle(with_pairs, pairs.PairReader(), root / "bad.onnx")
 
     def test_glyph_training_uses_only_reviewed_single_crops_or_explicit_boxes(self):
         try:

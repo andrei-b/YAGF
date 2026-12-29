@@ -24,6 +24,7 @@ SCHEMA = "yagf-inline-v2:" + GLYPHS + ":" + ",".join(ROLES)
 
 
 GLYPH_SCHEMA = "yagf-glyph-v1:" + GLYPHS
+PAIR_SCHEMA = "yagf-pair-v1:" + GLYPHS
 
 
 def fit_glyph(ink):
@@ -235,7 +236,93 @@ def refine_glyphs(tokens, peaks, g, parts):
     return result
 
 
-def decode(glyphs, roles, parts=(), image=None):
+def script_candidates(parts):
+    """Find an unambiguous base and one candidate per script height."""
+    if not 2 <= len(parts) <= 4:
+        return
+    base = 0 if len(parts) == 2 else max(range(len(parts)), key=lambda i: parts[i][0][3])
+    x, y, w, h = parts[base][0]
+    if h < 10:
+        return
+    candidates = {}
+    for i, ((u, v, width, height), _) in enumerate(parts):
+        if i == base:
+            continue
+        offset = (v+height/2-y-h/2)/h
+        if not (x+.55*w <= u <= x+w+.48*h and .24 <= height/h <= 1.15 and .20 <= abs(offset) <= 1):
+            continue
+        role = 1 if offset > 0 else 2
+        if role in candidates:
+            # Fragments or a multiple-digit index cannot be read as one mark.
+            candidates[role] = None
+        else:
+            candidates[role] = (base, i, [w/h, width/h, height/h, offset])
+    for role, candidate in candidates.items():
+        if candidate is not None:
+            yield role, candidate
+
+
+def script_case(body, candidate, ratio):
+    """Distinguish cap height from x-height for similar silhouettes."""
+    if body.isupper() or body.isdigit():
+        if ratio >= .55:
+            return candidate.upper()
+        if ratio <= .46:
+            return candidate.lower()
+    elif body in "acemnorsuvwxz" and ratio <= .72:
+        return candidate.lower()
+    return None
+
+
+def check_pair(tokens, parts, pairs):
+    """Revisit attached letters only. Return a reading and its limiting evidence."""
+    if not pairs or len(tokens) != 2 or (tokens[0]-1) % 3:
+        return tokens, 1.
+    role = (tokens[1]-1) % 3
+    if role not in pairs:
+        return tokens, 1.
+    (base, index, layout), scores = pairs[role]
+    result = list(tokens)
+    support = 1.
+    for i, part in enumerate((base, index)):
+        p = scores[i]
+        detail = parts[part][1]
+        top = int(p.argmax())
+        old = (tokens[i]-1)//3
+        original, candidate = GLYPHS[old], GLYPHS[top]
+        if not operand(original) or not operand(candidate):
+            continue
+        if i and scores[0].max() < .75:
+            continue
+        # Fitting letters independently into squares removes relative size.
+        # Only use height if both classifiers agree on the shape.
+        letter = GLYPHS[detail.argmax()]
+        if i and candidate.lower() in "cosuvwxz" and letter.lower() == candidate.lower():
+            body = GLYPHS[(result[0]-1)//3]
+            resolved = script_case(body, candidate, layout[2])
+            shape_score = float(p[top] + p[GLYPHS.index(candidate.swapcase())])
+            if resolved and shape_score >= .55 and (original.lower() == candidate.lower() or detail.max() >= .80):
+                result[i] = token(resolved, ROLES[role])
+                if result[i] != tokens[i]:
+                    support = min(support, shape_score)
+                continue
+        # Latin and Greek letters can be nearly identical. When both prior
+        # readings use the same alphabet, switching needs corroboration or
+        # an exceptionally clear joint reading.
+        if (original.isalpha() and candidate.isalpha() and letter.isalpha() and
+                original.isascii() == letter.isascii() != candidate.isascii() and
+                detail[top] < .10 and p[top] < .98):
+            continue
+        if top == old or (detail[old] > .95 and original.lower() != candidate.lower()):
+            continue
+        if ((p[top] >= .90 and p[old] < .05) or
+                (p[top] >= .65 and detail[top] >= .80 and p[old] < .15)):
+            result[i] = token(candidate, ROLES[role if i else 0])
+            support = min(support, float(p[top]))
+    return result, support
+
+
+def decode(glyphs, roles, parts=(), image=None, pair=None):
     """Collapse identical CTC runs, retaining alternatives for independent book checks."""
     g, r = probabilities(glyphs), probabilities(roles)
     joint = (g[:, 1:, None] * r[:, None, :]).reshape(len(g), -1)
@@ -265,15 +352,23 @@ def decode(glyphs, roles, parts=(), image=None):
         if corrected != tokens:
             return [{"text": latex(corrected), "confidence": confidence}]
     refined = refine_glyphs(tokens, peaks, g, parts)
-    if refined != tokens:
-        # A book check may restore a single changed base or subscript.
-        support = min(float(p[(t-1)//3]) for t, (_, p) in zip(refined, parts))
-        readings = [{"text": latex(refined), "confidence": max(confidence, support)}]
-        if len(tokens) == 2 and tokens[1] == refined[1]:
-            readings.append({"text": latex(tokens), "confidence": confidence, "alternate": "base"})
-        elif (len(tokens) == 2 and tokens[0] == refined[0] and
-              (tokens[1]-1) % 3 == (refined[1]-1) % 3 == 1):
-            readings.append({"text": latex(tokens), "confidence": confidence})
+    checked, support = check_pair(refined, parts, pair)
+    if checked != refined:
+        # Keep the pre-check reading available for independent book evidence.
+        previous, best = refined, checked
+        score = min(confidence, support)
+    elif refined != tokens:
+        previous, best = tokens, refined
+        score = max(confidence, min(float(p[(t-1)//3]) for t, (_, p) in zip(refined, parts)))
+    else:
+        previous = None
+    if previous is not None:
+        readings = [{"text": latex(best), "confidence": score}]
+        if len(previous) == 2 and previous[1] == best[1]:
+            readings.append({"text": latex(previous), "confidence": confidence, "alternate": "base"})
+        elif (len(previous) == 2 and previous[0] == best[0] and
+              (previous[1]-1) % 3 == (best[1]-1) % 3 == 1):
+            readings.append({"text": latex(previous), "confidence": confidence})
         return readings
     readings = [{"text": latex(tokens), "confidence": confidence}]
     for i in np.argsort(selected):
@@ -347,6 +442,9 @@ class Reader:
         metadata = self.session.get_modelmeta().custom_metadata_map
         schema = metadata.get("schema")
         self.glyphs = metadata.get("glyph_schema") == GLYPH_SCHEMA
+        self.pairs = metadata.get("pair_schema") == PAIR_SCHEMA
+        if "pair_schema" in metadata and (not self.glyphs or not self.pairs):
+            raise ValueError("incompatible inline pair classifier")
         if (schema not in (SCHEMA, LEGACY_SCHEMA) or
                 ("glyph_schema" in metadata and (not self.glyphs or schema != SCHEMA))):
             raise ValueError("incompatible inline math model")
@@ -374,19 +472,35 @@ class Reader:
     def _pass(self, pixels):
         inputs = {"image": np.stack(pixels)}
         names = ["glyphs", "roles", "context"]
+        groups = [separate_glyphs(image) for image in pixels] if self.glyphs else []
         if self.glyphs:
-            groups = [separate_glyphs(image) for image in pixels]
             pieces = [ink for group in groups if len(group) >= 2 for _, ink in group]
             inputs["detail_ink"] = np.stack(pieces or [np.zeros((24, 24), np.float32)])[:, None]
             names.append("detail_symbols")
+        pair_scores = [{} for _ in pixels]
+        owners = []
+        if self.pairs:
+            boxes, layouts = [], []
+            for j, group in enumerate(groups):
+                for role, (base, index, features) in script_candidates(group):
+                    boxes.append([group[base][1], group[index][1]])
+                    layouts.append(features)
+                    owners.append((j, role, (base, index, features)))
+            inputs["pair_ink"] = np.asarray(boxes or [np.zeros((2, 24, 24), np.float32)], np.float32)[:, :, None]
+            inputs["pair_layout"] = np.asarray(layouts or [[0]*4], np.float32)
+            names.append("pair_symbols")
         glyphs, roles, context, *extra = self.session.run(names, inputs)
+        if owners:
+            for (j, role, candidate), scores in zip(owners, probabilities(extra[1]), strict=True):
+                pair_scores[j][role] = candidate, scores
         if self.glyphs:
             scores = iter(probabilities(extra[0]))
             parts = [[(b, next(scores)) for b, _ in group] if len(group) >= 2 else [] for group in groups]
         else:
             parts = [()] * len(pixels)
-        return [{"math": float(p), "readings": decode(g, r, pieces, image)}
-                for g, r, p, pieces, image in zip(glyphs, roles, probabilities(context)[:, 1], parts, pixels, strict=True)]
+        return [{"math": float(p), "readings": decode(g, r, pieces, image, pairs)}
+                for g, r, p, pieces, image, pairs in zip(
+                    glyphs, roles, probabilities(context)[:, 1], parts, pixels, pair_scores, strict=True)]
 
 
 def main():

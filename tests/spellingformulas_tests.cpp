@@ -354,8 +354,14 @@ private slots:
         const auto runner=temporary.filePath("inline-python");
         write(runner,"#!/usr/bin/python3\nimport json,sys\n"
             "assert sys.argv[1].endswith('inline_math.py')\n"
-            "assert len(sys.argv)==5 and sys.argv[3].endswith('0.png')\n"
-            "print(open(sys.argv[2]).read())\n");
+            "assert len(sys.argv) in (5,6) and sys.argv[3].endswith('0.png')\n"
+            "import shutil\n"
+            "shutil.copyfile(sys.argv[4],sys.argv[2]+'.png')\n"
+            "out=json.load(open(sys.argv[2]))\n"
+            "if len(sys.argv)==6 and out:\n"
+            "    out.append(out[1])\n"
+            "    out[1]=dict(out[1],math=.97)\n"
+            "print(json.dumps(out))\n");
         QVERIFY(QFile::setPermissions(runner,QFileDevice::ReadOwner|QFileDevice::ExeOwner));
         write(model,R"([{"math":0.97,"readings":[{"text":"H_{7}","confidence":0.94},
                      {"text":"H_{1}","confidence":0.69}]},
@@ -375,6 +381,7 @@ private slots:
         ink.fillRect(p.words[0].bounds,Qt::white);
         ink.fillRect(10,10,15,16,Qt::black);
         ink.fillRect(27,20,6,10,Qt::black);
+        ink.fillRect(100,16,2,2,Qt::black); // connected to the second word
         ink.end();
         processing::BookSubscripts book;
         auto reference=page({word("\\(H_{1}\\)",10)});
@@ -397,6 +404,16 @@ private slots:
             QCOMPARE(p.words[i].alternative.text,original.words[i].alternative.text);
         processing::revisitSubscripts(p,scan,book);
         QCOMPARE(p.words[0].alternative.text,"H_{1}");
+        const auto secondCrop=[&]{ return QImage(model+".png"); };
+        QCOMPARE(secondCrop().size(),QSize(42,12));
+        QCOMPARE(secondCrop().pixelColor(41,6),QColor(Qt::black));
+        QCOMPARE(secondCrop().pixelColor(41,2),QColor(Qt::white));
+        // The same ink is unavailable when a reviewed neighbor owns it.
+        p=original;
+        p.words[2].bounds.moveLeft(101);
+        result=run();
+        QVERIFY(result && result->isEmpty());
+        QCOMPARE(secondCrop().size(),QSize(40,12));
         p=original;
         write(model,"[]");
         result=run();
@@ -480,6 +497,18 @@ private slots:
         book.powers.first().confirmed=false;
         run(&book);
         QCOMPARE(p.words[0].alternative.text,"K^{n}");
+        // The clipped and expanded views refer to one word and give at
+        // most one suggestion. Use the stronger accepted reading.
+        const auto compare=[&](double expanded, double original, const QString &expected) {
+            const QString output=R"([{"math":0.97,"readings":[{"text":"K^{n}","confidence":%1}]},
+                {"math":0.97,"readings":[{"text":"K^{m}","confidence":%2}]}])";
+            write(model,output.arg(expanded).arg(original).toUtf8());
+            p.words[0].alternative={};
+            QVERIFY(processing::suggestInlineMath(model,p,scan,{{{0},QRegion(box),box.adjusted(0,0,-2,0)}},nullptr,{}));
+            QCOMPARE(p.words[0].alternative.text,expected);
+        };
+        compare(.82,.97,"K^{m}");
+        compare(.98,.88,"K^{n}");
     }
 
     void shortAssignmentsBypassDictionaryIdentifierExclusions()

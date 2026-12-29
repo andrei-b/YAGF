@@ -10,6 +10,7 @@ inline constexpr auto inlineMathEngine = "inline-math-onnx";
 struct InlineMathCrop {
     QVector<int> words;
     QRegion shape;
+    QRect originalBox{}; // Available when connected ink extended the crop.
 };
 
 // The pilot only proposes alternatives. Never feed unreviewed output back
