@@ -135,6 +135,72 @@
     }
   },
   {
+    "id": "unlimited-ocr-2",
+    "provider": "unlimited-ocr-2",
+    "label": "Unlimited OCR 2",
+    "profile": {
+      "model": "Unlimited-OCR-2",
+      "tasks": [
+        "text",
+        "formula"
+      ],
+      "geometry": "block",
+      "formats": [
+        "markdown",
+        "json"
+      ],
+      "languages": [
+        "auto"
+      ],
+      "max_image_pixels": 80000000,
+      "supports_batching": false
+    }
+  },
+    {
+      "id": "granite-docling-v2-500m",
+      "provider": "granite-docling",
+      "label": "Granite Docling V2 500M",
+      "profile": {
+        "model": "ibm-granite/granite-docling-v2-500m",
+        "tasks": [
+          "text",
+          "formula",
+          "layout"
+        ],
+        "geometry": "block",
+        "formats": [
+          "json"
+        ],
+        "languages": [
+          "auto"
+        ],
+        "max_image_pixels": 80000000,
+        "supports_batching": false
+      }
+    },
+    {
+      "id": "granite-docling-v2-2b",
+      "provider": "granite-docling",
+      "label": "Granite Docling V2 2B",
+      "profile": {
+        "model": "ibm-granite/granite-docling-v2-2b",
+        "tasks": [
+          "text",
+          "formula",
+          "layout"
+        ],
+        "geometry": "block",
+        "formats": [
+          "json"
+        ],
+        "languages": [
+          "auto"
+        ],
+        "max_image_pixels": 80000000,
+        "supports_batching": false
+      }
+    },
+  {
     "id": "doctr-formulanet",
     "provider": "doctr",
     "label": "docTR FormulaNet",

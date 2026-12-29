@@ -37,9 +37,11 @@ struct PageLayoutOptions {
 };
 std::expected<PageLayout, OcrError> detectPageAreas(const QImage &image, const PageLayoutOptions &options,
                                                   std::stop_token stop = {}, QJsonObject *evidence = nullptr);
-// Route inline formulas through mixed OCR. Preserve bounded integrals as dedicated
-// crops when the image supports partitioning their surrounding prose.
-void consolidateInlineAreas(QVector<PageArea> &areas, const QImage &gray);
+enum class InlineFormulaHandling { Mixed, Separate };
+// Use dedicated crops when the surrounding prose can be partitioned safely.
+// Mixed mode reserves this treatment for integrals with detached limits.
+void consolidateInlineAreas(QVector<PageArea> &areas, const QImage &gray,
+                            InlineFormulaHandling handling = InlineFormulaHandling::Mixed);
 // Selected-block review can keep detected inline expressions as individual
 // math crops and partition their containing paragraph around them.
 void subdivideInlineAreas(QVector<PageArea> &areas, const QImage &gray, const QVector<QRect> &localHints);

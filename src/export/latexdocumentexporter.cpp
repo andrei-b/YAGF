@@ -111,7 +111,7 @@ ExportResult LatexDocumentExporter::write(const core::OcrDocument &document,cons
                                          const std::atomic_bool &cancelled,const ExportProgress &progress)
 {
     if (cancelled.load()) return {.status=ExportResult::Status::Cancelled};
-    QSaveFile file(destination); if (!file.open(QIODevice::WriteOnly)) return failure(file.errorString());
+    QSaveFile file(destination); if (!file.open(QIODevice::WriteOnly)) return failure(QStringLiteral("Could not open the LaTeX file for writing."));
     QTemporaryDir render;
     QDir parent(QFileInfo(destination).absolutePath());
     QTemporaryDir assets(parent.filePath(".yagf-latex-XXXXXX"));
@@ -211,7 +211,7 @@ ExportResult LatexDocumentExporter::write(const core::OcrDocument &document,cons
     }
     if (cancelled.load() || !file.commit()) {
         if (hasAssets) QDir(parent.filePath(assetName)).removeRecursively();
-        return cancelled.load() ? ExportResult{.status=ExportResult::Status::Cancelled} : failure(file.errorString());
+        return cancelled.load() ? ExportResult{.status=ExportResult::Status::Cancelled} : failure(QStringLiteral("Could not write the LaTeX file."));
     }
     return {.status=ExportResult::Status::Success};
 }

@@ -49,6 +49,7 @@ approve corrections before exporting your document.
 | **PaddleOCR-VL** | Vision-based text and formula recognition | Direct vision server or YAGF bridge |
 | **GLM-OCR** | Text, formulas, and tables | Optional bridge to a running vision server |
 | **LightOnOCR-3-0.8B** | Text, formulas, tables, and grounded page blocks | Optional bridge to a running vision server |
+| **Unlimited OCR 2** | Page blocks and formula crops | Optional bridge to Baidu's GPU server or Qianfan API |
 | **MinerU2.5-Pro** | Structured document extraction with block coordinates | Optional MinerU SDK bridge |
 | **Chandra OCR 2** | Document text, math, tables, and layout | Optional Chandra SDK bridge |
 | **docTR** | Text OCR and specialist readings for uncertain text | Optional OCR service |

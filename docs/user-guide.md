@@ -117,7 +117,7 @@ If a formula outline misses a limit, exponent or subscript, choose **Tools → P
 
 When a tall character or an integral limit extends into the next line, the shared outline can step around it. The neighboring block gets a matching notch, so each OCR engine sees only the ink assigned to its block. AI layout and block splitting use these outlines too. To apply them to blocks already on the page, use **Refine formula blocks**. If ownership is ambiguous, the command leaves the boundary in place.
 
-When an inline integral has visible upper and lower limits, **AI page areas…** can give the expression its own **Math** block. Whole-page recognition also checks for detached limits in existing mixed blocks. Use **Recognize** to refresh a page whose integral was previously read without its limits.
+**AI page areas…** separates detected inline formulas into their own **Formula** blocks when it finds clear boundaries around the expression. Review the formula and its surrounding text, then click **Apply areas**. If the boundary is ambiguous, YAGF keeps the paragraph as **Text + formulas**. Turn off **Separate inline formulas** in **Options** to group inline expressions with their paragraphs. Integrals with visible upper and lower limits can still get a dedicated block. Use **Recognize** to read the new crops.
 
 AI page layout keeps overlapping blocks. In **AI page areas…** and **AI split selected block…**, each proposal can be included or excluded independently. When editing block edges directly on the page, you can drag an edge into a neighboring blank margin.
 

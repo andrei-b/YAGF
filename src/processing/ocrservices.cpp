@@ -94,6 +94,7 @@ QString ocrProviderLabel(const QString &provider) {
     if (provider=="paddleocr-vl") return "PaddleOCR-VL (vision server)";
     if (provider=="rapid-latex-ocr") return "Local formula model (Rapid LaTeX OCR)";
     if (provider=="layout") return "AI page layout";
+    if (provider=="granite-docling") return "Granite Docling V2";
     return provider;
 }
 bool validOcrServiceUrl(const QUrl &url) {

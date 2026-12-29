@@ -191,7 +191,8 @@ std::expected<void, QString> saveSymbolLibrary(const QVector<SymbolRule> &rules,
     if (!QDir().mkpath(QFileInfo(target).absolutePath())) return std::unexpected(QStringLiteral("Could not create symbol library directory."));
     QSaveFile file(target);
     const auto data = QJsonDocument(QJsonObject{{"protocol", "yagf-symbol-rules/1"}, {"rules", json}}).toJson();
-    if (!file.open(QIODevice::WriteOnly) || file.write(data) != data.size() || !file.commit()) return std::unexpected(file.errorString());
+    if (!file.open(QIODevice::WriteOnly) || file.write(data) != data.size() || !file.commit())
+        return std::unexpected(QStringLiteral("Could not save the symbol library: %1").arg(target));
     return {};
 }
 } // namespace yagf::core

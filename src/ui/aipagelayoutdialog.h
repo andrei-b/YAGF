@@ -66,7 +66,7 @@ private:
     QLineEdit *endpoint, *token;
     QSlider *threshold;
     QLabel *thresholdValue;
-    QCheckBox *replaceAutomatic;
+    QCheckBox *replaceAutomatic, *separateInlineFormulas;
     QLabel *message, *blockCount, *emptyHint;
     QPushButton *analyzeButton, *applyButton;
     QToolButton *optionsButton;

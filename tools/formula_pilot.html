@@ -1,0 +1,209 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<title>Formula transcription pilot</title>
+<style>
+:root { color-scheme: light; font-family: system-ui, sans-serif; color: #182335; background: #f4f6fa; }
+body { max-width: 70rem; margin: 1.5rem auto; padding-inline: 1rem; }
+main, header { display: grid; gap: .85rem; }
+section { border: 1px solid #ced7e4; border-radius: .65rem; padding: 1rem; background: #fff; }
+h1, h2, p { margin: 0 0 .65rem; }
+h2 { font-size: 1.05rem; }
+button { color: #182335; border: 1px solid #8495ae; border-radius: .35rem; padding: .52rem .85rem; background: #fff; font: inherit; cursor: pointer; }
+.primary { background: #233e82; color: #fff; border-color: #233e82; }
+button:disabled { opacity: .5; cursor: default; }
+img { display: block; margin: .5rem auto; max-width: 100%; min-height: 1rem; }
+textarea { box-sizing: border-box; width: 100%; min-height: 6rem; padding: .65rem; border: 1px solid #8495ae; border-radius: .4rem; font: 1rem monospace; }
+.preview { min-height: 2.5rem; padding: .65rem 0; overflow: auto; font-size: 1.25rem; }
+.row { display: flex; align-items: center; flex-wrap: wrap; gap: .6rem; }
+#elapsed { margin-inline-start: auto; font-variant-numeric: tabular-nums; }
+[hidden] { display: none !important; }
+</style>
+<header>
+  <h1>Formula transcription pilot</h1>
+</header>
+<main>
+  <section id="setup">
+    <h2>Choose your assigned group</h2>
+    <p>Each group contains the same formulas, with opposite manual and assisted assignments. Use one group per reviewer so each formula is seen once.</p>
+    <p>Assisted drafts have been prepared. The score report adds their measured OCR time separately.</p>
+    <div class="row">
+      <button type="button" data-group="A">Group A</button>
+      <button type="button" data-group="B">Group B</button>
+    </div>
+  </section>
+  <section id="status" hidden>
+    <div class="row">
+      <strong id="position"></strong>
+      <span id="mode"></span>
+      <span id="elapsed" aria-label="Active time"></span>
+    </div>
+    <p id="instructions"></p>
+    <div class="row">
+      <button id="start" class="primary" type="button">Start formula</button>
+      <button id="download" type="button" disabled>Download results</button>
+    </div>
+  </section>
+  <section id="work" hidden>
+    <h2>Source crop</h2>
+    <img id="crop" alt="Formula to transcribe">
+    <label for="latex">Your LaTeX</label>
+    <textarea id="latex" spellcheck="false" autocomplete="off" autocapitalize="off" maxlength="65536"></textarea>
+    <div id="preview" class="preview" aria-label="Rendered LaTeX"></div>
+    <div class="row">
+      <button id="save" class="primary" type="button">Submit transcription</button>
+      <button id="skip" type="button">Could not finish</button>
+      <button id="request" type="button">Show Paddle reading</button>
+    </div>
+    <div id="alternative" hidden>
+      <h2>Paddle reading</h2>
+      <div id="paddle" class="preview"></div>
+      <button id="use" type="button">Use as draft</button>
+    </div>
+  </section>
+  <p id="notice" role="status"></p>
+</main>
+<script>__KATEX_BUNDLE__</script>
+<script type="application/json" id="pilot-data">__PILOT_DATA__</script>
+<script>
+const pilot = JSON.parse(document.getElementById("pilot-data").textContent);
+const get = id => document.getElementById(id);
+let session, task, storageKey, runningSince = null, elapsed = 0, started = false;
+let requestedPaddle = false, usedPaddle = false;
+
+function render(target, latex) {
+  target.replaceChildren();
+  if (!latex.trim()) return;
+  try {
+    katex.render(latex, target, {displayMode: true, output: "mathml", trust: false});
+  } catch {
+    target.textContent = "This LaTeX could not be rendered.";
+  }
+}
+
+function chooseGroup(group) {
+  storageKey = `formula-pilot-${pilot.pilot}-${group}`;
+  try {
+    session = JSON.parse(localStorage.getItem(storageKey));
+  } catch {
+    session = null;
+  }
+  session ??= {pilot: pilot.pilot, group, session: crypto.randomUUID?.() ?? String(Date.now()), trials: []};
+  get("setup").hidden = true;
+  get("status").hidden = false;
+  next();
+}
+
+function next() {
+  const queue = pilot.assignments[session.group];
+  task = queue[session.trials.length];
+  get("work").hidden = true;
+  get("elapsed").textContent = "";
+  get("download").disabled = session.trials.length === 0;
+  get("start").hidden = !task;
+  get("position").textContent = task ? `Formula ${session.trials.length + 1} of ${queue.length}` : "Pilot complete";
+  get("mode").textContent = task ? (task.mode === "assisted" ? "Assisted correction" : "Manual transcription") : "";
+  get("instructions").textContent = task
+    ? "Start when ready. Transcribe the mathematics shown in the crop."
+    : "Download your results for scoring.";
+}
+
+function activeTime() {
+  return elapsed + (runningSince === null ? 0 : performance.now() - runningSince);
+}
+
+function displayTime() {
+  if (!started) return;
+  const seconds = Math.floor(activeTime() / 1000);
+  get("elapsed").textContent = `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
+}
+
+function begin() {
+  if (!task || started) return;
+  const item = pilot.cases[task.id];
+  const assisted = task.mode === "assisted";
+  started = true;
+  requestedPaddle = false;
+  usedPaddle = false;
+  elapsed = 0;
+  runningSince = document.hidden ? null : performance.now();
+  get("start").hidden = true;
+  get("crop").src = "data:image/png;base64," + item.image;
+  get("latex").value = assisted ? item.first.latex || "" : "";
+  get("request").hidden = !assisted;
+  get("alternative").hidden = true;
+  get("work").hidden = false;
+  render(get("preview"), get("latex").value);
+  get("latex").focus();
+  displayTime();
+}
+
+function revealPaddle() {
+  if (!started || task.mode !== "assisted") return;
+  requestedPaddle = true;
+  const output = pilot.cases[task.id].second.latex;
+  get("alternative").hidden = false;
+  get("request").hidden = true;
+  if (output) render(get("paddle"), output);
+  else get("paddle").textContent = "Paddle returned no reading.";
+  get("use").hidden = !output;
+}
+
+function save(skipped) {
+  if (!started) return;
+  const latex = skipped ? null : get("latex").value.trim();
+  if (!skipped && !latex) {
+    get("notice").textContent = "Enter LaTeX or choose Could not finish.";
+    get("latex").focus();
+    return;
+  }
+  session.trials.push({id: task.id, mode: task.mode, latex, active_ms: Math.round(activeTime()),
+                       requested_paddle: requestedPaddle, used_paddle: usedPaddle});
+  started = false;
+  runningSince = null;
+  get("notice").textContent = "";
+  try {
+    localStorage.setItem(storageKey, JSON.stringify(session));
+  } catch {
+    get("notice").textContent = "Browser storage is unavailable. Download the results before closing this page.";
+  }
+  next();
+}
+
+function download() {
+  const url = URL.createObjectURL(new Blob([JSON.stringify(session, null, 2)], {type: "application/json"}));
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = `formula-pilot-${session.group}-${session.session}.json`;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+document.querySelectorAll("[data-group]").forEach(button =>
+  button.addEventListener("click", () => chooseGroup(button.dataset.group)));
+get("start").addEventListener("click", begin);
+get("latex").addEventListener("input", () => render(get("preview"), get("latex").value));
+get("save").addEventListener("click", () => save(false));
+get("skip").addEventListener("click", () => save(true));
+get("download").addEventListener("click", download);
+get("request").addEventListener("click", revealPaddle);
+get("use").addEventListener("click", () => {
+  usedPaddle = true;
+  get("latex").value = pilot.cases[task.id].second.latex;
+  render(get("preview"), get("latex").value);
+  get("latex").focus();
+});
+document.addEventListener("visibilitychange", () => {
+  if (!started) return;
+  if (document.hidden && runningSince !== null) {
+    elapsed = activeTime();
+    runningSince = null;
+  } else if (!document.hidden) {
+    runningSince = performance.now();
+  }
+});
+setInterval(displayTime, 250);
+</script>
+</html>

@@ -141,6 +141,16 @@ private slots:
         dialog.findChild<QPushButton *>("analyzePageAreas")->click();QTRY_VERIFY_WITH_TIMEOUT(apply->isEnabled(),3000);
         QCOMPARE(dialog.regions().size(),2);dialog.close();
     }
+    void acceptsLayoutWithoutCalibratedModelScores() {
+        Server server;
+        auto proposal = area("formula", "math", QRect(10,20,60,30), .9, "display_formula");
+        proposal["score"] = QJsonValue::Null;
+        server.areas = {proposal};
+        const auto layout = processing::detectPageAreas(sample(), {server.url()});
+        QVERIFY(layout);
+        QCOMPARE(layout->areas.size(), 1);
+        QCOMPARE(layout->areas.first().score, -1.0);
+    }
     void displayFormulaTouchingParagraphPadding() {
         QImage page(200, 120, QImage::Format_RGB32);
         page.fill(Qt::white);
@@ -403,6 +413,59 @@ private slots:
         slider->setValue(30);QCOMPARE(dialog.regions().size(),1);QCOMPARE(dialog.regions()[0].content,"mixed");
         slider->setValue(31);QCOMPARE(dialog.regions()[0].content,"text");QCOMPARE(server.requests,1);
     }
+    void pageReviewSeparatesInlineFormulasFromOneResponse()
+    {
+        QImage page(200, 100, QImage::Format_RGB32);
+        page.fill(Qt::white);
+        const QRect first(44, 23, 14, 22), second(123, 22, 19, 22);
+        const QRect before(3, 28, 35, 9), between(66, 28, 48, 9), after(154, 28, 38, 9);
+        QPainter ink(&page);
+        for (const QRect box : {before, first, between, second, after, QRect(3, 55, 180, 9)})
+            ink.fillRect(box, Qt::black);
+        ink.end();
+        Server server;
+        server.areas = {area("paragraph", "text", {1, 1, 196, 69}, .95),
+                        area("first", "mixed", first, .85, "inline_formula"),
+                        area("second", "mixed", second, .65, "inline_formula"),
+                        area("unrelated-text", "text", {1, 75, 150, 20}, .92)};
+        QSettings settings("YAGF", "YAGF Revival");
+        settings.setValue("layout/url", server.url().toString());
+        settings.setValue("layout/threshold", .5);
+        settings.remove("layout/separateInlineFormulas");
+        ui::AiPageLayoutDialog dialog(page, {});
+        dialog.show();
+        auto *separate = dialog.findChild<QCheckBox *>("layoutSeparateInlineFormulas");
+        auto *apply = dialog.findChild<QPushButton *>("applyPageAreas");
+        auto *slider = dialog.findChild<QSlider *>("layoutThreshold");
+        QVERIFY(separate && separate->isChecked() && apply && slider);
+        QTRY_VERIFY_WITH_TIMEOUT(apply->isEnabled(), 3000);
+
+        const auto regions = dialog.regions();
+        QCOMPARE(regions.size(), 7);
+        for (int i = 0; i < 5; ++i) {
+            const QRect expected[] = {before, first, between, second, after};
+            QVERIFY(regions[i].bounds.contains(expected[i]));
+            QCOMPARE(regions[i].content, i % 2 ? "math" : "text");
+            if (i) QVERIFY(regions[i-1].bounds.right() < regions[i].bounds.left());
+        }
+        QCOMPARE(regions[1].detectionScore, .85);
+        QCOMPARE(regions[3].detectedLabel, "inline_formula");
+        QCOMPARE(regions.last().bounds, QRect(1, 75, 150, 20));
+
+        slider->setValue(70);
+        const auto filtered = dialog.regions();
+        QCOMPARE(std::ranges::count(filtered, QString("math"), &core::ImageRegion::content), 1);
+        slider->setValue(50);
+        QCOMPARE(dialog.regions().size(), 7);
+        separate->setChecked(false);
+        QCOMPARE(dialog.regions().size(), 2);
+        QCOMPARE(dialog.regions().first().content, "mixed");
+        separate->setChecked(true);
+        QCOMPARE(dialog.regions().size(), 7);
+        QCOMPARE(server.requests, 1);
+        apply->click();
+        QCOMPARE(dialog.result(), int(QDialog::Accepted));
+    }
     void selectedBlockSplitsTwoInlineExpressionsOnOneLine()
     {
         Server server;
@@ -464,7 +527,7 @@ private slots:
         result=processing::ScientificBookExporter::write(book,directory.filePath("picture-only.html"),cancelled);
         QVERIFY2(result.status==processing::ExportResult::Status::Success,qPrintable(result.error));
     }
-    void liveJetson() {
+    void liveLayoutService() {
         const auto url=qEnvironmentVariable("YAGF_LAYOUT_LIVE_URL");
         if (url.isEmpty()) QSKIP("Set YAGF_LAYOUT_LIVE_URL and YAGF_LAYOUT_LIVE_IMAGE for the installed worker smoke test.");
         const QImage image(qEnvironmentVariable("YAGF_LAYOUT_LIVE_IMAGE")); QVERIFY(!image.isNull());
@@ -476,7 +539,10 @@ private slots:
         ui::AiPageLayoutDialog dialog(image,{}); dialog.show();
         auto *apply=dialog.findChild<QPushButton *>("applyPageAreas");
         QTRY_VERIFY_WITH_TIMEOUT(apply->isEnabled(),120000);
-        QVERIFY(std::ranges::any_of(dialog.regions(),[](const auto &r){return r.content=="picture" && r.notText;}));
+        const auto regions=dialog.regions();
+        QVERIFY(std::ranges::any_of(regions,[](const auto &r){return r.content=="picture" && r.notText;}));
+        if (qEnvironmentVariableIsSet("YAGF_LAYOUT_EXPECT_INLINE"))
+            QVERIFY(std::ranges::any_of(regions,[](const auto &r){return r.content=="math" && r.detectedLabel=="inline_formula";}));
         QVERIFY(dialog.grab().save("/tmp/yagf-ai-layout-dialog.png"));
     }
 };

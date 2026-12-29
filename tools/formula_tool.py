@@ -13,6 +13,8 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 from time import monotonic
+import urllib.request
+from urllib.parse import urlsplit, urlunsplit
 
 from PIL import Image, ImageDraw
 
@@ -96,7 +98,59 @@ class PaddleReader:
         return result[0]["text"] if result else ""
 
 
+class GraniteReader:
+    def __init__(self, url):
+        parsed = urlsplit(url)
+        if (parsed.scheme not in ('http', 'https') or not parsed.hostname or parsed.username or
+                parsed.password or parsed.query or parsed.fragment):
+            raise ValueError('Use a YAGF Granite worker URL without credentials, query or fragment')
+        path = parsed.path.rstrip('/').removesuffix('/v1') + '/v1/'
+        self.endpoint = urlunsplit((parsed.scheme, parsed.netloc, path, '', ''))
+        self.token = os.getenv('YAGF_OCR_TOKEN', '')
+        health = self.request('health')
+        self.model = health.get('model')
+        if (health.get('protocol') != 'yagf-ocr/1' or health.get('engine_id') != 'granite-docling' or
+                not self.model or 'formula' not in health.get('tasks', [])):
+            raise ValueError('Expected a YAGF companion worker serving Granite Docling V2')
+
+    def request(self, route, payload=None):
+        class NoRedirect(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self, *_args, **_kwargs):
+                return None
+
+        headers = {'Content-Type': 'application/json'}
+        if self.token:
+            headers['Authorization'] = 'Bearer ' + self.token
+        data = json.dumps(payload).encode() if payload is not None else None
+        request = urllib.request.Request(self.endpoint + route, data, headers)
+        with urllib.request.build_opener(NoRedirect).open(request, timeout=180) as response:
+            data = response.read(8 * 1024 * 1024 + 1)
+        if len(data) > 8 * 1024 * 1024:
+            raise ValueError('Granite Docling response exceeds the size limit')
+        result = json.loads(data)
+        if not isinstance(result, dict):
+            raise ValueError('Invalid Granite Docling response')
+        return result
+
+    def read(self, image):
+        result = self.request('recognize', {
+            'protocol': 'yagf-ocr/1', 'language': 'auto', 'task': 'formula', 'page_number': 1,
+            'model': self.model, 'image_png': base64.b64encode(png(image)).decode('ascii'),
+        })
+        output = result.get('recognition')
+        formulas = output.get('formulas') if isinstance(output, dict) else None
+        if (result.get('protocol') != 'yagf-ocr/1' or result.get('engine_id') != 'granite-docling' or
+                not isinstance(formulas, list) or len(formulas) != 1 or not isinstance(formulas[0], dict) or
+                not isinstance(formulas[0].get('latex'), str)):
+            raise ValueError('Invalid or ambiguous Granite Docling formula response')
+        return formulas[0]['latex']
+
+
 def reader_for(args):
+    if args.engine == "granite":
+        if not args.granite_url:
+            raise ValueError("Set --granite-url or YAGF_GRANITE_URL to the YAGF worker URL")
+        return GraniteReader(args.granite_url)
     if args.engine == "paddle":
         if not args.paddle_model:
             raise ValueError("Set --paddle-model or YAGF_FORMULANET_MODEL")
@@ -231,10 +285,11 @@ def transcribe_blocks(image, blocks, reader, language):
 
 
 def add_reader_options(parser):
-    parser.add_argument("--engine", choices=["unimernet", "paddle"], default="unimernet")
+    parser.add_argument("--engine", choices=["unimernet", "paddle", "granite"], default="unimernet")
     parser.add_argument("--unimernet-source", default=os.getenv("YAGF_UNIMERNET_SOURCE"))
     parser.add_argument("--unimernet-weights", default=os.getenv("YAGF_UNIMERNET_WEIGHTS"))
     parser.add_argument("--paddle-model", default=os.getenv("YAGF_FORMULANET_MODEL"))
+    parser.add_argument("--granite-url", default=os.getenv("YAGF_GRANITE_URL"))
     parser.add_argument("--threads", type=int, default=2)
     parser.add_argument("--crop-timeout", type=float, default=40, help="UniMERNet decoder limit in seconds")
     parser.add_argument("--max-tokens", type=int, default=256, help="UniMERNet decoder token limit")

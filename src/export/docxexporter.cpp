@@ -20,7 +20,7 @@ ExportResult DocxExporter::write(const core::OcrDocument &document, const QStrin
         return failure(QStringLiteral("Install Pandoc to export a Word document (.docx)."));
 
     QTemporaryDir work;
-    if (!work.isValid()) return failure(work.errorString());
+    if (!work.isValid()) return failure(QStringLiteral("Could not create temporary export files."));
     const auto prepared = LatexDocumentExporter::write(document, work.filePath("document.tex"), cancelled, progress);
     if (prepared.status != ExportResult::Status::Success) return prepared;
 
@@ -32,19 +32,19 @@ ExportResult DocxExporter::write(const core::OcrDocument &document, const QStrin
     if (converted.status != ExportResult::Status::Success) return converted;
 
     QFile source(work.filePath("document.docx"));
-    if (!source.open(QIODevice::ReadOnly)) return failure(source.errorString());
+    if (!source.open(QIODevice::ReadOnly)) return failure(QStringLiteral("Could not read the converted Word document."));
     if (source.size() == 0) return failure(QStringLiteral("Pandoc produced an empty Word document."));
     QSaveFile output(destination);
-    if (!output.open(QIODevice::WriteOnly)) return failure(output.errorString());
+    if (!output.open(QIODevice::WriteOnly)) return failure(QStringLiteral("Could not open the DOCX file for writing."));
     char buffer[64 * 1024];
     while (!source.atEnd()) {
         if (cancelled.load()) return {.status = ExportResult::Status::Cancelled};
         const auto size = source.read(buffer, sizeof buffer);
-        if (size <= 0) return failure(source.errorString());
-        if (output.write(buffer, size) != size) return failure(output.errorString());
+        if (size <= 0) return failure(QStringLiteral("Could not read the converted Word document."));
+        if (output.write(buffer, size) != size) return failure(QStringLiteral("Could not write the DOCX file."));
     }
     if (cancelled.load()) return {.status = ExportResult::Status::Cancelled};
-    if (!output.commit()) return failure(output.errorString());
+    if (!output.commit()) return failure(QStringLiteral("Could not write the DOCX file."));
     return {.status = ExportResult::Status::Success};
 }
 

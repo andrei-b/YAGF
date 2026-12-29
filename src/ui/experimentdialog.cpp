@@ -162,7 +162,7 @@ void ExperimentDialog::openReport()
 void ExperimentDialog::saveReport()
 {
     const QString path=QFileDialog::getSaveFileName(this,tr("Save experiment report"),{},tr("YAGF experiment (*.yagf-experiment.json)"));if(path.isEmpty())return;QSaveFile file(path);
-    const auto bytes=QJsonDocument(report).toJson();if(!file.open(QIODevice::WriteOnly) || file.write(bytes)!=bytes.size() || !file.commit())QMessageBox::warning(this,tr("Experiment report"),file.errorString());
+    const auto bytes=QJsonDocument(report).toJson();if(!file.open(QIODevice::WriteOnly) || file.write(bytes)!=bytes.size() || !file.commit())QMessageBox::warning(this,tr("Experiment report"),tr("Could not save the experiment report."));
 }
 void ExperimentDialog::inspectReading()
 {

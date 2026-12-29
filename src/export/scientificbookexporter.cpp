@@ -71,7 +71,7 @@ ExportResult ScientificBookExporter::write(const core::OcrDocument &document, co
                                            const std::atomic_bool &cancelled, const ExportProgress &progress)
 {
     QSaveFile file(destination);
-    if (!file.open(QIODevice::WriteOnly)) return failure(file.errorString());
+    if (!file.open(QIODevice::WriteOnly)) return failure(QStringLiteral("Could not open the HTML export file for writing."));
     QTemporaryDir temporary;
     if (!temporary.isValid()) return failure(QStringLiteral("Could not create temporary export directory."));
     QTextStream out(&file);
@@ -151,7 +151,7 @@ ExportResult ScientificBookExporter::write(const core::OcrDocument &document, co
     out << "</body></html>\n";
     out.flush();
     if (cancelled.load()) return {.status = ExportResult::Status::Cancelled};
-    if (out.status() != QTextStream::Ok || !file.commit()) return failure(file.errorString());
+    if (out.status() != QTextStream::Ok || !file.commit()) return failure(QStringLiteral("Could not write the HTML export file."));
     return {.status = ExportResult::Status::Success};
 }
 

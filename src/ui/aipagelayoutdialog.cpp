@@ -135,8 +135,16 @@ AiPageLayoutDialog::AiPageLayoutDialog(QImage source,QVector<core::ImageRegion> 
     token=new QLineEdit(std::move(bearerToken),this); token->setEchoMode(QLineEdit::Password); token->setPlaceholderText(tr("Optional; kept only for this session"));
     connect(endpoint,&QLineEdit::textEdited,token,&QLineEdit::clear);
     replaceAutomatic=new QCheckBox(tr("Replace automatically detected blocks; keep manual blocks"),this); replaceAutomatic->setChecked(true);
-    if(blockScope)replaceAutomatic->hide();
     form->addRow(tr("Layout service:"),endpoint); form->addRow(tr("Bearer token:"),token); form->addRow(replaceAutomatic);
+    separateInlineFormulas=new QCheckBox(tr("Separate inline formulas"),this);
+    separateInlineFormulas->setObjectName("layoutSeparateInlineFormulas");
+    separateInlineFormulas->setChecked(settings.value("layout/separateInlineFormulas",true).toBool());
+    separateInlineFormulas->setToolTip(tr("Create a separate formula block when the detected expression can be split from the surrounding text."));
+    form->addRow(separateInlineFormulas);
+    if (blockScope) {
+        replaceAutomatic->hide();
+        separateInlineFormulas->hide();
+    }
     optionsPanel->hide(); layout->addWidget(optionsPanel);
     connect(optionsButton,&QToolButton::toggled,this,[this,optionsPanel](bool visible){optionsPanel->setVisible(visible); optionsButton->setArrowType(visible ? Qt::UpArrow : Qt::DownArrow);});
     auto *splitter=new QSplitter(this); splitter->setChildrenCollapsible(false);
@@ -177,6 +185,10 @@ AiPageLayoutDialog::AiPageLayoutDialog(QImage source,QVector<core::ImageRegion> 
     applyButton->setStyleSheet(QStringLiteral("QPushButton {background: #216ec1; color: white; border: 1px solid #216ec1; padding: 8px 18px; font-weight: 700;} QPushButton:hover {background: #145fae;} QPushButton:disabled {background: #e7edf4; color: #a1acba; border-color: #e1e6ed;}"));
     connect(buttons,&QDialogButtonBox::rejected,this,&AiPageLayoutDialog::reject); connect(applyButton,&QPushButton::clicked,this,&QDialog::accept); connect(analyzeButton,&QPushButton::clicked,this,&AiPageLayoutDialog::analyze);
     connect(replaceAutomatic,&QCheckBox::toggled,this,&AiPageLayoutDialog::populate);
+    connect(separateInlineFormulas,&QCheckBox::toggled,this,[this](bool separate){
+        QSettings("YAGF","YAGF Revival").setValue("layout/separateInlineFormulas",separate);
+        if (hasAnalysis) filterAreas();
+    });
     connect(threshold,&QSlider::valueChanged,this,[this](int score){
         thresholdValue->setText(tr("%1%").arg(score));
         QSettings("YAGF","YAGF Revival").setValue("layout/threshold",score/100.);
@@ -273,9 +285,11 @@ void AiPageLayoutDialog::analyze()
 void AiPageLayoutDialog::filterAreas()
 {
     areas.clear();
-    for(const auto &area:allAreas)if(area.score+1e-9>=threshold->value()/100.)areas.append(area);
+    for (const auto &area : allAreas)
+        if (area.score < 0 || area.score+1e-9>=threshold->value()/100.) areas.append(area);
     if (blockScope) processing::subdivideInlineAreas(areas,ink.grayscale(),localInlineHints);
-    else processing::consolidateInlineAreas(areas, ink.grayscale());
+    else processing::consolidateInlineAreas(areas, ink.grayscale(), separateInlineFormulas->isChecked()
+        ? processing::InlineFormulaHandling::Separate : processing::InlineFormulaHandling::Mixed);
     processing::refinePageAreaShapes(areas, ink.grayscale());
     for(auto &area:areas)if(typeOverrides.contains(area.id))area.type=typeOverrides.value(area.id);
     populate();
@@ -333,7 +347,16 @@ void AiPageLayoutDialog::updateCard(int index)
     const auto &area=areas[index]; const auto &card=cards[index];
     QVector<processing::PageAreaAlternative> candidates{{area.label,area.detectedType,area.score}}; candidates+=area.alternatives;
     const auto chosen=std::ranges::find(candidates,area.type,&processing::PageAreaAlternative::type);
-    const QString caption=chosen==candidates.end() ? tr("Manual type · model: %1").arg(typeLabel(area.detectedType)) : area.score < 0 ? tr("Split from surrounding text") : tr("Model score %1% · %2").arg(chosen->score*100,0,'f',1).arg(QString(chosen->label).replace('_',' '));
+    const QString label = QString(area.label).replace('_', ' ');
+    QString caption;
+    if (chosen==candidates.end())
+        caption=tr("Manual type · model: %1").arg(typeLabel(area.detectedType));
+    else if (area.label=="text_fragment" || area.label=="inline_formula_geometry")
+        caption=tr("Split from surrounding text");
+    else if (area.score<0)
+        caption=tr("%1 · model score unavailable").arg(label);
+    else
+        caption=tr("Model score %1% · %2").arg(chosen->score*100,0,'f',1).arg(QString(chosen->label).replace('_',' '));
     card.score->setText(caption); card.score->setToolTip(caption);
     const auto other=std::ranges::find_if(candidates,[&](const auto &candidate){return candidate.type!=area.type;});
     const bool hasAlternative=!area.alternatives.isEmpty() && other!=candidates.end();

@@ -150,32 +150,120 @@ def lighton_result(backend, text, width, height, task, page_number):
     return result
 
 
+MATH_IN_MARKDOWN = re.compile(r'\$\$.*?\$\$|\\\[.*?\\\]|\\\(.*?\\\)|\$[^$\n]+\$', re.DOTALL)
+UNLIMITED_BLOCK_HEADER = re.compile(r'([a-zA-Z][a-zA-Z0-9_-]*)\s*(\[[^\[\]]+\])?\s*')
+UNLIMITED_TITLE_LEVEL = re.compile(r'<LEVEL([1-6])>')
+
+
+def unlimited_ocr_result(backend, text, width, height, task, page_number):
+    result = evidence(backend, width, height, task, page_number)
+    result['structured_output'] = {'raw_text': text}
+    raw = text.strip()
+    if raw == '<PAGE>' and task == 'ocr':
+        return result
+    page = raw.removeprefix('<PAGE>').strip()
+    if not page or '<PAGE>' in page:
+        raise ValueError('Unlimited OCR 2 must return one page or crop')
+
+    prefix, *blocks = page.split('<BLOCK>')
+    markdown = []
+    if blocks:
+        if prefix.strip() or len(blocks) > 10000:
+            raise ValueError('Invalid Unlimited OCR 2 block sequence')
+        for block in blocks:
+            header, separator, content = block.partition('<FORK>')
+            level = UNLIMITED_TITLE_LEVEL.search(header)
+            header = UNLIMITED_TITLE_LEVEL.sub('', header, count=1)
+            match = UNLIMITED_BLOCK_HEADER.fullmatch(header.strip())
+            if not match:
+                raise ValueError('Invalid Unlimited OCR 2 block header')
+            label = match[1].lower().removeprefix('cross_').removeprefix('append_')
+            if not separator and (label not in ('image', 'figure', 'chart', 'seal') or not match[2]):
+                raise ValueError('Unlimited OCR 2 block is missing its content separator')
+            bounds = pixel_box(json.loads(match[2]), width, height, 1000) if match[2] else None
+            content = content.replace('<MERGE>', '').strip()
+            html_table = label == 'table' and content.lower().startswith('<table')
+            if label == 'seal':
+                label = 'figure'
+            add_block(result, label, content, bounds, html_content=html_table)
+            if label == 'title' and content:
+                content = '#' * (int(level[1]) if level else 1) + ' ' + content
+            if label == 'equation' and content and not MATH_IN_MARKDOWN.fullmatch(content):
+                content = '$$\n' + content + '\n$$'
+            if content:
+                markdown.append(content)
+    else:
+        if '<FORK>' in page:
+            raise ValueError('Unlimited OCR 2 returned a block without a header')
+        markdown.append(page)
+
+    if task == 'formula':
+        # The document prompt can classify a small crop as text. Accept it only
+        # when the entire crop contains a single explicitly delimited formula.
+        if not result['formulas'] and len(markdown) == 1 and len(blocks) <= 1:
+            match = MATH_IN_MARKDOWN.match(markdown[0])
+            if match and match.end() == len(markdown[0]):
+                bounds = result['text'][0].get('box') if result['text'] else None
+                add_block(result, 'formula', markdown[0], bounds)
+        if len(result['formulas']) != 1 or not result['formulas'][0]['latex']:
+            raise ValueError('Unlimited OCR 2 did not return one formula')
+        result['text'] = []
+        result['tables'] = []
+        result['figures'] = []
+        result['formulas'][0].update(id='block-0', order=0)
+    else:
+        result['markdown'] = '\n\n'.join(markdown)
+    return result
+
+
 class ChatBackend:
     remote_inference = True
-    def __init__(self, identifier, endpoint, model=None):
+    def __init__(self, identifier, endpoint, model=None, unlimited_ocr_api='sglang'):
         spec = model_spec(identifier)
         self.engine_id = spec['provider']
         self.profile = spec['profile']
-        self.model = model or self.profile['model']
+        self.unlimited_ocr = identifier == 'unlimited-ocr-2'
+        self.granite = spec['provider'] == 'granite-docling'
+        self.baidu_api = self.unlimited_ocr and unlimited_ocr_api == 'baidu'
+        self.model = model or ('unlimited-ocr-2' if self.baidu_api else self.profile['model'])
         self.profile['model'] = self.model
         self.tasks = tuple('ocr' if task == 'text' else task for task in self.profile['tasks'])
         self.language = 'auto'
         self.endpoint = endpoint_url(endpoint)
         self.token = os.environ.get('YAGF_UPSTREAM_TOKEN', '')
         self.lighton = identifier == 'lightonocr'
+        if self.baidu_api and not self.token:
+            raise ValueError('Set YAGF_UPSTREAM_TOKEN to the Baidu Qianfan API key')
 
     def recognize_evidence(self, png, width, height, language, task, page_number):
         if language != 'auto' or task not in self.tasks:
             raise ValueError('Unsupported model language or task')
-        prompt = ('' if task == 'formula' else 'grounding') if self.lighton else {
-            'ocr': 'Text Recognition:', 'formula': 'Formula Recognition:', 'table': 'Table Recognition:'}[task]
+        if self.baidu_api:
+            if len(png) >= 10_000_000 or max(width, height) > 8192:
+                raise ValueError('Baidu Qianfan requires an image under 10 MB with a longest side of up to 8192 pixels')
+            prompt = ''
+        elif self.unlimited_ocr:
+            prompt = '<PAGE><image>Multi page parsing.'
+        elif self.lighton:
+            prompt = '' if task == 'formula' else 'grounding'
+        elif self.granite:
+            from granite_docling import PROMPTS
+            prompt = PROMPTS[task]
+        else:
+            prompt = {'ocr': 'Text Recognition:', 'formula': 'Formula Recognition:', 'table': 'Table Recognition:'}[task]
         content = [dict(type='image_url', image_url=dict(url='data:image/png;base64,' + base64.b64encode(png).decode()))]
         if prompt:
             content.append(dict(type='text', text=prompt))
-        payload = dict(model=self.model, messages=[dict(role='user', content=content)], max_tokens=8192,
-                       temperature=0.2 if self.lighton else 0)
+        payload = dict(model=self.model, messages=[dict(role='user', content=content)])
+        if not self.baidu_api:
+            payload.update(max_tokens=8192, temperature=0.2 if self.lighton else 0)
         if self.lighton:
             payload['chat_template_kwargs'] = {'enable_thinking': False}
+        if self.unlimited_ocr and not self.baidu_api:
+            payload['skip_special_tokens'] = False
+            payload['images_config'] = {'crop_mode': True}
+        if self.granite:
+            payload.update(skip_special_tokens=False, max_tokens=4096 if task == 'formula' else 16384)
         headers = {'Content-Type': 'application/json'}
         if self.token:
             headers['Authorization'] = 'Bearer ' + self.token
@@ -201,6 +289,11 @@ class ChatBackend:
             raise ValueError('Empty or invalid model output')
         if self.lighton:
             return lighton_result(self, text, width, height, task, page_number)
+        if self.unlimited_ocr:
+            return unlimited_ocr_result(self, text, width, height, task, page_number)
+        if self.granite:
+            from granite_docling import recognition
+            return recognition(self, text, width, height, task, page_number)
         result = evidence(self, width, height, task, page_number)
         result['markdown'] = text if task == 'ocr' else ''
         if task != 'ocr':

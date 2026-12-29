@@ -69,7 +69,7 @@ std::expected<QImage, ExportResult> readExportPage(const core::OcrDocument &docu
     reader.setAutoTransform(true);
     QImage source = reader.read();
     if (source.isNull())
-        return std::unexpected(failure(QStringLiteral("Could not read page %1: %2").arg(number).arg(reader.errorString())));
+        return std::unexpected(failure(QStringLiteral("Could not read page %1.").arg(number)));
     if (!page && document.rendering.adaptive && isPagedSource(sourcePath)) {
         dpi = ImageProcessor::recommendedRenderDpi(source);
         while (dpi > 150 && double(source.width()) * source.height() * dpi * dpi / 22500 > 80000000)
@@ -115,12 +115,12 @@ ExportResult writeScanPage(const core::OcrDocument &document, int number, const 
         *image = std::move(paper);
     }
     QSaveFile out(destination);
-    if (!out.open(QIODevice::WriteOnly)) return failure(out.errorString());
+    if (!out.open(QIODevice::WriteOnly)) return failure(QStringLiteral("Could not write the exported image."));
     QImageWriter writer(&out, format);
     if (format == "JPEG") writer.setQuality(95);
-    if (!writer.write(*image)) return failure(writer.errorString());
+    if (!writer.write(*image)) return failure(QStringLiteral("Could not write the exported image."));
     if (cancelled.load()) return {.status = ExportResult::Status::Cancelled};
-    if (!out.commit()) return failure(out.errorString());
+    if (!out.commit()) return failure(QStringLiteral("Could not write the exported image."));
     return {.status = ExportResult::Status::Success};
 }
 

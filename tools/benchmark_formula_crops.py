@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare local formula readers on identical, verified equation crops."""
+"""Compare formula readers on identical, verified equation crops."""
 import argparse
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
@@ -71,8 +71,11 @@ def load_crops(directories, heldout_book):
 def predict(args):
     samples, paths = load_crops(args.dataset, args.heldout_book)
     config = vars(args).copy()
-    setting_keys = ["threads", "paddle_model"] if args.engine == "paddle" else [
-        "threads", "unimernet_source", "unimernet_weights", "crop_timeout", "max_tokens"]
+    setting_keys = {
+        "paddle": ("threads", "paddle_model"),
+        "unimernet": ("threads", "unimernet_source", "unimernet_weights", "crop_timeout", "max_tokens"),
+        "granite": ("granite_url",),
+    }[args.engine]
     run = {"engine": args.engine, "label": args.label or args.engine,
            "settings": {key: config[key] for key in setting_keys},
            "heldout_book": args.heldout_book, "samples": samples, "predictions": {}}
@@ -90,6 +93,8 @@ def predict(args):
     start = time.monotonic()
     with redirect_stdout(sys.stderr):
         reader = reader_for(args)
+    if "model" in run and run["model"] != reader.model:
+        raise ValueError("The served model differs from the saved benchmark run")
     run["model"] = reader.model
     run["model_load_seconds"] = round(time.monotonic() - start, 3)
     args.output.parent.mkdir(parents=True, exist_ok=True)

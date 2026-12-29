@@ -112,6 +112,7 @@
 #include <QVBoxLayout>
 #include <QThreadPool>
 #include <QtConcurrentRun>
+#include <QPromise>
 #include <QUuid>
 #include <QUrl>
 
@@ -151,6 +152,28 @@ void setFixedProgressText(QProgressDialog *dialog, const QString &text)
     }
     label->setToolTip(text);
     dialog->setLabelText(label->fontMetrics().elidedText(text, Qt::ElideRight, label->width()));
+}
+
+QThreadPool &projectSavePool()
+{
+    static auto *pool = [] {
+        auto *worker = new QThreadPool(qApp);
+        worker->setObjectName(QStringLiteral("projectSaveWorkers"));
+        worker->setMaxThreadCount(1);
+        return worker;
+    }();
+    return *pool;
+}
+
+QString saveStageText(ProjectFile::SaveStage stage)
+{
+    switch (stage) {
+    case ProjectFile::SaveStage::Checking: return MainWindow::tr("Checking pages…");
+    case ProjectFile::SaveStage::Preparing: return MainWindow::tr("Preparing project data…");
+    case ProjectFile::SaveStage::Writing: return MainWindow::tr("Writing the project file…");
+    case ProjectFile::SaveStage::CopyingSource: return MainWindow::tr("Copying the source document into the project…");
+    }
+    return MainWindow::tr("Saving project…");
 }
 
 QThreadPool &projectRecoveryPool()
@@ -1526,6 +1549,13 @@ MainWindow::MainWindow()
     recoveryTimer->setSingleShot(true);
     recoveryTimer->setInterval(1500);
     connect(recoveryTimer, &QTimer::timeout, this, &MainWindow::writeRecoverySnapshot);
+    connect(&projectSaver, &QFutureWatcher<ProjectSave>::progressValueChanged, this, [this](int permille) {
+        if (!saveProgress || !projectSaving) return;
+        bool stageKnown = false;
+        const int stage = projectSaver.progressText().toInt(&stageKnown);
+        if (stageKnown) saveProgress->setLabelText(saveStageText(static_cast<ProjectFile::SaveStage>(stage)));
+        saveProgress->setValue(permille);
+    });
     connect(&recoveryWriter, &QFutureWatcher<RecoveryWrite>::finished, this, [this] {
         const auto result = recoveryWriter.result();
         if (recovery && recoveryInFlight.lock() == recovery) {
@@ -1860,6 +1890,7 @@ MainWindow::MainWindow()
         else showError(result.error);
     });
     connect(&undoStack, &QUndoStack::indexChanged, this, [this] {
+        if (projectSaving) changedDuringSave = true;
         verification->invalidate(currentPage);
         syncNativeOcrModel();
         { const QSignalBlocker blocker(unicodeFormulasAction); unicodeFormulasAction->setChecked(document.unicodeFormulas); }
@@ -2475,18 +2506,10 @@ bool MainWindow::saveProject()
         return false;
     }
     if (projectPath.isEmpty()) return saveProjectAs();
-    QString error;
     const bool portable = projectPath.endsWith(QStringLiteral(".yagfproj"), Qt::CaseInsensitive) ||
                           QFileInfo(projectPath).isDir();
-    const bool saved = portable ? ProjectFile::savePortable(projectPath, document, &error)
-                                : ProjectFile::save(projectPath, document, &error);
-    if (!saved) { showError(error); return false; }
-    rememberProject();
-    externalDirty = false;
-    undoStack.setClean();
-    dirty = false;
-    discardRecoverySnapshot();
-    updateTitle();
+    if (!runProjectSave(projectPath, portable)) return false;
+    markProjectSaved();
     statusBar()->showMessage(tr("Project saved: %1").arg(projectPath));
     return true;
 }
@@ -2503,15 +2526,9 @@ bool MainWindow::saveProjectAs()
     if (path.isEmpty()) return false;
     if (!path.endsWith(QStringLiteral(".yagf.json"), Qt::CaseInsensitive))
         path += QStringLiteral(".yagf.json");
-    QString error;
-    if (!ProjectFile::save(path, document, &error)) { showError(error); return false; }
+    if (!runProjectSave(path, false)) return false;
     projectPath = std::move(path);
-    rememberProject();
-    externalDirty = false;
-    undoStack.setClean();
-    dirty = false;
-    discardRecoverySnapshot();
-    updateTitle();
+    markProjectSaved();
     statusBar()->showMessage(tr("Project saved: %1").arg(projectPath));
     return true;
 }
@@ -2528,17 +2545,83 @@ bool MainWindow::savePortableProject()
     if (directory.isEmpty()) return false;
     if (!directory.endsWith(QStringLiteral(".yagfproj"), Qt::CaseInsensitive))
         directory += QStringLiteral(".yagfproj");
-    QString error;
-    if (!ProjectFile::savePortable(directory, document, &error)) { showError(error); return false; }
+    if (!runProjectSave(directory, true)) return false;
     projectPath = directory;
+    markProjectSaved();
+    statusBar()->showMessage(tr("Portable project saved: %1").arg(directory));
+    return true;
+}
+
+bool MainWindow::runProjectSave(const QString &path, bool portable)
+{
+    // A save is already running in the nested loop below; the caller will see its result.
+    if (projectSaving) return false;
+    if (!saveProgress) {
+        saveProgress = new ProjectLoadingDialog(this);
+        saveProgress->setObjectName(QStringLiteral("projectSaveProgress"));
+        saveProgress->setWindowTitle(tr("Saving project"));
+        saveProgress->setCancelButton(nullptr);
+        saveProgress->setWindowFlag(Qt::WindowCloseButtonHint, false);
+        saveProgress->setWindowModality(Qt::WindowModal);
+        // Quick saves finish before the dialog would appear, so nothing flickers.
+        saveProgress->setMinimumDuration(400);
+        saveProgress->setAutoClose(false);
+        saveProgress->setAutoReset(false);
+        saveProgress->setRange(0, 1000);
+        saveProgress->setLabelText(saveStageText(ProjectFile::SaveStage::CopyingSource));
+        saveProgress->setFixedSize(saveProgress->sizeHint());
+    }
+    projectSaving = true;
+    changedDuringSave = false;
+    // The worker saves this copy, so pages recognized meanwhile cannot race with it.
+    OcrDocument snapshot = document;
+    snapshot.pages.detach();
+    saveProgress->reset();
+    saveProgress->setLabelText(saveStageText(portable ? ProjectFile::SaveStage::CopyingSource
+                                                      : ProjectFile::SaveStage::Checking));
+    saveProgress->setValue(0);
+    QEventLoop waiting;
+    const auto quit = connect(&projectSaver, &QFutureWatcher<ProjectSave>::finished, &waiting, &QEventLoop::quit);
+    projectSaver.setFuture(QtConcurrent::run(&projectSavePool(),
+        [snapshot = std::move(snapshot), path, portable](QPromise<ProjectSave> &promise) {
+            promise.setProgressRange(0, 1000);
+            const ProjectFile::SaveProgress progress = [&promise](int permille, ProjectFile::SaveStage stage) {
+                promise.setProgressValueAndText(permille, QString::number(static_cast<int>(stage)));
+            };
+            ProjectSave result;
+            result.saved = portable ? ProjectFile::savePortable(path, snapshot, &result.error, progress)
+                                    : ProjectFile::save(path, snapshot, &result.error, progress);
+            promise.addResult(std::move(result));
+        }));
+    // The window keeps painting and the dialog keeps moving while the worker saves.
+    waiting.exec();
+    disconnect(quit);
+    const ProjectSave result = projectSaver.future().resultCount() > 0 ? projectSaver.result() : ProjectSave{};
+    saveProgress->hide();
+    saveProgress->reset();
+    projectSaving = false;
+    if (!result.saved) {
+        showError(result.error.isEmpty() ? tr("The project could not be saved.") : result.error);
+        return false;
+    }
+    return true;
+}
+
+void MainWindow::markProjectSaved()
+{
     rememberProject();
+    // The file holds the document as it was when the save began. If it changed since
+    // (for example, batch pages arrived), keep the newer state marked as unsaved.
+    if (std::exchange(changedDuringSave, false)) {
+        externalDirty = true;
+        refreshDirty();
+        return;
+    }
     externalDirty = false;
     undoStack.setClean();
     dirty = false;
     discardRecoverySnapshot();
     updateTitle();
-    statusBar()->showMessage(tr("Portable project saved: %1").arg(directory));
-    return true;
 }
 
 bool MainWindow::maybeSave()
@@ -2555,6 +2638,7 @@ bool MainWindow::maybeSave()
 
 void MainWindow::markDirty()
 {
+    if (projectSaving) changedDuringSave = true;
     externalDirty = true;
     refreshDirty();
 }
@@ -2637,6 +2721,11 @@ void MainWindow::updateTitle()
 
 void MainWindow::closeEvent(QCloseEvent *event)
 {
+    // Closing is refused until a running save has finished writing.
+    if (projectSaving) {
+        event->ignore();
+        return;
+    }
     if (maybeSave()) event->accept();
     else event->ignore();
 }
@@ -2648,7 +2737,7 @@ void MainWindow::loadImage(const QString &path)
     const bool oriented = reader.transformation() != QImageIOHandler::TransformationNone;
     const QImage source = reader.read();
     if (source.isNull()) {
-        showError(tr("Could not read image: %1").arg(reader.errorString()));
+        showError(tr("Could not read the image file."));
         return;
     }
     const OcrPage *page = document.page(currentPage);

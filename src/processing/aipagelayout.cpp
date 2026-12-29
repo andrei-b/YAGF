@@ -91,9 +91,11 @@ std::expected<PageLayout, OcrError> detectPageAreas(const QImage &image, const P
     for (const auto &value:areas) {
         const auto item=value.toObject(); const auto box=item.value("box").toArray();
         const QString id=item.value("id").toString(), label=item.value("label").toString(), type=item.value("type").toString();
-        const double score=item.value("score").toDouble(-1);
+        const auto scoreValue=item.value("score");
+        const double score=scoreValue.toDouble(-1);
         if (!value.isObject() || id.isEmpty() || id.size()>128 || ids.contains(id) || label.isEmpty() || label.size()>64 ||
-            !(type=="text" || type=="math" || type=="mixed" || type=="picture") || !std::isfinite(score) || score<0 || score>1 ||
+            !(type=="text" || type=="math" || type=="mixed" || type=="picture") ||
+            (!scoreValue.isNull() && (!std::isfinite(score) || score<0 || score>1)) ||
             box.size()!=4 || !integer(box[0],0,image.width()-1) || !integer(box[1],0,image.height()-1) ||
             !integer(box[2],1,image.width()) || !integer(box[3],1,image.height()))
             return failure(QStringLiteral("The layout service returned an invalid area."));
@@ -162,8 +164,9 @@ QVector<PageArea> splitParagraph(const PageArea &parent, const QImage &gray, con
 }
 } // namespace
 
-void consolidateInlineAreas(QVector<PageArea> &areas, const QImage &gray)
+void consolidateInlineAreas(QVector<PageArea> &areas, const QImage &gray, InlineFormulaHandling handling)
 {
+    const bool separate = handling == InlineFormulaHandling::Separate;
     QHash<int,QVector<int>> children;
     for (int i = 0; i < areas.size(); ++i) {
         if (areas[i].label != "inline_formula") continue;
@@ -201,15 +204,15 @@ void consolidateInlineAreas(QVector<PageArea> &areas, const QImage &gray)
                 hasLimits = true;
             }
         }
-        if (hasLimits) {
+        if ((separate && parent.label != "table") || hasLimits) {
             auto ranked = hints;
             std::stable_sort(ranked.begin(), ranked.end(), [&](int a,int b){return areas[a].score > areas[b].score;});
             auto parts = splitParagraph(parent,gray,areas,ranked,{});
             if (!parts.isEmpty() && count + parts.size() - 1 <= 1000) {
-                // Continue mixed OCR on the prose fragments: another expression
-                // on this line may have fallen below the layout score threshold.
-                for (auto &part : parts)
-                    if (part.type == "text") part.type = part.detectedType = "mixed";
+                // Keep the legacy mixed OCR path for prose around bounded integrals.
+                if (!separate)
+                    for (auto &part : parts)
+                        if (part.type == "text") part.type = part.detectedType = "mixed";
                 count += parts.size() - 1;
                 splits.insert(i,std::move(parts));
             }
