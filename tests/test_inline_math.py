@@ -340,6 +340,89 @@ class DecoderTests(unittest.TestCase):
         image[0, 19, 19:21] = 0.
         self.assertIsNone(reader.touching_pair(image))
 
+    def test_whole_crop_checks_case_position_and_changed_letter(self):
+        def distribution(c, p):
+            scores = np.zeros(len(reader.GLYPHS), np.float32)
+            scores[reader.GLYPHS.index(c)] = p
+            return scores
+
+        def output(text):
+            return {"math": .99, "readings": [{"text": text, "confidence": .68}]}
+
+        pair = output("H_{n}")
+        role = np.asarray([0., 1., 0.])
+        body = distribution("H", 1.)
+        new = distribution("m", .94)
+        old = distribution("n", .96)
+        evidence = {1: ((body, old), (body, old), [1., .3, .46, .5])}
+        ranked = reader.rank_pairs(pair, (body, new, role), [], evidence)
+        self.assertEqual([x["text"] for x in ranked["readings"]], ["H_{n}", "H_{m}"])
+        self.assertEqual(pair, output("H_{n}"))
+        confirmed = {1: ((body, new), (body, new), [1., .3, .46, .5])}
+        ranked = reader.rank_pairs(pair, (body, new, role), [], confirmed)
+        self.assertEqual([x["text"] for x in ranked["readings"]], ["H_{m}", "H_{n}"])
+        self.assertLess(ranked["readings"][0]["confidence"], .95)
+        for item in (output("H_{mn}"), output("H^{n}"), output("H_{n}+1"),
+                     {**pair, "math": .65}, {"math": .99, "readings": []}):
+            self.assertEqual(reader.rank_pairs(item, (body, new, role), [], confirmed), item)
+        self.assertEqual(reader.parse_pair(r"\lambda _{\gamma}"), ("λ", "γ", 1))
+        self.assertIsNone(reader.parse_pair(r"x_{\unknown}"))
+        case = distribution("c", .99)
+        evidence = {1: ((body, case), (body, distribution("c", .8)), [1., .3, .70, .5])}
+        choice = reader.rank_pairs(output("H_{C}"), (body, case, role), [], evidence)
+        self.assertEqual(choice["readings"][0]["text"], "H_{C}")
+
+    def test_candidate_list_is_bounded_unique_and_marks_new_bases(self):
+        scores = np.zeros((2, len(reader.GLYPHS)))
+        scores[0, :2] = [.62, .38]
+        scores[1, 2:5] = [.50, .30, .20]
+        votes = (*scores, np.array([0., .999, .001]))
+        first = {"math": .99, "readings": [{"text": "a_{f}", "confidence": .98}]}
+        retries = [{"math": .99, "readings": [{"text": "a_{"+s+"}", "confidence": .6}]}
+                   for s in "ghhj"]
+        rows = reader.rank_pairs(first, votes, retries, {})["readings"]
+        self.assertEqual(len(rows), 5)
+        self.assertEqual(len({entry["text"] for entry in rows}), 5)
+        self.assertEqual(rows[0], first["readings"][0])
+        other = reader.rank_pairs(first, votes, [], {})["readings"]
+        self.assertTrue(any(x.get("alternate") == "base" and x["text"] == "b_{f}" for x in other))
+        first["readings"][0]["stem"] = True
+        self.assertEqual(reader.rank_pairs(first, votes, retries, {}), first)
+
+    def test_edge_fragment_requires_a_separate_sliver_after_a_script(self):
+        image = np.zeros((1, 32, 128), np.float32)
+        image[0, 3:25, 2:19] = 1.
+        image[0, 16:30, 21:30] = 1.
+        self.assertIsNone(reader.edge_fragment(image))
+        clean = image.copy()
+        image[0, 21:25, 35] = 1.
+        np.testing.assert_array_equal(reader.edge_fragment(image), clean)
+        self.assertEqual(image[0, 22, 35], 1.)
+        image[0, 21:25, 34:37] = 1.
+        self.assertIsNone(reader.edge_fragment(image))
+        image[0, 21:25, 34:37] = 0.
+        image[0, 23:25, 35:37] = 1.
+        self.assertIsNone(reader.edge_fragment(image))
+        image[0, 23:29, 35] = 1.
+        self.assertIsNone(reader.edge_fragment(image))
+
+    def test_missing_index_needs_local_support_or_a_full_retry(self):
+        body = np.zeros(len(reader.GLYPHS))
+        mark = np.zeros_like(body)
+        body[reader.GLYPHS.index("I")] = .98
+        mark[reader.GLYPHS.index("Y")] = .99
+        confirmed = {1: ((body, mark), (body, mark), [.5, .5, .6, .5])}
+        votes = (body, mark, np.array([0., .999, .001]))
+        single = {"math": .99, "readings": [{"text": "I", "confidence": .90}]}
+        empty = {"math": .99, "readings": []}
+        ranked = reader.rank_pairs(single, votes, [], confirmed)
+        self.assertEqual(ranked["readings"][0]["text"], "I_{Y}")
+        self.assertLess(ranked["readings"][0]["confidence"], .95)
+        self.assertEqual(reader.rank_pairs(single, votes, [], {}), single)
+        self.assertEqual(reader.rank_pairs(empty, votes, [], confirmed), empty)
+        recovered = reader.rank_pairs(empty, votes, [ranked], {})
+        self.assertEqual(recovered["readings"][0]["text"], "I_{Y}")
+
     def test_blank_or_orphan_is_not_math(self):
         self.assertEqual(reader.latex([reader.token("2", "sub")]), "")
         self.assertEqual(reader.decode(np.zeros((3, len(reader.GLYPHS)+1)), np.zeros((3, 3))), [])
@@ -442,6 +525,27 @@ class NetworkTests(unittest.TestCase):
         self.assertEqual(recovered["sup_exact"], 1)
         self.assertGreater(training.development_score([recovered]), training.development_score([missed]))
 
+    def test_deployed_candidate_model_is_local_and_batch_independent(self):
+        model = Path(__file__).resolve().parents[1]/"models"/"inline-book-paired.onnx"
+        paired = reader.Reader(model)
+        self.assertEqual(paired.candidates.get_providers(), ["CPUExecutionProvider"])
+        def patch(body, mark):
+            image = Image.new("L", (48, 40), 255)
+            draw = ImageDraw.Draw(image)
+            draw.text((1, 1), body, fill=0, font_size=26)
+            draw.text((20, 16), mark, fill=0, font_size=16)
+            return reader.prepare(image)
+        pair = patch("G", "i")
+        other = patch("T", "2")
+        single = paired.read([pair])[0]
+        batch = paired.read([other, pair, pair])
+        for result in batch[1:]:
+            self.assertAlmostEqual(result["math"], single["math"], places=5)
+            self.assertEqual([x["text"] for x in result["readings"]],
+                             [x["text"] for x in single["readings"]])
+        self.assertIsNone(reader.candidate_image(np.zeros_like(pair)))
+        self.assertEqual(reader.candidate_image(pair)[0].shape, (1, 32, 40))
+
     def test_deployed_stem_verifier_distinguishes_a_digit(self):
         path = Path(__file__).resolve().parents[1]/"models"/"inline-book-paired.onnx"
         paired = reader.Reader(path)
@@ -495,6 +599,10 @@ class NetworkTests(unittest.TestCase):
         rejected = {"math": .79, "readings": [{"text": "x_{i}"}]}
         results = benchmark.outcomes(rows, [correct, wrong, rejected, correct, rejected])
         self.assertEqual(results, [True, False, False, False, True])
+        self.assertEqual(benchmark.outcomes(rows, [correct, wrong, rejected, correct, rejected], top_k=5),
+                         [True, True, False, False, True])
+        with self.assertRaises(ValueError):
+            benchmark.outcomes([], [], top_k=0)
         other_base = {"math": .9, "readings": [{"text": r"\Lambda _{i}"}]}
         details = benchmark.pair_details(rows, [other_base, wrong, rejected], range(3))
         self.assertEqual(details, {"count": 3, "base": 1, "position": 1, "position_and_index": 1})

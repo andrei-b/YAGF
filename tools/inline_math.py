@@ -3,6 +3,7 @@
 import argparse
 import json
 from pathlib import Path
+import re
 import string
 
 import numpy as np
@@ -25,6 +26,9 @@ SCHEMA = "yagf-inline-v2:" + GLYPHS + ":" + ",".join(ROLES)
 
 GLYPH_SCHEMA = "yagf-glyph-v1:" + GLYPHS
 PAIR_SCHEMA = "yagf-pair-v1:" + GLYPHS
+CANDIDATE_SCHEMA = "yagf-candidates-v1:" + GLYPHS + ":" + ",".join(ROLES)
+PAIR_TEXT = re.compile(r"([a-zA-Z0-9]|\\[a-zA-Z]+) ?([_^])\{([a-zA-Z0-9]|\\[a-zA-Z]+)\}")
+SYMBOLS = {latex_name: char for char, latex_name in COMMANDS.items()}
 
 
 def fit_glyph(ink):
@@ -589,6 +593,216 @@ def touching_pair(image):
     return None
 
 
+def candidate_image(image):
+    """Keep connected and detached ink together. Supply aspect ratio separately."""
+    y, x = np.where(image[0] > .2)
+    if not len(x):
+        return None
+    ink = image[0, y.min():y.max()+1, x.min():x.max()+1]
+    h, w = ink.shape
+    if min(h, w) < 4 or w > 64:
+        return None
+    patch = Image.fromarray(ink).resize((40, 32), Image.Resampling.BILINEAR)
+    return np.asarray(patch)[None], w/28
+
+
+def parse_pair(text):
+    match = PAIR_TEXT.fullmatch(text)
+    if not match:
+        return None
+    body, position, index = match.groups()
+    body, index = (SYMBOLS.get(c[1:]) if c.startswith("\\") else c for c in (body, index))
+    if body and index and operand(body) and operand(index):
+        return body, index, 1 if position == "_" else 2
+    return None
+
+
+def edge_fragment(image):
+    """A narrow cut-off stroke beyond the script can look like a comma."""
+    parts = separate_glyphs(image)
+    if len(parts) != 2 or not list(script_candidates(parts)):
+        return None
+    (_, top, _, height), (x, _, w, _) = [box for box, _ in parts]
+    end = x+w
+    y, u = np.where(image[0, :, end:] > .32)
+    if (len(u) < 2 or len(u) > .016*height**2 or u.min() < .15*height or
+            np.ptp(u)+1 > .10*height or np.ptp(y)+1 > .23*height):
+        return None
+    # A complete dot or comma is wider, or has a tail below the baseline.
+    if np.ptp(y) < 2 or np.ptp(u) >= np.ptp(y) or y.max() >= top+height:
+        return None
+    clean = image.copy()
+    clean[0, :, end:] = 0.
+    return clean
+
+
+def prefer_pair(original, previous, proposal, scores, evidence, repeats, retained):
+    """Keep local glyph evidence when the printed pair is ambiguous."""
+    body, mark, role = proposal
+    a, b, position = scores
+    if position < .98:
+        return False
+    if original[:2] == proposal[:2]:
+        # Position changes need a corresponding above/below measurement.
+        return role in evidence and previous < .85 and min(a, b) > .9
+    if original[2] != role or (original[0] != body and original[1] != mark):
+        return False
+    changed = int(original[0] == body)
+    old, new = original[changed], proposal[changed]
+    score = scores[changed]
+    if min(a, b) < .44:
+        return False
+    if not changed and retained >= 3 and old.lower() == new.lower() and role in evidence:
+        return False
+    if role in evidence:
+        detail, joint, layout = evidence[role]
+        old_id, new_id = GLYPHS.index(old), GLYPHS.index(new)
+        local, pair = detail[changed], joint[changed]
+        # Size is more reliable than an isolated silhouette for case.
+        if changed and old.lower() == new.lower() and old.lower() in "cosuvwxz":
+            if script_case(body, new, layout[2]) == old:
+                return False
+        if min(local[old_id], pair[old_id]) >= .4 or pair[old_id] >= .90:
+            return False
+        if pair[new_id] >= .75 and score >= .57 and (previous < .94 or score >= .98):
+            return True
+        if local[new_id] < .05 and pair[new_id] < .05 and retained >= 2:
+            return False
+        if not changed and max(local[new_id], pair[new_id]) < .4 and repeats < 2 and score < .95:
+            return False
+    if retained >= 3 and min(a, b) < .96:
+        return False
+    if not old.isascii() and repeats < 2:
+        return False
+    if repeats and score >= .68 and previous < .90 and (repeats >= 2 or score >= previous):
+        return True
+    if old.lower() == new.lower() and old.isalpha() and not changed and previous >= .75:
+        return False
+    return previous < .80 and min(a, b) >= max(.78, previous+.12)
+
+
+def recover_pair(result, votes, retries, evidence):
+    """Recover a missing mark only with independent support in the scan."""
+    base, mark, positions = votes
+    role = int(positions.argmax())
+    body = GLYPHS[base.argmax()]
+    if (result["math"] < .98 or not role or positions[role] < .98 or
+            not operand(body) or base.max() < .75):
+        return result
+    readings = result["readings"]
+    if readings and readings[0]["text"] != body:
+        return result
+    k = int(mark.argmax())
+    confidence = float(min(base.max(), mark[k]))
+    if readings:
+        if role not in evidence:
+            return result
+        detail, joint, _ = evidence[role]
+        # A fragment from an opposite script can distract the whole-crop
+        # model. Check its runners-up against both isolated classifiers.
+        local = int(joint[1].argmax())
+        if (joint[1][local] >= .95 and detail[1][local] >= .75 and mark[local] >= .05):
+            k = local
+        elif mark[k] < .55 or joint[1][k] < .87 or max(detail[1][k], mark[k]) < .75:
+            return result
+        confidence = float(min(base.max(), joint[1][k], max(mark[k], detail[1][k])))
+    if not operand(GLYPHS[k]):
+        return result
+    text = latex([token(body), token(GLYPHS[k], ROLES[role])])
+    if not readings and (confidence < .9 or not any(
+            out["math"] >= .95 and out["readings"] and out["readings"][0]["text"] == text
+            and not out["readings"][0].get("stem") for out in retries)):
+        return result
+    return {**result, "readings": [{"text": text, "confidence": min(.92, confidence)}, *readings]}
+
+
+def rank_pairs(result, votes, retries, evidence):
+    """Combine the intact crop with independent sequence/segmentation readings."""
+    readings = result["readings"]
+    if result["math"] < .8 or (readings and readings[0].get("stem")):
+        return result
+    if not readings or len(readings[0]["text"]) == 1:
+        return recover_pair(result, votes, retries, evidence)
+    first = readings[0]
+    original = parse_pair(first["text"])
+    base, mark, positions = votes
+    role = int(positions.argmax())
+    if not role or positions[role] < .85:
+        return result
+    body, index = GLYPHS[base.argmax()], GLYPHS[mark.argmax()]
+    if not operand(body) or not operand(index):
+        return result
+    if not original:
+        return result
+    candidates = {}
+
+    def offer(a, b, score):
+        if not operand(a) or not operand(b):
+            return
+        text = latex([token(a), token(b, ROLES[role])])
+        candidates[text] = max(candidates.get(text, 0.), float(score))
+
+    confidence = float(min(base.max(), mark.max(), positions[role]))
+    offer(body, index, confidence)
+    old_body, old_mark, old_role = original
+    if old_role != role and (old_body, old_mark) != (body, index):
+        return result
+    # A clipped index need not invalidate a clearly recognized base.
+    if old_role == role:
+        for i in np.argsort(mark)[-3:]:
+            if mark[i] >= .08:
+                offer(old_body, GLYPHS[i], mark[i])
+        for i in np.argsort(base)[-2:]:
+            if base[i] >= .12:
+                offer(GLYPHS[i], old_mark, base[i])
+        if role in evidence:
+            detail, joint, _ = evidence[role]
+            for i in (0, 1):
+                merged = (detail[i]+joint[i])*.5
+                k = merged.argmax()
+                if merged[k] >= .4:
+                    offer(old_body if i else GLYPHS[k], GLYPHS[k] if i else old_mark, merged[k])
+    proposal = body, index, role
+    repeats = retained = 0
+    for other in retries:
+        if other["math"] < .8 or not other["readings"]:
+            continue
+        reading = other["readings"][0]
+        retained += reading["text"] == first["text"]
+        pair = parse_pair(reading["text"])
+        if pair and pair[2] == role and not reading.get("stem"):
+            repeats += pair == proposal
+            a, b, _ = pair
+            if a == body or b == index:
+                offer(a, b, min(reading["confidence"], base[GLYPHS.index(a)]+mark[GLYPHS.index(b)])*.85)
+
+    top = first["text"]
+    prediction = latex([token(body), token(index, ROLES[role])])
+    if top != prediction and prefer_pair(original, first["confidence"], proposal,
+                                          (base.max(), mark.max(), positions[role]), evidence, repeats, retained):
+        top = prediction
+    # Replacements may be proposed for review, never treated as an
+    # independently confirmed, high-confidence edit by YAGF.
+    ranked = [] if top == first["text"] else [{"text": top, "confidence": min(.92, confidence)}]
+    primary = parse_pair(top)
+    seen = {top} if ranked else set()
+    for entry in readings + [{"text": t, "confidence": min(.84, s)}
+                             for t, s in sorted(candidates.items(), key=lambda item: -item[1])]:
+        if entry["text"] in seen:
+            continue
+        if ranked:
+            alt = parse_pair(entry["text"])
+            if not primary or not alt or alt[2] != primary[2] or (alt[0] != primary[0] and alt[1] != primary[1]):
+                continue
+            if alt[0] != primary[0]:
+                entry = {**entry, "alternate": "base"}
+        ranked.append(entry)
+        seen.add(entry["text"])
+        if len(ranked) == 5:
+            break
+    return {**result, "readings": ranked}
+
+
 class Reader:
     def __init__(self, path):
         import onnxruntime as ort
@@ -609,9 +823,16 @@ class Reader:
         self.stems = None
         if self.pairs and verifier.is_file():
             self.stems = ort.InferenceSession(str(verifier), options, providers=["CPUExecutionProvider"])
+        candidate = Path(path).with_name("inline-candidates.onnx")
+        self.candidates = None
+        if self.pairs and candidate.is_file():
+            self.candidates = ort.InferenceSession(str(candidate), options, providers=["CPUExecutionProvider"])
+            if self.candidates.get_modelmeta().custom_metadata_map.get("candidate_schema") != CANDIDATE_SCHEMA:
+                raise ValueError("incompatible inline candidate classifier")
 
     def read(self, pixels):
-        results = self._pass(pixels)
+        evidence = []
+        results = self._pass(pixels, evidence) if self.pairs and self.candidates is not None else self._pass(pixels)
         if not self.glyphs:
             return results
         retries = []
@@ -637,7 +858,44 @@ class Reader:
         chosen = [consensus(out, group) for out, group in zip(results, groups, strict=True)]
         if self.pairs:
             self._verify_touching(pixels, results, chosen)
+            if self.candidates is not None:
+                self._candidates(pixels, chosen, groups, evidence)
         return chosen
+
+    def _candidates(self, pixels, chosen, groups, evidence):
+        rows, clipped = [], []
+        for i, (image, result) in enumerate(zip(pixels, chosen, strict=True)):
+            if result["math"] < .8:
+                continue
+            first = result["readings"][0] if result["readings"] else {"text": ""}
+            if first.get("stem"):
+                continue
+            text = first["text"]
+            if text.endswith(",") and first["confidence"] < .94 and parse_pair(text[:-1]):
+                clean = edge_fragment(image)
+                if clean is not None:
+                    clipped.append((i, clean))
+                continue
+            if text and not parse_pair(text) and not (len(text) == 1 and operand(text)):
+                continue
+            crop = candidate_image(image)
+            if crop is not None:
+                rows.append((i, *crop))
+        if clipped:
+            outputs = self._pass([clean for _, clean in clipped])
+            for (i, _), other in zip(clipped, outputs, strict=True):
+                first = chosen[i]["readings"][0]
+                if (other["math"] >= .98 and other["readings"] and
+                        other["readings"][0]["text"] == first["text"][:-1] and
+                        other["readings"][0]["confidence"] >= .80):
+                    chosen[i] = {**chosen[i], "readings": [{**first, "text": first["text"][:-1]}, first]}
+        if not rows:
+            return
+        indices, ink, widths = zip(*rows)
+        inputs = {"image": np.stack(ink), "width": np.asarray(widths, np.float32)[:, None]}
+        predictions = self.candidates.run(["base", "index", "role"], inputs)
+        for i, *votes in zip(indices, *map(probabilities, predictions), strict=True):
+            chosen[i] = rank_pairs(chosen[i], votes, groups[i], evidence[i])
 
     def _verify_touching(self, pixels, original, chosen):
         """Check disagreements on touching scripts without boosting confidence."""
@@ -670,7 +928,7 @@ class Reader:
                     latex([token(body), token(mark, ROLES[role])]) == original[i]["readings"][0]["text"]):
                 chosen[i] = original[i]
 
-    def _pass(self, pixels):
+    def _pass(self, pixels, evidence=None):
         inputs = {"image": np.stack(pixels)}
         names = ["glyphs", "roles", "context"]
         groups = [separate_glyphs(image) for image in pixels] if self.glyphs else []
@@ -710,6 +968,9 @@ class Reader:
         results = []
         for g, r, p, pieces, image, pairs, stem in zip(
                 glyphs, roles, probabilities(context)[:, 1], parts, pixels, pair_scores, stems, strict=True):
+            if evidence is not None:
+                evidence.append({role: ((pieces[a][1], pieces[b][1]), joint, layout)
+                                 for role, ((a, b, layout), joint) in pairs.items()})
             prose = prose_support(pieces) if self.pairs else 0.
             if prose >= .80:
                 results.append({"math": min(float(p), 1.-prose), "readings": []})

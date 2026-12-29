@@ -10,7 +10,7 @@ For a low-confidence word containing parentheses, YAGF also reads the ink betwee
 
 ## Run locally
 
-The standard installation includes the paired ONNX model and the small stem verifier, and embeds the Python helper. The paired model combines a sequence reader, a glyph classifier and a joint base and script classifier. Keep inline script refinement enabled. When running from the build directory, set the path explicitly.
+The standard installation includes the paired ONNX model, the stem verifier and the whole-crop candidate model. It embeds the Python helper. The paired model combines a sequence reader, a glyph classifier and a joint base and script classifier. Keep inline script refinement enabled. When running from the build directory, set the path explicitly.
 
 ```sh
 YAGF_INLINE_MATH_MODEL="$PWD/models/inline-book-paired.onnx" ./out/yagf2
@@ -343,4 +343,42 @@ The marked Knots examples guided development. The page-text score measures the s
 
 Across the broader test sets, the reader matched 1,292 of 1,462 math crops exactly (88.4%) before and after the change. It classified 87 of 1,848 prose crops as math in both runs. These totals count each crop once and exclude the Knots examples. The additional GTDB set accounted for 124 of the 170 math errors.
 
-Of the 170 missed crops, 144 contained a subscript. The reader returned the correct expression among its candidates for only 20 of the misses, even when ignoring the math confidence threshold. Choosing perfectly from the current candidates would therefore give at most 1,312/1,462 (89.7%). Reaching 99% on these crops requires generating better candidates, particularly for subscripted expressions.
+Of the 170 missed crops, 144 contained a subscript. The reader returned the correct expression among its candidates for only 20 of the misses, even when ignoring the math confidence threshold. Choosing perfectly from those candidates would therefore give at most 1,312/1,462 (89.7%).
+
+## Training and ranking whole-crop candidates
+
+The optional `inline-candidates.onnx` model adds 4,948,239 bytes. The paired reader finds it beside `inline-book-paired.onnx` and runs it locally through ONNX Runtime on the CPU. All three deployed files total 16,783,724 bytes. An installation without the additional candidate model keeps the earlier decoder.
+
+The classifier reads the entire pair, including touching strokes, from a 32 × 40 grayscale copy. A second input supplies the original normalized width. Four convolutional layers feed three predictions for the base, the mark and the position (subscript, superscript or neither). The reader compares these with the sequence reading, the two classifiers for separated glyphs, the measured layout and retries. The math/prose threshold stays at 0.8. The reader keeps at most five distinct readings. An alternative that changes the base requires independent book evidence for that base. A replacement chosen by the new model alone cannot satisfy the 0.95 threshold for automatic edits.
+
+The CPU training run used 30 epochs of 72 batches each. Each batch contained 120 synthetic examples and eight draws from 1,416 eligible real training crops. The 259,200 synthetic pairs varied typeface, ink weight, clipping, script height and nearby fragments. Only the training splits of GTDB and IBEM were used for fitting. This includes the JMS 1975 training article on pages 497–506, which was a separate evaluation in the earlier clipped-stroke experiment. Knots and the regression crops informed the design of the decoding rules. The scores below measure familiar material.
+
+```sh
+python tools/train_inline_candidates.py models/inline-candidates.onnx \
+  --tex /usr/share/texlive/texmf-dist/fonts/type1/public/amsfonts \
+  --manifest /path/to/IBEM/example-candidates.json \
+  --gtdb /path/to/gtdb-inline-scripts --additional-gtdb /path/to/gtdb-mixed-round2 \
+  --seed 887 --threads 3 --epochs 30
+```
+
+The trainer writes a local PyTorch checkpoint alongside the ONNX export every five epochs. To continue an interrupted run, pass `--resume` with that checkpoint and keep the original training arguments. Only the ONNX export is needed at runtime.
+
+### Exact recognition on the same crops
+
+| Sample | Previous top reading | New top reading | Correct among up to five |
+| --- | ---: | ---: | ---: |
+| Original GTDB | 355/379 | 365/379 | 371/379 |
+| IBEM | 82/97 | 82/97 | 82/97 |
+| Additional GTDB | 530/654 | 562/654 | 591/654 |
+| PDF test pages | 325/332 | 325/332 | 327/332 |
+| All four sets | 1,292/1,462 (88.37%) | 1,334/1,462 (91.24%) | 1,371/1,462 (93.78%) |
+
+Both top-reading accuracy and candidate coverage require the math threshold. The earlier reader covered 1,310 of 1,462 under this rule. The new reader gained 42 correct first choices and lost none. Prose false positives stayed at 87/1,848. Exact matches on crops containing subscripts rose from 1,032 to 1,071 of 1,176. Superscript matches rose from 233 to 236 of 253. A separate comparison on later PDF pages gained one correct reading (172 to 173 of 188) with the same six false positives among 359 controls.
+
+Reaching 99.5% on the full crop set requires 1,455 exact matches. Of the 128 remaining errors, 37 have the correct reading among the candidates above threshold. Another two have it below threshold. The other 89 lack the correct candidate, including 70 with subscripts. Some crops cut through the index or contain a second script. Reading more of the original line can supply evidence missing from the crop.
+
+### Knots replay
+
+On the 148 marked pairs from pages 99–108, both isolated recognition and the final page text went from 147 to 148 correct. The isolated reader stopped appending a comma to `\lambda_{n}` after a second reading without a narrow fragment at the right edge. For page text, the reader isolated a parenthesized pair at the beginning of a longer formula. The leading bracket touched the letter at the usual threshold. Darker strokes separated them. Two other printed examples matched in appearance, text OCR, formula OCR and the inner neural reading. Only the subscript changed, from `j_{+}` to `j_{i}` on page 100. The previous formula remains available for review.
+
+The page replay reused the saved text OCR, layout and formula inputs on pages 79 and 99–125. This was the only change to extracted text on those 28 pages. The 126 subscripts and 22 superscripts are selected locations. Their scores exclude other characters in each formula, unmarked expressions and errors in prose.

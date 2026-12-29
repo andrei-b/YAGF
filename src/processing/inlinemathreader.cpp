@@ -41,7 +41,7 @@ Reading selectReading(const QJsonObject &output, const QRect &box, const QImage 
     static const QRegularExpression orphan(R"((?:^|[\(\[=,+./-])[_^])");
     const auto hypotheses = output["readings"].toArray();
     Reading best;
-    for (int i=0; i<hypotheses.size() && i<3; ++i) {
+    for (int i=0; i<hypotheses.size() && i<5; ++i) {
         const auto result = hypotheses[i].toObject();
         const auto text = result["text"].toString();
         const double confidence = result["confidence"].toDouble();
@@ -167,6 +167,48 @@ QString pairText(const QString &latex)
     const auto base=core::unicodeMath(m.captured(1)), mark=core::unicodeMath(m.captured(2));
     if (!base || base->size()!=1 || !base->front().isLetter() || !mark || mark->size()!=1) return {};
     return *base+*mark;
+}
+
+// Check the proposed letter against two distinct printed instances.
+// Each reference must agree in the original text, standard formula OCR,
+// inner neural reading and measured position. Never use a repaired sign
+// as a reference for another correction.
+bool repeatedBracketPair(const core::OcrPage &page, const QVector<InlineMathCrop> &crops,
+    const QVector<Argument> &arguments, const QJsonArray &outputs, const QImage &gray,
+    const core::OcrWord &target, QRect pair, const QString &latex)
+{
+    const auto letters=pairText(latex);
+    if (letters.size()!=2 || !letters[1].isLetter()) return false;
+    QRect seen;
+    for (int j=0; j<arguments.size(); ++j) {
+        const auto &arg=arguments[j];
+        if (arg.inside<0 || arg.prefix>=0 || crops[j].words.size()!=1 ||
+            !crops[j].standardReading.text.startsWith("("+latex+")")) continue;
+        const auto &word=page.words[crops[j].words.first()];
+        if (word.layoutBlock || word.reviewed || !word.originalText.startsWith("("+letters+")") ||
+            word.bounds.intersects(target.bounds) || word.bounds.intersects(seen) ||
+            word.bold!=target.bold || word.italic!=target.italic) continue;
+        const auto check=outputs[arg.inside].toObject();
+        const auto readings=check["readings"].toArray();
+        if (readings.isEmpty()) continue;
+        const auto best=readings.first().toObject();
+        if (check["math"].toDouble()<.98 || best["confidence"].toDouble()<.8 ||
+            best["text"].toString()!=latex) continue;
+        const auto ref=arg.body | arg.mark;
+        if (!sameInk(gray,pair,{ref.left(),word.bounds.top(),ref.width(),word.bounds.height()})) continue;
+        if (!seen.isEmpty()) return true;
+        seen=word.bounds;
+    }
+    return false;
+}
+
+void correctFormulaIndex(core::OcrWord &word, int pos, QChar letter)
+{
+    auto corrected=word.text;
+    corrected[pos]=letter;
+    word.alternative={word.readingEngine,word.text,{corrected},true,{}};
+    word.text=word.originalText=corrected;
+    word.readingEngine=inlineMathEngine;
 }
 
 void checkRepeatedArguments(core::OcrPage &page, const QVector<InlineMathCrop> &crops,
@@ -309,22 +351,28 @@ std::expected<void,OcrError> suggestInlineMath(const QString &model, core::OcrPa
             // byte-for-byte, with the original available for review.
             const int pos=crop.formulaIndex;
             if (!anchor.layoutBlock || pos<3 || pos+1>=anchor.text.size() ||
-                anchor.text.mid(pos-2,4)!="_{1}" || !likelyMath(output) || output["math"].toDouble()<.98) continue;
+                !likelyMath(output) || output["math"].toDouble()<.98) continue;
             const auto part=selectReading(output,crop.shape.boundingRect(),gray,nullptr,anchor);
-            if (part.confidence<.8 || part.text!=anchor.text.mid(pos-3,1)+"_{i}") continue;
             const auto readings=output["readings"].toArray();
-            if (book && !gray.isNull() && output["math"].toDouble()>=.99 &&
-                readings.first().toObject()["stem"].toBool() &&
+            const bool clear=output["math"].toDouble()>=.99 &&
                 std::ranges::none_of(readings,[&](const auto &entry) {
                     const auto other=entry.toObject();
                     return other["text"].toString()!=part.text &&
                         other["confidence"].toDouble()>part.confidence-.10;
-                }) && confirmsMissingDot(page,anchor,gray,crop.shape.boundingRect(),anchor.text[pos-3],*book)) {
-                auto corrected=anchor.text;
-                corrected[pos]='i';
-                anchor.alternative={anchor.readingEngine,anchor.text,{corrected},true,{}};
-                anchor.text=anchor.originalText=corrected;
-                anchor.readingEngine=inlineMathEngine;
+                });
+            if (anchor.text[pos]=='+' || anchor.text[pos]=='-') {
+                if (clear && part.confidence>=.75 && part.text.size()==5 &&
+                    part.text.startsWith(anchor.text.mid(pos-3,3)) &&
+                    repeatedBracketPair(page,crops,arguments,outputs,gray,anchor,
+                                        crop.shape.boundingRect(),part.text))
+                    correctFormulaIndex(anchor,pos,part.text[3]);
+                continue;
+            }
+            if (anchor.text.mid(pos-2,4)!="_{1}" || part.confidence<.8 ||
+                part.text!=anchor.text.mid(pos-3,1)+"_{i}") continue;
+            if (clear && book && !gray.isNull() && readings.first().toObject()["stem"].toBool() &&
+                confirmsMissingDot(page,anchor,gray,crop.shape.boundingRect(),anchor.text[pos-3],*book)) {
+                correctFormulaIndex(anchor,pos,'i');
                 continue;
             }
             auto alternative=anchor.text.mid(2,anchor.text.size()-4);

@@ -30,17 +30,20 @@ def paired(reference, current):
     }
 
 
-def outcomes(rows, outputs):
+def outcomes(rows, outputs, *, top_k=1):
     # As in the original evaluation, a rejected formula counts as an error.
     # Prose is correct only when the context head rejects the crop.
+    if top_k < 1:
+        raise ValueError("top_k must be positive")
     matches = []
     for (_, labels), output in zip(rows, outputs, strict=True):
         math = output["math"] >= .8
         if not labels:
             matches.append(not math)
         else:
-            top = output["readings"][0]["text"] if output["readings"] else ""
-            matches.append(math and bool(top) and top == latex(labels))
+            expected = latex(labels)
+            matches.append(math and bool(expected) and any(
+                row["text"] == expected for row in output["readings"][:top_k]))
     return matches
 
 
@@ -80,11 +83,13 @@ def compare(models, ibem, gtdb, repeats):
             outputs = predict(reader, rows)
             times.append(perf_counter()-start)
         current = outcomes(rows, outputs)
+        coverage = outcomes(rows, outputs, top_k=5)
         if reference is None:
             reference = current
         reports.append({
             "model": path.name, "bytes": path.stat().st_size,
             "ms_per_crop": round(1000*median(times)/len(rows), 3),
+            "formulas_top5": sum(coverage[i] for i in subsets["formulas"]),
             "pair_details": {name: pair_details(rows, outputs, subsets[name])
                              for name in ("GTDB_sub", "GTDB_sup")},
             "scores": {name: paired([reference[i] for i in indices], [current[i] for i in indices])

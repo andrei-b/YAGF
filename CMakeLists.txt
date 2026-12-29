@@ -181,6 +181,7 @@ target_link_libraries(yagf2 PRIVATE yagf_intelligence yagf_experiments yagf_core
 
 install(TARGETS yagf2 yagf2-benchmark RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 install(FILES models/inline-book-paired.onnx models/inline-script-stem.onnx
+        models/inline-candidates.onnx
         DESTINATION ${CMAKE_INSTALL_DATADIR}/yagf2/models)
 install(PROGRAMS tools/export_layout_training.py DESTINATION ${CMAKE_INSTALL_BINDIR} RENAME yagf2-export-layout-training)
 install(FILES packaging/io.github.andrei_b.YAGF.desktop

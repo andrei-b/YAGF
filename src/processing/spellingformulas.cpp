@@ -255,6 +255,34 @@ struct Candidate { QVector<int> indices; QRect bounds; QString language; bool ha
 
 // Share the standard reader's grouping and masks. A long equation never
 // becomes a set of independently replaceable neural fragments.
+// A sign can be a valid index. Only request a second reading when the
+// ink is narrower than a sign and two brackets isolate the leading pair.
+QRect leadingBracketPair(const QImage &gray, QRect box)
+{
+    const int h=box.height();
+    box.setWidth(std::min(box.width(),3*h));
+    // Use the darker cores to separate italic tails touching a bracket.
+    // Retain every original pixel inside the resulting pair for inference.
+    auto parts=inkComponents(gray,box,115);
+    std::ranges::sort(parts,{},&QRect::left);
+    auto bracket=[h](QRect r){return r.height()>=.8*h && r.width()<=.35*h;};
+    if (parts.size()<4 || !bracket(parts.front()) || parts.front().left()>box.left()+.2*h) return {};
+    QRect pair;
+    for (int j=1; j<parts.size() && j<=5; ++j) {
+        const auto part=parts[j];
+        if (bracket(part)) {
+            const auto mark=parts[j-1];
+            if (j<3 || pair.height()<.55*h || pair.width()>1.8*h ||
+                mark.height()<.2*h || mark.height()>.55*h || mark.width()>.85*mark.height() ||
+                mark.top()<box.top()+.35*h || mark.bottom()<box.top()+.74*h ||
+                pair.left()<=parts.front().right() || pair.right()>=part.left()) return {};
+            return {pair.left(),box.top(),pair.width(),h};
+        }
+        pair |= part;
+    }
+    return {};
+}
+
 QVector<InlineMathCrop> neuralCrops(const core::OcrPage &page, const QImage &image, QImage gray,
     bool mathPage, const QRegion &protectedWords, QSet<int> covered,
     const QVector<Candidate> &candidates, const QVector<SymbolCrop> &expressions, std::stop_token stop)
@@ -284,6 +312,7 @@ QVector<InlineMathCrop> neuralCrops(const core::OcrPage &page, const QImage &ima
     static const QRegularExpression letters(R"(^\p{L}{2,8}[)!.,]?$)");
     static const QRegularExpression bracketed(R"(^\(\p{L}{2,4}\)[.,\p{L}]?$)");
     static const QRegularExpression digit(R"((?<![a-zA-Z\\])[A-Z]_\{(1)\})");
+    static const QRegularExpression sign(R"(^\\\(\([a-zA-Z]_\{([+-])\}\))");
     // Count TeX control words as one glyph. Keep display structures,
     // fractions and nested groups with the regular formula provider.
     static const QRegularExpression shortFormula(
@@ -298,7 +327,10 @@ QVector<InlineMathCrop> neuralCrops(const core::OcrPage &page, const QImage &ima
             word.text.size()<=100 && word.text.count('_')==1 && !word.text.contains('^') &&
             !word.text.contains("\\frac") && !word.text.contains("\\begin") ?
             digit.match(word.text) : QRegularExpressionMatch{};
-        const bool formula=word.layoutBlock && (shortFormula.match(word.text).hasMatch() || digitMatch.hasMatch());
+        const auto signMatch=word.layoutBlock && group<0 && word.text.size()<=160 && word.text.endsWith("\\)") ?
+            sign.match(word.text) : QRegularExpressionMatch{};
+        const bool formula=word.layoutBlock && (shortFormula.match(word.text).hasMatch() ||
+            digitMatch.hasMatch() || signMatch.hasMatch());
         auto indices=group<0 ? QVector<int>{i} : candidates[group].indices;
         if (indices.size()==1 && !word.inlineScripts().empty() && !mixedMathToken(word)) continue;
         if (std::ranges::any_of(indices,[&](int j) {
@@ -309,7 +341,8 @@ QVector<InlineMathCrop> neuralCrops(const core::OcrPage &page, const QImage &ima
         })) continue;
 
         QRect box=group<0 ? word.bounds : candidates[group].bounds;
-        if (box.isEmpty() || box.height()>180 || box.width()>(digitMatch.hasMatch() ? 10 : 4)*box.height() ||
+        if (box.isEmpty() || box.height()>180 || (!signMatch.hasMatch() &&
+            box.width()>(digitMatch.hasMatch() ? 10 : 4)*box.height()) ||
             !image.rect().contains(box)) continue;
         QRegion mask;
         if (group>=0 && candidates[group].expression>=0)
@@ -324,6 +357,14 @@ QVector<InlineMathCrop> neuralCrops(const core::OcrPage &page, const QImage &ima
         }
         if (blocked || (mask.isEmpty() ? excluded.intersects(box) : excluded.intersects(mask))) continue;
         if (formula && word.geometryInferred && mask.isEmpty()) continue;
+        if (signMatch.hasMatch()) {
+            if (mask.isEmpty()) continue;
+            if (gray.isNull()) gray=image.convertToFormat(QImage::Format_Grayscale8);
+            const auto pair=leadingBracketPair(gray,box);
+            if (!pair.isEmpty() && (QRegion(pair)-mask).isEmpty())
+                crops.append({indices,pair,{},{},int(signMatch.capturedStart(1))});
+            continue;
+        }
         if (digitMatch.hasMatch()) {
             if (gray.isNull()) gray=image.convertToFormat(QImage::Format_Grayscale8);
             const auto pair=shortDigitPair(gray,box);
