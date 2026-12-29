@@ -178,6 +178,81 @@ def synthetic(rng, fonts, varied=False, pair=None):
     return prepare(image), labels
 
 
+def typeset(rng, tex):
+    """Simulate printed math, including optical script sizes and tight scan boxes."""
+    em = rng.randint(36, 82)
+    image = Image.new("L", (em*10, 2*em), 255)
+    draw = ImageDraw.Draw(image)
+    x, baseline = 8, round(em*1.25)
+    labels = []
+    bold = rng.random() < .1
+
+    def put(char, role="base", family=None):
+        nonlocal x
+        size = em if role == "base" else round(em*rng.uniform(.64, .77))
+        if not family:
+            family = "cmmi" if char.isalpha() else "cmr"
+        design = "10" if role == "base" else rng.choice(("6", "7", "7", "8"))
+        if family in ("cmsy", "msbm"):
+            design = "10"
+        elif bold:
+            family = "cmmib" if family == "cmmi" else "cmbx"
+            design = "10"
+        path = tex / ("symbols" if family == "msbm" else "cm") / (family+design+".pfb")
+        face = font(str(path), size)
+        y = baseline
+        if role == "sub":
+            y += round(em*rng.uniform(.12, .23))
+        elif role == "sup":
+            y -= round(em*rng.uniform(.31, .46))
+        draw.text((x, y), char, font=face, fill=0, anchor="ls")
+        x += round(face.getlength(char))
+        labels.append(token(char, role))
+
+    choice = rng.random()
+    if choice < .10:
+        # Parenthesized numbers and decimal strings occur in equation references.
+        value = str(rng.randint(1, 99))
+        if rng.random() < .65:
+            value += "."+str(rng.randint(1, 99))
+        for char in "("+value+")":
+            put(char)
+    elif choice < .18:
+        for char in rng.choice(("Hom", "Ker", "im", "dim", "log", "sin", "cos", "Tr", "End", "det")):
+            put(char, family=rng.choice(("cmr", "cmmi")))
+        put("(")
+        put(rng.choice(string.ascii_letters))
+        put(")")
+        if rng.random() < .45:
+            put(rng.choice(".,"))
+    else:
+        special = rng.random() < .12
+        if special:
+            family = rng.choice(("cmsy", "msbm"))
+            for _ in range(rng.choice((1, 1, 2))):
+                put(rng.choice(string.ascii_uppercase), family=family)
+        else:
+            put(rng.choice(string.ascii_letters + "0123456789"))
+        x += rng.randint(-1, max(1, em//12))
+        put(rng.choice(string.ascii_letters + "0123456789ijkmnrt"), rng.choice(ROLES[1:]))
+        if rng.random() < .07:
+            put(rng.choice(".,"))
+    bounds = image.point(lambda v: 255 if v < 190 else 0).getbbox()
+    left, top, right, bottom = bounds
+    if rng.random() < .45:
+        trim = max(1, (bottom-top)//10)
+        left += rng.randint(0, trim)
+        right -= rng.randint(0, trim)
+        top += rng.randint(0, trim)
+        bottom -= rng.randint(0, trim)
+    image = image.crop((left, top, right, bottom))
+    if rng.random() < .75:
+        image = image.filter(ImageFilter.GaussianBlur(rng.uniform(.3, 1.15)))
+        cutoff = rng.randint(100, 206)
+        image = image.point(lambda v: 255 if v > cutoff else 0)
+    return prepare(image), labels
+
+
 def script_counts(labels):
     roles = [(t-1) % len(ROLES) for t in labels]
     return roles.count(1), roles.count(2)
@@ -236,18 +311,28 @@ def examples(manifest, split):
             yield prepare(image), labels
 
 
-def gtdb_pairs(root, split):
+def gtdb_pairs(root, split, *, archive=None):
     """Use linked base/script pairs and nearby prose from registered GTDB lines."""
     from gtdb_inline_scripts import read_pages
     articles = {}
+    if archive is not None:
+        # Additional registered articles can share a volume's annotation file.
+        from prepare_mixed_inline_verification import SOURCES
+        volumes = {name: (volume, first) for name, volume, _, first, _, _ in SOURCES}
     for row in json.loads((root / "line-manifest.json").read_text()):
         if row["split"] != split:
             continue
         article = row["article"]
-        if article not in articles:
-            articles[article] = read_pages(root / "GTDB-1.zip", article)
+        volume, first = volumes[article] if archive is not None else (article, 1)
+        if volume not in articles:
+            pages = read_pages(archive or root / "GTDB-1.zip", volume)
+            if archive is None:
+                articles[volume] = dict(enumerate(pages, 1))
+            else:
+                articles[volume] = {int(Path(sheet).stem.rsplit("_", 1)[-1]): (sheet, lines)
+                                    for sheet, lines in pages}
         line = int(Path(row["image"]).stem.split("-")[-1])
-        glyphs = articles[article][row["page"]-1][1][line]
+        glyphs = articles[volume][first+row["page"]-1][1][line]
         refs = row["references"]
         if len(glyphs) != len(refs):
             raise ValueError(f"Unaligned annotations for {row['image']}")
@@ -331,6 +416,7 @@ def main():
     parser.add_argument("output", type=Path)
     parser.add_argument("--manifest", type=Path, action="append", default=[])
     parser.add_argument("--gtdb", type=Path)
+    parser.add_argument("--tex", type=Path, help="sample Computer Modern from an AMS Type 1 font directory")
     parser.add_argument("--font", action="append", default=[])
     parser.add_argument("--samples", type=int, default=12000)
     parser.add_argument("--epochs", type=int, default=15)
@@ -388,7 +474,8 @@ def main():
     for epoch in range(args.epochs):
         model.train()
         if not epoch or args.augment:
-            data = [synthetic(rng, fonts, args.augment) for _ in range(args.samples)] + real*4 + pairs
+            data = [typeset(rng, args.tex) if args.tex and rng.random() < .60
+                    else synthetic(rng, fonts, args.augment) for _ in range(args.samples)] + real*4 + pairs
             if args.samples:
                 balance_scripts(data, rng, fonts)
         rng.shuffle(data)

@@ -56,6 +56,103 @@ class DecoderTests(unittest.TestCase):
         glyphs[0, reader.GLYPHS.index("Λ")+1] = -4
         self.assertEqual(len(reader.decode(glyphs, roles)), 1)
 
+    def test_components_keep_dots_and_overlapping_boxes(self):
+        image = np.zeros((1, 32, 128), np.float32)
+        image[0, 3:26, 3:6] = 1
+        image[0, 3:6, 6:20] = 1
+        image[0, 13:15, 17:20] = 1
+        image[0, 18:30, 16:19] = 1
+        image[0, 9, 33] = 1
+        original = image.copy()
+        parts = reader.separate_glyphs(image)
+        self.assertEqual([box for box, _ in parts], [(3, 3, 17, 23), (16, 13, 4, 17)])
+        self.assertEqual(parts[0][1].shape, (24, 24))
+        self.assertEqual(parts[0][1][14:, 13:].max(), 0.)
+        np.testing.assert_array_equal(image, original)
+        self.assertFalse(reader.separate_glyphs(np.zeros_like(image)))
+
+    def test_shape_support_preserves_vertical_role_and_book_choice(self):
+        glyphs = np.full((2, len(reader.GLYPHS)+1), -20.)
+        roles = np.full((2, 3), -20.)
+        roles[0, 0] = roles[1, 2] = 0
+        glyphs[0, reader.GLYPHS.index("x")+1] = 0
+        glyphs[1, reader.GLYPHS.index("d")+1] = 0
+        glyphs[1, reader.GLYPHS.index("k")+1] = -.12
+        shape = np.zeros((2, len(reader.GLYPHS)))
+        shape[0, reader.GLYPHS.index("x")] = 1
+        shape[1, reader.GLYPHS.index("k")] = .98
+        parts = [((3, 10, 15, 18), shape[0]), ((21, 2, 9, 12), shape[1])]
+        self.assertEqual(reader.decode(glyphs, roles, parts)[0]["text"], "x^{k}")
+        # Height conflicts must not turn a power into a subscript.
+        parts[1] = ((21, 21, 9, 11), shape[1])
+        self.assertEqual(reader.decode(glyphs, roles, parts)[0]["text"], "x^{d}")
+        roles[1] = [-20., 0., -20.]
+        self.assertEqual([r["text"] for r in reader.decode(glyphs, roles, parts)], ["x_{k}", "x_{d}"])
+
+    def test_partial_derivative_has_independent_ink_support(self):
+        glyphs = np.full((2, len(reader.GLYPHS)+1), -20.)
+        roles = np.full((2, 3), -20.)
+        roles[:, 0] = 0
+        glyphs[0, reader.GLYPHS.index("δ")+1] = 0
+        glyphs[0, reader.GLYPHS.index("∂")+1] = -1
+        glyphs[1, reader.GLYPHS.index("E")+1] = 0
+        shape = np.zeros((2, len(reader.GLYPHS)))
+        shape[0, reader.GLYPHS.index("∂")] = 1.
+        shape[1, reader.GLYPHS.index("E")] = 1.
+        parts = [((3, 2, 18, 27), shape[0]), ((25, 4, 25, 26), shape[1])]
+        self.assertEqual(reader.decode(glyphs, roles)[0]["text"], r"\delta E")
+        self.assertEqual(reader.decode(glyphs, roles, parts)[0]["text"], r"\partial E")
+
+    def test_numeric_reference_restores_only_an_isolated_baseline_dot(self):
+        tokens = [reader.token(c) for c in "123"]
+        parts = []
+        for i, t in enumerate(tokens):
+            p = np.zeros(len(reader.GLYPHS))
+            p[(t-1)//3] = 1.
+            parts.append(((2+16*i, 4, 8, 20), p))
+        image = np.zeros((1, 32, 128), np.float32)
+
+        def read():
+            glyphs = np.zeros((3, len(reader.GLYPHS)+1))
+            return reader.latex(reader.refine_expression(tokens, range(3), glyphs, parts, image))
+
+        self.assertEqual(read(), "123")
+        image[0, 10:13, 13:16] = 1
+        self.assertEqual(read(), "123")
+        image.fill(0)
+        image[0, 21:24, 13:16] = 1
+        self.assertEqual(read(), "1.23")
+        self.assertEqual(reader.latex(tokens), "123")
+        image[0, 21:24, 10:13] = 1
+        self.assertEqual(read(), "123")
+
+    def test_long_expression_requires_alignment_and_preserves_role(self):
+        text = [reader.token("x"), reader.token("Z", "sup"), reader.token("+"), reader.token("t")]
+        g = np.zeros((4, len(reader.GLYPHS)+1))
+        parts = []
+        for i, c in enumerate("x2+t"):
+            p = np.zeros(len(reader.GLYPHS))
+            p[reader.GLYPHS.index(c)] = .99
+            parts.append(((3+12*i, 4, 9, 20), p))
+        self.assertEqual(reader.refine_expression(text, range(4), g, parts[:-1], None), text)
+        corrected = reader.refine_expression(text, range(4), g, parts, None)
+        self.assertEqual(reader.latex(corrected), "x^{2}+t")
+
+    def test_variants_need_agreement_and_preserve_prose_gate(self):
+        original = {"math": .85, "readings": [{"text": "x^{1}", "confidence": .61}]}
+        other = {"math": .99, "readings": [{"text": "x^{i}", "confidence": .89}]}
+        self.assertEqual(reader.consensus(original, [other]), original)
+        answer = reader.consensus(original, [other, other])
+        self.assertEqual(answer["math"], original["math"])
+        self.assertEqual(answer["readings"], other["readings"])
+        prose = dict(original, math=.15)
+        self.assertEqual(reader.consensus(prose, [other, other]), prose)
+        image = np.zeros((1, 32, 128), np.float32)
+        image[:, 2:30, 124:126] = 1.
+        for variant in reader.scan_variants(image):
+            self.assertGreater(variant.max(), 0.)
+            self.assertEqual(variant.shape, image.shape)
+
     def test_blank_or_orphan_is_not_math(self):
         self.assertEqual(reader.latex([reader.token("2", "sub")]), "")
         self.assertEqual(reader.decode(np.zeros((3, len(reader.GLYPHS)+1)), np.zeros((3, 3))), [])
@@ -70,6 +167,52 @@ class DecoderTests(unittest.TestCase):
 
 @unittest.skipUnless(training, "requires training dependencies")
 class NetworkTests(unittest.TestCase):
+    def test_bundled_model_is_batch_independent(self):
+        try:
+            import train_inline_glyphs as detail
+        except ImportError as exc:
+            self.skipTest(str(exc))
+        torch.manual_seed(38)
+        torch.set_num_threads(1)
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            sequence = root / "reader.onnx"
+            training.export(training.InlineMath(), sequence)
+            glyphs = root / "letters.onnx"
+            torch.onnx.export(detail.classifier().eval(), torch.zeros(1, 1, 24, 24), str(glyphs),
+                              opset_version=17, input_names=["ink"], output_names=["symbols"],
+                              dynamic_axes={"ink": {0: "parts"}, "symbols": {0: "parts"}})
+            deployed = root / "combined.onnx"
+            detail.bundle(sequence, onnx.load(glyphs), deployed)
+            combined = reader.Reader(deployed)
+            blank = np.zeros((1, 32, 128), dtype=np.float32)
+            pair = blank.copy()
+            pair[0, 3:25, 4:18] = pair[0, 16:30, 21:28] = 1
+            single = combined.read([blank])[0]
+            self.assertEqual(single["readings"], reader.Reader(sequence).read([blank])[0]["readings"])
+            mixed = combined.read([pair, blank, pair])
+            self.assertEqual(mixed[0], mixed[2])
+            self.assertAlmostEqual(mixed[1]["math"], single["math"], places=5)
+            with self.assertRaises(ValueError):
+                detail.bundle(deployed, onnx.load(glyphs), root / "bad.onnx")
+
+    def test_glyph_training_uses_only_reviewed_single_crops_or_explicit_boxes(self):
+        try:
+            import train_inline_glyphs as detail
+        except ImportError as exc:
+            self.skipTest(str(exc))
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder)
+            Image.new("L", (20, 20), 0).save(path / "word.png")
+            item = {"image": "word.png", "split": "train", "reviewed": True,
+                    "references": [{"role": "base", "text": "x"}]}
+            manifest = path / "glyphs.json"
+            manifest.write_text(json.dumps([item, dict(item, reviewed=False), dict(item, split="test"),
+                                            dict(item, references=item["references"]*2),
+                                            dict(item, references=[{"text": "z", "box": [1, 2, 5, 9]}])]))
+            glyphs = list(detail.training_images(manifest))
+            self.assertEqual([(c, ink.shape) for c, ink in glyphs], [("x", (20, 20)), ("z", (7, 4))])
+
     def test_script_balance_and_complete_alphabet(self):
         greek = "ΑΒΓΔΕΖΗΘΙΚΛΜΝΞΟΠΡΣΤΥΦΧΨΩαβγδεζηθικλμνξοπρστυφχψω"
         alphabet = string.ascii_letters + greek

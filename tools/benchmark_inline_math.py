@@ -98,6 +98,8 @@ def main():
     parser.add_argument("models", type=Path, nargs="+", help="baseline first")
     parser.add_argument("--manifest", type=Path, required=True, help="IBEM example-candidates.json")
     parser.add_argument("--gtdb", type=Path, required=True)
+    parser.add_argument("--additional-gtdb", type=Path,
+                        help="report independent GTDB articles from prepare_mixed_inline_verification separately")
     parser.add_argument("--split", choices=("dev", "test"), default="test")
     parser.add_argument("--repeats", type=int, default=3)
     args = parser.parse_args()
@@ -106,7 +108,13 @@ def main():
     if args.repeats < 1 or not ibem or not gtdb or any(not labels for _, labels in ibem):
         parser.error("use positive repeats, labeled IBEM formulas and GTDB pairs")
     reports = compare(args.models, ibem, gtdb, args.repeats)
-    print(json.dumps({"split": args.split, "results": reports}, indent=2))
+    report = {"split": args.split, "results": reports}
+    if args.additional_gtdb:
+        extra = list(gtdb_pairs(args.additional_gtdb, args.split, archive=args.gtdb / "GTDB-1.zip"))
+        if not extra:
+            parser.error("no additional GTDB samples for this split")
+        report["additional_gtdb"] = compare(args.models, [], extra, args.repeats)
+    print(json.dumps(report, indent=2))
 
 
 if __name__ == "__main__":

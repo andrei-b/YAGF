@@ -6,7 +6,7 @@ from pathlib import Path
 import string
 
 import numpy as np
-from PIL import Image, ImageOps
+from PIL import Image, ImageOps, ImageFilter
 
 HEIGHT, WIDTH = 32, 128
 ROLES = ("base", "sub", "sup")
@@ -21,6 +21,21 @@ GLYPHS = string.ascii_letters + string.digits + "()+-=,./[]" + "".join(COMMANDS)
 ALIASES = dict(zip("ΑΒΕΖΗΙΚΜΝΟΡΤΧο", "ABEZHIKMNOPTXo", strict=True))
 LEGACY_SCHEMA = "yagf-inline-v1:" + LEGACY_GLYPHS + ":" + ",".join(ROLES)
 SCHEMA = "yagf-inline-v2:" + GLYPHS + ":" + ",".join(ROLES)
+
+
+GLYPH_SCHEMA = "yagf-glyph-v1:" + GLYPHS
+
+
+def fit_glyph(ink):
+    """Fit one tight ink box into a centered square without stretching it."""
+    h, w = ink.shape
+    scale = 20 / max(h, w)
+    w, h = max(1, round(w*scale)), max(1, round(h*scale))
+    small = Image.fromarray(ink).resize((w, h), Image.Resampling.BILINEAR)
+    result = np.zeros((24, 24), np.float32)
+    y, x = (24-h)//2, (24-w)//2
+    result[y:y+h, x:x+w] = np.asarray(small)/255
+    return result
 
 
 def prepare(image):
@@ -73,7 +88,154 @@ def probabilities(logits):
     return exp / exp.sum(axis=-1, keepdims=True)
 
 
-def decode(glyphs, roles):
+def separate_glyphs(image):
+    """Split normalized ink into 8-connected components, merging dots and broken strokes."""
+    ink = np.rint(image[0]*255).astype(np.uint8)
+    mask = ink > 85
+    # Label horizontal runs. Adjacent runs sharing even one diagonal edge
+    # belong to the same letter. Work on the small normalized input only.
+    groups, previous = {}, []
+    edges = np.diff(np.pad(mask, ((0, 0), (1, 1))), axis=1)
+    for y, row in enumerate(edges):
+        current = []
+        for left, right in np.flatnonzero(row).reshape(-1, 2).tolist():
+            runs = [(y, left, right)]
+            for a, b in previous:
+                if a <= right and b >= left:
+                    other = groups[y-1, a]
+                    if other is not runs:
+                        runs.extend(other)
+                        for j, x, _ in other:
+                            groups[j, x] = runs
+            groups[y, left] = runs
+            current.append((left, right))
+        previous = current
+    boxes = []
+    for runs in {id(v): v for v in groups.values()}.values():
+        if sum(b-a for _, a, b in runs) < 3:
+            continue
+        top = min(y for y, _, _ in runs)
+        bottom = max(y for y, _, _ in runs)+1
+        left = min(a for _, a, _ in runs)
+        right = max(b for _, _, b in runs)
+        boxes.append([left, top, right, bottom, runs])
+    if len(boxes) > 24:
+        return []
+    for part in sorted(boxes, key=lambda x: x[3]-x[1]):
+        left, top, right, bottom, runs = part
+        # A detached dot or a gap in a scanned stem should not add a token.
+        for other in boxes:
+            x, y, u, v, strokes = other
+            if other is part or v-y < bottom-top:
+                continue
+            overlap = min(u, right)-max(x, left)
+            gap = max(y-bottom, top-v)
+            dotted = (0 <= y-bottom <= 6 and bottom-top <= 6 and
+                      x-1 <= (left+right)/2 <= u+2 and right-left <= u-x+2)
+            if dotted or (0 <= gap <= 2 and overlap >= .6*min(u-x, right-left)):
+                other[:] = [min(x, left), min(y, top), max(u, right), max(v, bottom), runs+strokes]
+                boxes.remove(part)
+                break
+    result = []
+    for left, top, right, bottom, runs in sorted(boxes):
+        if bottom-top < 5:
+            continue
+        crop = ink[top:bottom, left:right].copy()
+        if np.count_nonzero(crop > 85) > sum(b-a for _, a, b in runs):
+            crop[crop > 85] = 0
+            for y, a, b in runs:
+                crop[y-top, a-left:b-left] = ink[y, a:b]
+        result.append(((left, top, right-left, bottom-top), fit_glyph(crop)))
+    return result
+
+
+def operand(char):
+    return char.isalnum() or char in "∂∞"
+
+
+def refine_expression(tokens, peaks, g, parts, image):
+    """Align a sequence with separated glyphs only when their counts agree."""
+    chars = [GLYPHS[(t-1)//3] for t in tokens]
+    visible = [i for i, c in enumerate(chars) if c not in ".,"]
+    # Tiny punctuation may be below the component cutoff.
+    letters = [(b, p) for b, p in parts if GLYPHS[p.argmax()] not in ".," or p.max() < .8]
+    if len(visible) != len(letters) or len(letters) < 2:
+        return tokens
+    result = list(tokens)
+    for i, (_, p) in zip(visible, letters):
+        winner = int(p.argmax())
+        c = GLYPHS[winner]
+        if (operand(chars[i]) and operand(c) and chars[i].lower() != c.lower() and
+                p[winner] > .94 and p[winner] > g[peaks[i], (tokens[i]-1)//3+1]+.06):
+            result[i] = token(c, ROLES[(tokens[i]-1) % 3])
+    if image is None or any(c not in "0123456789()" or (t-1) % 3 for c, t in zip(chars, tokens)):
+        return result
+    # A decimal point can vanish in CTC. Require a small, isolated dot on
+    # the common baseline in the actual gap between two confirmed digits.
+    for i in range(len(tokens)-1):
+        (x, y, w, h), a = letters[i]
+        (u, v, _, height), b = letters[i+1]
+        if (not chars[i].isdigit() or not chars[i+1].isdigit() or u-x-w < 3 or
+                GLYPHS[a.argmax()] != chars[i] or GLYPHS[b.argmax()] != chars[i+1] or
+                abs(y+h-v-height) > .14*h or abs(h-height) > .18*h):
+            continue
+        dy, dx = np.where(image[0, :, x+w:u] > .32)
+        if len(dx) < 3 or dx.min() == 0 or dx.max() == u-x-w-1:
+            continue
+        if (max(np.ptp(dx), np.ptp(dy)) <= .24*h and dy.min() >= y+.72*h and
+                y+.85*h <= dy.max()+1 <= y+1.12*h):
+            result.insert(i+1, token("."))
+            break
+    return result
+
+
+def refine_glyphs(tokens, peaks, g, parts):
+    """Check isolated bases and scripts without changing the math/prose decision."""
+    if len(parts) != 2 or not tokens:
+        return tokens
+    (x, y, w, h), (u, v, _, height) = (box for box, _ in parts)
+    if h < 10 or height > 1.15*h or u < x+.55*w:
+        return tokens
+    offset = (v+height/2-y-h/2)/h
+    if abs(offset) < .20 or abs(offset) > 1:
+        return tokens
+    role = 1 if offset > 0 else 2
+    if (tokens[0]-1) % 3 or len(tokens) > 3:
+        return tokens
+    if len(tokens) == 3 and not all((t-1) % 3 == role for t in tokens[1:]):
+        return tokens
+    if len(tokens) == 2 and (tokens[1]-1) % 3 not in (0, role):
+        return tokens
+    result = []
+    for i, (_, scores) in enumerate(parts):
+        winner = int(scores.argmax())
+        letter = GLYPHS[winner]
+        if i >= len(tokens):
+            if scores[winner] < .90 or not operand(letter):
+                return tokens
+            result.append(token(letter, ROLES[role]))
+            continue
+        previous = (tokens[i]-1)//3
+        original = GLYPHS[previous]
+        confidence = g[peaks[i], previous+1]
+        # Similar upper and lower case shapes are ambiguous without line height.
+        same_shape = original.lower() == letter.lower() and letter.lower() in "cosuvwxz"
+        # A tall index almost as high as its base supports a short
+        # lowercase letter. Do not infer case from shape alone.
+        if i == 0 and letter.islower() and height >= .80*h and scores[winner] > .96:
+            same_shape = False
+        if (operand(letter) and not same_shape and scores[winner] >= .70
+                and scores[winner] > confidence+.05):
+            original = letter
+        if not operand(original):
+            return tokens
+        result.append(token(original, ROLES[role if i else 0]))
+    if (len(tokens) != 2 or (tokens[1]-1) % 3 == 0) and min(p.max() for _, p in parts) < .8:
+        return tokens
+    return result
+
+
+def decode(glyphs, roles, parts=(), image=None):
     """Collapse identical CTC runs, retaining alternatives for independent book checks."""
     g, r = probabilities(glyphs), probabilities(roles)
     joint = (g[:, 1:, None] * r[:, None, :]).reshape(len(g), -1)
@@ -93,6 +255,26 @@ def decode(glyphs, roles):
         return []
     selected = scores[peaks, tokens]
     confidence = float(np.exp(np.log(selected).mean()))
+    # Two baseline glyphs also benefit from an independent letter check.
+    # Leave vertical placement to the pair analysis if it finds an offset.
+    if len(parts) > 2 or (len(parts) == len(tokens) == 2 and
+                          all((t-1) % 3 == 0 for t in tokens) and
+                          abs(parts[0][0][1]-parts[1][0][1]) <= 2 and
+                          abs(parts[0][0][3]-parts[1][0][3]) <= 3):
+        corrected = refine_expression(tokens, peaks, g, parts, image)
+        if corrected != tokens:
+            return [{"text": latex(corrected), "confidence": confidence}]
+    refined = refine_glyphs(tokens, peaks, g, parts)
+    if refined != tokens:
+        # A book check may restore a single changed base or subscript.
+        support = min(float(p[(t-1)//3]) for t, (_, p) in zip(refined, parts))
+        readings = [{"text": latex(refined), "confidence": max(confidence, support)}]
+        if len(tokens) == 2 and tokens[1] == refined[1]:
+            readings.append({"text": latex(tokens), "confidence": confidence, "alternate": "base"})
+        elif (len(tokens) == 2 and tokens[0] == refined[0] and
+              (tokens[1]-1) % 3 == (refined[1]-1) % 3 == 1):
+            readings.append({"text": latex(tokens), "confidence": confidence})
+        return readings
     readings = [{"text": latex(tokens), "confidence": confidence}]
     for i in np.argsort(selected):
         if (tokens[i]-1) % 3 != 1:
@@ -118,6 +300,43 @@ def decode(glyphs, roles):
     return readings
 
 
+def scan_variants(image):
+    """Retry slight registration, width and ink weight changes on copies only."""
+    original = Image.fromarray(np.rint(image[0]*255).astype(np.uint8))
+    for scale, offset, weight in ((.85, 1, .30), (1.15, 0, 0), (1., 1, -.21), (.95, 1, 0)):
+        ink = original
+        if weight:
+            kernel = ImageFilter.MaxFilter(3) if weight > 0 else ImageFilter.MinFilter(3)
+            ink = Image.blend(ink, ink.filter(kernel), abs(weight))
+        if image[0, :, int((WIDTH-offset)/scale):].any():
+            continue
+        if scale != 1:
+            ink = ink.resize((round(WIDTH*scale), HEIGHT), Image.Resampling.BILINEAR)
+        canvas = Image.new("L", (WIDTH, HEIGHT))
+        canvas.paste(ink, (offset, 0))
+        yield np.asarray(canvas, dtype=np.float32)[None]/255
+
+
+def consensus(original, retries):
+    """Require corroboration before changing a reading. Keep the original context gate."""
+    if original["math"] < .8:
+        return original
+    totals = {}
+    choices = {}
+    for i, out in enumerate([original, *retries]):
+        if out["math"] < .8 or not out["readings"]:
+            continue
+        best = out["readings"][0]
+        text = best["text"]
+        totals[text] = totals.get(text, 0.) + best["confidence"]*(1 if i else 1.4)
+        choices.setdefault(text, []).append(out["readings"])
+    if totals:
+        winner = choices[max(totals, key=totals.get)]
+        if len(winner) >= 2:
+            return {"math": original["math"], "readings": winner[0]}
+    return original
+
+
 class Reader:
     def __init__(self, path):
         import onnxruntime as ort
@@ -125,14 +344,49 @@ class Reader:
         options.intra_op_num_threads = 2
         options.inter_op_num_threads = 1
         self.session = ort.InferenceSession(str(path), options, providers=["CPUExecutionProvider"])
-        schema = self.session.get_modelmeta().custom_metadata_map.get("schema")
-        if schema not in (SCHEMA, LEGACY_SCHEMA):
+        metadata = self.session.get_modelmeta().custom_metadata_map
+        schema = metadata.get("schema")
+        self.glyphs = metadata.get("glyph_schema") == GLYPH_SCHEMA
+        if (schema not in (SCHEMA, LEGACY_SCHEMA) or
+                ("glyph_schema" in metadata and (not self.glyphs or schema != SCHEMA))):
             raise ValueError("incompatible inline math model")
 
     def read(self, pixels):
-        glyphs, roles, context = self.session.run(["glyphs", "roles", "context"], {"image": np.stack(pixels)})
-        return [{"math": float(p), "readings": decode(g, r)}
-                for g, r, p in zip(glyphs, roles, probabilities(context)[:, 1], strict=True)]
+        results = self._pass(pixels)
+        if not self.glyphs:
+            return results
+        retries = []
+        indices = []
+        for i, (image, result) in enumerate(zip(pixels, results, strict=True)):
+            if result["math"] < .8:
+                continue
+            if result["readings"] and result["readings"][0]["confidence"] >= .94:
+                continue
+            for variant in scan_variants(image):
+                retries.append(variant)
+                indices.append(i)
+        groups = [[] for _ in results]
+        for start in range(0, len(retries), 32):
+            for i, out in zip(indices[start:start+32], self._pass(retries[start:start+32]), strict=True):
+                groups[i].append(out)
+        return [consensus(out, group) for out, group in zip(results, groups, strict=True)]
+
+    def _pass(self, pixels):
+        inputs = {"image": np.stack(pixels)}
+        names = ["glyphs", "roles", "context"]
+        if self.glyphs:
+            groups = [separate_glyphs(image) for image in pixels]
+            pieces = [ink for group in groups if len(group) >= 2 for _, ink in group]
+            inputs["detail_ink"] = np.stack(pieces or [np.zeros((24, 24), np.float32)])[:, None]
+            names.append("detail_symbols")
+        glyphs, roles, context, *extra = self.session.run(names, inputs)
+        if self.glyphs:
+            scores = iter(probabilities(extra[0]))
+            parts = [[(b, next(scores)) for b, _ in group] if len(group) >= 2 else [] for group in groups]
+        else:
+            parts = [()] * len(pixels)
+        return [{"math": float(p), "readings": decode(g, r, pieces, image)}
+                for g, r, p, pieces, image in zip(glyphs, roles, probabilities(context)[:, 1], parts, pixels, strict=True)]
 
 
 def main():

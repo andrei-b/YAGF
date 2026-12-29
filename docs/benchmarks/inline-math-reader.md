@@ -4,10 +4,10 @@ The reader is an optional CPU model for short, single-line expressions. The stan
 
 ## Run locally
 
-Build YAGF normally. The Python helper is embedded in the application. Set the model path when starting the program and keep inline script refinement enabled. The balanced reader uses `models/inline-book-balanced.onnx`. The original weights remain in `models/inline-book.onnx`. For the additional training experiment, choose `models/inline-book-retrained.onnx` (compact) or `models/inline-book-wide.onnx` (wide).
+Build YAGF normally. The Python helper is embedded in the application. Set the model path when starting the program and keep inline script refinement enabled. The hybrid model includes an independent glyph classifier and requires the updated Python helper. The earlier balanced reader uses `models/inline-book-balanced.onnx`. The original weights remain in `models/inline-book.onnx`. For the additional training experiment, choose `models/inline-book-retrained.onnx` (compact) or `models/inline-book-wide.onnx` (wide).
 
 ```sh
-YAGF_INLINE_MATH_MODEL="$PWD/models/inline-book-balanced.onnx" ./out/yagf2
+YAGF_INLINE_MATH_MODEL="$PWD/models/inline-book-hybrid.onnx" ./out/yagf2
 ```
 
 By default YAGF uses its local math OCR Python. To choose another environment with NumPy, Pillow and ONNX Runtime installed, set `YAGF_INLINE_MATH_PYTHON` to its Python executable. No GPU or PyTorch installation is needed for inference. Unset the model path to disable the reader. A missing model, helper failure or timeout leaves the existing OCR results in place.
@@ -15,7 +15,7 @@ By default YAGF uses its local math OCR Python. To choose another environment wi
 To inspect the raw predictions on individual crops, run the helper directly.
 
 ```sh
-python tools/inline_math.py models/inline-book-balanced.onnx crop1.png crop2.png
+python tools/inline_math.py models/inline-book-hybrid.onnx crop1.png crop2.png
 ```
 
 Each result includes a math probability and candidate LaTeX readings. A blank or excessively wide crop returns `null`. These scores are model estimates. They are not calibrated accuracy percentages.
@@ -152,3 +152,49 @@ The balanced model has 2,477,223 parameters and occupies 9,911,725 bytes. Epoch 
 Across the general benchmark, 35 readings improved and 25 regressed. Prose false positives rose from 14 to 15 out of 410. In the GTDB superscript subset the reader put 115 of 115 scripts in the correct position, up from 113. It got the exponent and position right on 99, up from 98. The repeated pᵏ remained difficult, dropping from 12 to 11 exact matches out of 22. In the subscript subset, correct base letters rose from 208 to 238, while correct position and index together fell from 221 to 212. The earlier retrained compact model remains ahead on GTDB superscript pairs at 99 of 115.
 
 On Knots the reader gained nine pairs and lost two. On scan 107 it identified the base Λ in all five Λⁿ and Λᵐ crops. Four matched exactly and one had an extra subscript after Λⁿ. On scan 108 it still read the exponent s as 8. Scan 103 stayed at 19 of 20, correcting π₁ but reading one E with a lowered γ as E with a lowered τ. These counts measure the reader before the book checks. A separate replay of the review pipeline on scans 79 and 99–113 produced 18 neural suggestions and left the source text unchanged.
+
+## Hybrid reader
+
+The hybrid model packages the sequence reader and a second CNN in a single 10.54 MB ONNX file. The second CNN sees individual ink components fitted into 24 × 24 pixels. A layout check uses relative height and vertical offset to distinguish bases and scripts. Aligned glyphs can also correct uncertain letters within an expression. The decimal check requires a visible dot near the baseline between two independently identified digits.
+
+On uncertain math crops the reader tries up to four additional variations of width, horizontal alignment and ink weight. A replacement needs agreement from at least two passes. The original crop controls the math probability. Earlier models still use a single pass. The original page and the book dictionary stay unchanged.
+
+### Training
+
+The sequence reader started from the balanced checkpoint. Six more epochs used 4,600 synthetic samples per epoch before balancing, with a 60% probability of sampling Computer Modern print, including smaller optical designs for scripts. Epoch two had the highest development score. The separate glyph classifier used 18 epochs of randomized training, including rendered glyphs, 500 IBEM training glyphs and 174 visually checked project crops from MacMahon (95) and Klein (79). The project crops and their local manifest stay private. The Knots scans were excluded from training.
+
+Use the datasets and fonts defined above. The glyph trainer also requires OpenCV and Liberation Serif. Supply a local manifest of reviewed single-glyph crops, or omit that manifest to train without the private examples. For multi-glyph images, each reference needs a pixel box in left, top, right, bottom order.
+
+```bash
+tex=/usr/share/texlive/texmf-dist/fonts/type1/public/amsfonts
+python tools/train_inline_math.py out/sequence.onnx --resume out/balanced.pt \
+  --wide --augment --best --seed 971 --threads 3 --samples 4600 --epochs 6 \
+  --batch 48 --learning-rate .00016 --tex "$tex" "${datasets[@]}" \
+  --font "$mathfont" --font /usr/share/texmf/fonts/opentype/public/lm/lmroman10-italic.otf \
+  --font DejaVuSerif.ttf --font DejaVuSerif-Italic.ttf --font "$mathfont"
+python tools/train_inline_glyphs.py out/hybrid.onnx --sequence out/sequence.onnx \
+  --tex "$tex" --manifest /path/to/IBEM/example-candidates.json --manifest /path/to/reviewed.json
+python tools/benchmark_inline_math.py models/inline-book-balanced.onnx \
+  models/inline-book-hybrid.onnx "${datasets[@]}" --additional-gtdb /path/to/gtdb-mixed-round2
+```
+
+The optional additional evaluation uses the registered test articles from `prepare_mixed_inline_verification.py` and the original GTDB archive. Its scores stay separate from the 476-crop regression set.
+
+### Hybrid evaluation
+
+An exact match requires the entire top reading, including script position and punctuation, with math probability of at least 0.8. The general benchmark counts each example once. Its original 356 successes equal 65 IBEM formulas, 200 GTDB subscript pairs and 91 GTDB superscript pairs. The separate Knots sample contains only simple pairs and does not enter that average.
+
+| Sample | Balanced | Hybrid |
+| --- | ---: | ---: |
+| IBEM | 65 / 97 | 82 / 97 |
+| GTDB subscripts | 200 / 264 | 239 / 264 |
+| GTDB superscripts | 91 / 115 | 108 / 115 |
+| Original general benchmark | 356 / 476 (74.8%) | 429 / 476 (90.1%) |
+| Knots subscripts | 112 / 126 | 118 / 126 |
+| Knots superscripts | 20 / 22 | 22 / 22 |
+| All Knots pairs | 132 / 148 (89.2%) | 140 / 148 (94.6%) |
+| Four additional GTDB articles | 300 / 654 (45.9%) | 421 / 654 (64.4%) |
+
+The hybrid reader fixed 76 original benchmark crops and regressed on three. Both models classified 15 of 410 prose samples as math. Median CPU time per crop on the original set rose from 1.07 ms to 3.35 ms. The hybrid reader gained ten Knots pairs and lost two. It read all sampled pairs on scans 103 and 107 correctly, but still read one partial derivative as a delta on scan 105.
+
+Observed errors on the original benchmark and Knots informed development. Those figures measure regression performance on familiar material. The four additional articles had no role in training or selecting the weights. The first run and the rerun after fixing a Knots derivative disagreement produced the same total. This check covers 630 subscript pairs and 24 superscript pairs. Many samples have clipped indices or extra ink from an adjacent script. Both models misclassified 61 of 744 additional prose crops. None of these isolated-crop figures measures the fraction of all formulas found on a page.
