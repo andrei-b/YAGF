@@ -10,7 +10,7 @@ For a low-confidence word containing parentheses, YAGF also reads the ink betwee
 
 ## Run locally
 
-The standard installation includes the paired ONNX model, the stem verifier, two whole-crop classifiers and the candidate ranker. It embeds the Python helper. The paired model combines a sequence reader, a glyph classifier and a joint base and script classifier. Keep inline script refinement enabled. When running from the build directory, set the path explicitly.
+The standard installation includes the paired ONNX model, the stem verifier, two whole-crop classifiers, the candidate ranker and the subscript classifier. It embeds the Python helper. The paired model combines a sequence reader, a glyph classifier and a joint base and script classifier. Keep inline script refinement enabled. When running from the build directory, set the path explicitly.
 
 ```sh
 YAGF_INLINE_MATH_MODEL="$PWD/models/inline-book-paired.onnx" ./out/yagf2
@@ -24,7 +24,7 @@ To inspect the raw predictions on individual crops, run the helper directly.
 python tools/inline_math.py models/inline-book-paired.onnx crop1.png crop2.png
 ```
 
-Each result includes a math probability and candidate LaTeX readings. A blank or excessively wide crop returns `null`. These scores are model estimates. They are not calibrated accuracy percentages.
+Each result includes a math probability and candidate LaTeX readings. A blank or excessively wide crop returns `null`. The current math cutoff is **0.90**. Historical comparisons below use the cutoff specified for each run. A reading's `confidence` is the original model score. An alternative may also have a `book_confidence` score that assumes an independent match for the changed glyph. Only use that score when a matching book reference is available.
 
 ## How the model works
 
@@ -438,3 +438,119 @@ This experiment holds the new reader fixed. It uses the two GTDB sets above and 
 | Artificially clipped | 760/1,033 | 873/1,033 | 881/1,033 |
 
 The extended search gained one original and eight clipped pairs over the previous search, with no losses in either comparison. This probe assumes the position of each pair is known. It does not apply the application's word ownership, protected region, dictionary or automatic editing checks.
+
+## Wider search, subscript classifier and individual book glyphs
+
+The ranker now considers up to 24 hypotheses for a single pair. It keeps the original prediction, collects alternatives from retries and interleaves changes to the base and to the mark. Each alternative retains the script position and at least one original glyph. YAGF still receives at most five readings. The second through fifth readings need book evidence before YAGF can use them. The 0.8 math threshold and automatic correction requirements are unchanged.
+
+The optional `inline-subscript.onnx` classifier runs locally on likely lowered marks. It uses the whole pair and a separate convolutional path for the lower-right 24 × 24 portion of the normalized 32 × 40 input. These are working copies of the scan. The model predicts only the index. It can help restore a touching subscript when the other readers agree, and it checks the isolated ink before changing an existing mark. New proposals stay below the automatic editing threshold. The classifier adds 5,822,823 bytes, bringing the installed six models to 27,570,829 bytes.
+
+The book lookup compares the base and the mark separately when a whole-pair match is unavailable. A base can appear with either script position. A mark needs the same position, similar relative height and displacement, and compatible font information. The match needs one reviewed reference or two distinct printed examples. The target pixels cannot serve as a reference. A partial match can support a suggestion only. For example, a subscript in `K_{i}` can support `H_{i}` while the reader checks the base on the current scan. Batch review can use a newly matched mark on a later page without another OCR call.
+
+### Training from scans
+
+The CPU run started from the 30-epoch general candidate checkpoint. Twelve epochs used 82,944 rendered pairs and 15,360 draws from 951 real training pairs. The real pool includes 298 visually labeled crops from 19 scanned pages in two local collections, plus training examples from GTDB and IBEM. Some crops contain the first index character of a longer run. The training label describes only the visible pair. Augmentations include clipping, thickening strokes and blurring the crop.
+
+```sh
+python tools/train_inline_subscripts.py models/inline-subscript.onnx \
+  --from-pairs models/inline-candidates.pt \
+  --tex /usr/share/texlive/texmf-dist/fonts/type1/public/amsfonts \
+  --manifest /path/to/reviewed-subscripts.json \
+  --manifest /path/to/IBEM/example-candidates.json \
+  --gtdb /path/to/gtdb-inline-scripts --additional-gtdb /path/to/gtdb-mixed-round2 \
+  --epochs 12 --threads 3 --seed 4287
+```
+
+For local scans, supply a JSON array with image paths relative to the manifest. Each labeled crop should show one base and one lowered glyph. Only reviewed training entries are eligible. Keep evaluation pages in a separate split. An example entry follows.
+
+```json
+[
+  {
+    "image": "pairs/001.png",
+    "split": "train",
+    "reviewed": true,
+    "references": [
+      {"role": "base", "text": "H"},
+      {"role": "sub", "text": "i"}
+    ]
+  }
+]
+```
+
+### Comparison with 581df1a
+
+| Sample | Earlier first choice | New first choice | Earlier top five | New top five |
+| --- | ---: | ---: | ---: | ---: |
+| Fixed general crops | 1,344 / 1,462 | 1,348 / 1,462 | 1,375 / 1,462 | 1,383 / 1,462 |
+| Development crops | 727 / 821 | 732 / 821 | 770 / 821 | 774 / 821 |
+| First local scan check, 11 pages | 68 / 74 | 73 / 74 | 73 / 74 | 74 / 74 |
+| Additional local scan check, 12 pages | 94 / 108 | 94 / 108 | 102 / 108 | 102 / 108 |
+| Knots marked pairs | 148 / 148 | 148 / 148 | 148 / 148 | 148 / 148 |
+
+These counts measure exact crop readings above the math threshold. Top five counts include low-confidence candidates that can fall below the application's review threshold. General accuracy increased from 91.93% to 92.20%. The four gains were subscript crops, from 1,079 to 1,083 of 1,176. Superscripts remained at 238 of 253. The false positive count stayed at 87 of 1,848 prose crops. The separate PDF check stayed at 174 of 188, with six false positives among 359 controls.
+
+Neither local check supplied training pairs to the new classifier. The first check informed the decision rules. Excluding four cropped prefixes of longer indices leaves 66 of 70 before and 69 of 70 after. All three gains in that subset were `a_{x}` previously read as `a_{\chi}`. The additional check used later scans from three of the same books. Its first readings were unchanged. It informed a fix to retain two competing base letters in the top five. These samples measure regression performance, and the gain on the first scan check may not transfer to unseen books.
+
+Replaying cached OCR and layout on Knots scans 79 and 99–125 preserved the page text and all 148 marked pairs on scans 99–108. Six equation retries on scans 108, 112, 114 and 119 still had no valid reading. The replay covers the selected pages only.
+
+## Confidence calibration and the 0.90 math cutoff
+
+YAGF, the training evaluator and the crop benchmarks require a math score of at least 0.90. A distorted retry scoring between 0.80 and 0.90 may corroborate the original text of an already accepted crop. It cannot introduce a different reading or turn a rejected crop into math.
+
+The original confidence can underestimate an alternative when another page independently confirms the glyph that differs. The reader now supplies a separate conditional score for single-glyph alternatives. It uses the two strongest visual votes for the changed glyph, the second strongest vote for the other glyph, agreement across retries and the original scores for the two readings. Both whole-pair classifiers must agree on the script position with at least 0.90 confidence. The conditional score leaves candidate order, original confidences and automatic-edit margins unchanged.
+
+For an alternative below the 0.55 review cutoff, the application requires both a conditional score of at least 0.55 and a unique book match for the disputed glyph or the full pair. A match on the unchanged glyph is insufficient. Batch review can retain a possible mark for later confirmation while preserving the original base. The conditional score alone cannot change page text.
+
+### Reproducing the calibration
+
+The logistic fit uses 1,619 alternatives from the IBEM and GTDB development splits, of which 40 were correct. It uses the ranker's simulated book hints, assigning 94% of the weight to the correct reading and distributing the remaining 6% uniformly among the returned candidates. This is a training assumption. The actual reliability of book references varies with scan quality. Run the following in the training environment to print the coefficients used in `tools/inline_math.py`.
+
+```sh
+python tools/calibrate_inline_math.py --model models/inline-book-paired.onnx \
+  --manifest /path/to/IBEM/example-candidates.json \
+  --gtdb /path/to/gtdb-inline-scripts --additional-gtdb /path/to/gtdb-mixed-round2
+```
+
+### Comparison with the wider search and subscript classifier
+
+| Measure | Before | After |
+| --- | ---: | ---: |
+| General exact first readings | 1,348 / 1,462 | 1,348 / 1,462 |
+| General exact readings in the first five | 1,383 / 1,462 | 1,383 / 1,462 |
+| Prose misclassified as math | 87 / 1,848 | 68 / 1,848 |
+| Correct alternatives meeting the review cutoff given matching references | 9 / 35 | 25 / 35 |
+| Later PDF exact first readings | 174 / 188 | 174 / 188 |
+| Later PDF prose misclassified as math | 6 / 359 | 4 / 359 |
+| Local scan checks, exact first readings | 167 / 182 | 167 / 182 |
+
+The benchmark's `review_coverage` reports potential coverage with a matching book reference. The 16 additional eligible answers are not automatic corrections. Under the same simulated hint distribution, mean squared probability error on 2,561 scored test alternatives fell from 0.249 to 0.151. This measures calibration under the simulation only.
+
+A separate check built a dictionary for each crop from labeled pairs on other pages of the same article or book. Comparing those matches against the saved alternatives from the first pass identified two additional correct candidates in 1,033 GTDB crops (`G_{R}` and `V_{C}`) and none in 182 local scan crops. Supplying the references before ranking kept first-choice counts unchanged in both versions. These checks do not measure how often a full OCR run will collect suitable references.
+
+The Knots replay retained all 148 marked pairs and identical extracted text across 28 pages. Six words qualified for later review, up from five. Six pre-existing equation retries on four pages still returned no valid reading.
+
+## Checking uncertain pairs against the original layout
+
+The comparison with UniMERNet and RapidLaTeXOCR exposed disagreements about small digits, Greek letters and the position of the final character in a short expression. The follow-up uses the existing local models. It adds no weights or external calls.
+
+If the ranker keeps an uncertain first choice, the reader can reconsider one glyph when measured placement agrees with both whole-crop classifiers. For a disputed index it also checks the separately segmented pair and, for subscripts, the specialist. A change to a capital base needs a matching retry and a plausible height ratio. A change from a small letter to a similarly shaped capital index needs two matching retries and relative height evidence. A book hint takes priority.
+
+The reader retries an uncertain relation between two digits only when the original ink shows three components and the final digit sits below the baseline. At least two distinct contrast views must agree on a scripted letter between the same digits. Binary crops that do not change under contrast adjustment supply no extra votes.
+
+These new first choices carry a `corroborated` flag. They can qualify as review suggestions at 0.55 confidence. The desktop limits their effective confidence to 0.74 and excludes them from automatic pair edits, including deferred edits during batch recognition. The candidate list retains the original reading. A standard formula suggestion containing an accent takes precedence over an undecorated reading of the same word.
+
+| Fixed check | Previous first choices | Updated first choices |
+| --- | ---: | ---: |
+| General crops | 1,348 / 1,462 | 1,352 / 1,462 |
+| General crops with subscripts | 1,083 / 1,176 | 1,086 / 1,176 |
+| General crops with superscripts | 238 / 253 | 239 / 253 |
+| Local scans, first 11 pages | 73 / 74 | 73 / 74 |
+| Local scans, additional 12 pages | 94 / 108 | 100 / 108 |
+| Knots marked pairs | 148 / 148 | 148 / 148 |
+| Later PDF crops | 174 / 188 | 174 / 188 |
+
+The first five candidates contained the reference for 1,384 general crops, up from 1,383. Prose false positives stayed at 68 / 1,848 on the general set and 4 / 359 on the later PDF pages. The development set stayed at 732 / 821. These counts use the exact first reading at the 0.90 math cutoff. The cross-engine comparison separately normalized accents and punctuation.
+
+The six changed local readings were two instances of `2ε₀`, two digits misread as z, and two uppercase Gamma symbols misread as r. The general set gained three capital indices and one exponent. These errors informed development, so the results measure regression behavior on known crops. They do not estimate formula detection accuracy on a new book.
+
+Replaying the cached inputs for Knots scans 79 and 99–125 preserved the extracted text on all 28 pages. Six earlier equation retries on scans 108, 112, 114 and 119 still returned no valid reading.

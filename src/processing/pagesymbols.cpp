@@ -998,22 +998,53 @@ bool confirmsMissingDot(const core::OcrPage &page, const OcrWord &word,
     return false;
 }
 
-QString bookPairCandidate(const QImage &gray, QRect box, const OcrWord &word, int page,
-                          const BookSubscripts &book)
-{
-    if (gray.isNull() || !gray.rect().contains(box) || box.isEmpty() || word.reviewed ||
-        (book.examples.isEmpty() && book.powers.isEmpty())) return {};
-    const auto parts=inkComponents(gray,box);
-    if (parts.size()<2 || parts.size()>4) return {};
+namespace {
+class ShapeMatches {
     struct Match {
         double error=100.;
         bool reviewed=false;
         QVector<QPair<int,QRect>> locations;
     };
     QMap<QString,Match> matches;
+public:
+    void add(const QString &label, double error, double limit, const Example &ref)
+    {
+        auto &m=matches[label];
+        m.error=std::min(m.error,error);
+        if (error>limit) return;
+        m.reviewed |= ref.reviewed;
+        if (m.locations.size()<2 && std::ranges::none_of(m.locations,[&](const auto &location) {
+            return location.first==ref.page && location.second.intersects(ref.printedBox);
+        })) m.locations.append({ref.page,ref.printedBox});
+    }
+
+    QString unique(double margin) const
+    {
+        QString best;
+        double first=100,second=100;
+        for (const auto &[label,m] : matches.asKeyValueRange()) {
+            if (m.error<first) { second=first; first=m.error; best=label; }
+            else second=std::min(second,m.error);
+        }
+        if (best.isEmpty() || first+margin>=second) return {};
+        const auto &winner=matches.constFind(best).value();
+        return winner.reviewed || winner.locations.size()>=2 ? best : QString{};
+    }
+};
+}
+
+QString bookPairCandidate(const QImage &gray, QRect box, const OcrWord &word, int page,
+                          const BookSubscripts &book, bool allowSingleGlyph)
+{
+    if (gray.isNull() || !gray.rect().contains(box) || box.isEmpty() || word.reviewed ||
+        (book.examples.isEmpty() && book.powers.isEmpty())) return {};
+    const auto parts=inkComponents(gray,box);
+    if (parts.size()<2 || parts.size()>4) return {};
+    ShapeMatches complete, bases, marks;
+    int roles=0;
     for (bool raised : {false,true}) {
         const auto &refs=raised ? book.powers : book.examples;
-        if (refs.isEmpty()) continue;
+        if (refs.isEmpty() && !allowSingleGlyph) continue;
         const auto pairs=raised ? raisedPairs(gray,box) : loweredPairs(gray,box,true);
         if (pairs.size()!=1) continue;
         const auto &pair=pairs.front();
@@ -1021,33 +1052,43 @@ QString bookPairCandidate(const QImage &gray, QRect box, const OcrWord &word, in
         if (std::ranges::any_of(parts,[&](QRect r) {
             return !target.printedBox.contains(r.center()) && r.height()>.25*box.height();
         })) continue;
+        ++roles;
+        const QChar role=raised ? '^' : '_';
+        const auto independent=[&](const Example &ref) {
+            return !ref.printedBox.isEmpty() && (ref.page!=page || !ref.printedBox.intersects(box));
+        };
+        if (allowSingleGlyph) {
+            // A printed base can occur with either role. Require the same
+            // typeface and scale, but do not compare the neighboring mark.
+            for (const auto *pool : {&book.examples,&book.powers}) {
+                for (const auto &ref : *pool) {
+                    if (!independent(ref) || !compatibleBody(target,ref)) continue;
+                    bases.add(QString(ref.base)+role+'?',difference(target.body,ref.body),24,ref);
+                }
+            }
+        }
         for (const auto &ref : refs) {
-            if (ref.printedBox.isEmpty() || (ref.page==page && ref.printedBox.intersects(box)) ||
-                !compatible(target,ref) || !indexSizeMatches(target,ref) ||
+            if (!independent(ref) || !indexSizeMatches(target,ref) ||
                 (pair.dotted && ref.index!='i' && ref.index!='j')) continue;
-            const double body=difference(target.body,ref.body);
+            const double shift=std::abs(target.shift-ref.shift);
+            if (shift>.16 || target.bold!=ref.bold || target.italic!=ref.italic ||
+                (!target.family.isEmpty() && !ref.family.isEmpty() && target.family!=ref.family)) continue;
             const double mark=difference(target.mark,ref.mark);
+            // Match e.g. H_i against K_i, even when the printed base widths
+            // differ. A single glyph needs closer agreement than a full pair.
+            if (allowSingleGlyph && shift<=.12 &&
+                std::abs(target.bodySize.height()-ref.bodySize.height())<=.18*ref.bodySize.height()+1)
+                marks.add(QString("?")+role+ref.index,mark+55*shift,23,ref);
+            if (!compatibleBody(target,ref)) continue;
+            const double body=difference(target.body,ref.body);
             if (body>43 || mark>48) continue;
-            const double error=.42*body+.58*mark+45*std::abs(target.shift-ref.shift);
-            const QString label=QString(ref.base)+(raised ? '^' : '_')+ref.index;
-            auto &m=matches[label];
-            m.error=std::min(m.error,error);
-            if (error>34) continue;
-            m.reviewed |= ref.reviewed;
-            if (m.locations.size()<2 && std::ranges::none_of(m.locations,[&](const auto &location) {
-                return location.first==ref.page && location.second.intersects(ref.printedBox);
-            })) m.locations.append({ref.page,ref.printedBox});
+            complete.add(QString(ref.base)+role+ref.index,.42*body+.58*mark+45*shift,34,ref);
         }
     }
-    QString best;
-    double first=100,second=100;
-    for (const auto &[label,m] : matches.asKeyValueRange()) {
-        if (m.error<first) { second=first; first=m.error; best=label; }
-        else second=std::min(second,m.error);
-    }
-    if (best.isEmpty() || first+7>=second) return {};
-    const auto &winner=matches[best];
-    return winner.reviewed || winner.locations.size()>=2 ? best : QString{};
+    const auto exact=complete.unique(7);
+    if (!exact.isEmpty() || !allowSingleGlyph || roles!=1) return exact;
+    const auto index=marks.unique(10);
+    return index.isEmpty() ? bases.unique(10) : index;
 }
 
 bool applyBookScript(OcrWord &word, const QString &latex, const QImage &gray, const BookSubscripts &book)
@@ -1232,12 +1273,17 @@ bool revisitInlinePairs(core::OcrPage &page, const QImage &image, const BookSubs
                 alt.sourceTokens!=QStringList{word.text} || page.specialistSpan(i).isEmpty()))) continue;
         auto candidate=word;
         candidate.alternative={};
-        if (!editable(candidate) || !candidate.scripts.isEmpty()) continue;
-        const auto hint=bookPairCandidate(gray,word.bounds,word,page.number,book);
+        if (!editable(candidate) || !candidate.scripts.isEmpty() || word.text.size()<2) continue;
+        const auto hint=bookPairCandidate(gray,word.bounds,word,page.number,book,true);
         if (hint.isEmpty()) continue;
+        const bool markOnly=hint.startsWith('?');
         for (const auto &choice : saved.choices) {
-            if (choice.label!=hint || !applyBookScript(candidate,choice.latex,gray,book)) continue;
-            if (choice.unambiguous) {
+            if (markOnly) {
+                if (choice.label.size()!=3 || choice.label.mid(1)!=hint.mid(1) ||
+                    choice.label.front()!=word.text.front() ||
+                    (word.text[1].isDigit() && word.text[1]!=hint.back())) continue;
+            } else if (choice.label!=hint || !applyBookScript(candidate,choice.latex,gray,book)) continue;
+            if (!markOnly && choice.unambiguous) {
                 candidate.readingEngine=inlineMathEngine;
                 page.words[i]=std::move(candidate);
             } else {

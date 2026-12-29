@@ -8,7 +8,7 @@ import re
 from statistics import median
 from time import perf_counter
 
-from inline_math import Reader, latex, ROLES
+from inline_math import MATH_THRESHOLD, REVIEW_THRESHOLD, Reader, latex, ROLES
 from train_inline_math import examples, gtdb_pairs
 
 
@@ -37,7 +37,7 @@ def outcomes(rows, outputs, *, top_k=1):
         raise ValueError("top_k must be positive")
     matches = []
     for (_, labels), output in zip(rows, outputs, strict=True):
-        math = output["math"] >= .8
+        math = output["math"] >= MATH_THRESHOLD
         if not labels:
             matches.append(not math)
         else:
@@ -47,13 +47,34 @@ def outcomes(rows, outputs, *, top_k=1):
     return matches
 
 
+def review_coverage(rows, outputs):
+    """Measure candidate availability only. The crops have no actual book hints."""
+    totals = {"correct_alternatives": 0, "above_cutoff": 0, "with_matching_book": 0}
+    for (_, labels), out in zip(rows, outputs, strict=True):
+        readings = out["readings"][:5]
+        if not labels or out["math"] < MATH_THRESHOLD or len(readings) < 2:
+            continue
+        expected = latex(labels)
+        if not expected or readings[0]["text"] == expected:
+            continue
+        for entry in readings[1:]:
+            if entry["text"] != expected:
+                continue
+            totals["correct_alternatives"] += 1
+            raw = entry["confidence"]
+            totals["above_cutoff"] += int(raw >= REVIEW_THRESHOLD)
+            totals["with_matching_book"] += int(max(raw, entry.get("book_confidence", 0.)) >= REVIEW_THRESHOLD)
+            break
+    return totals
+
+
 def pair_details(rows, outputs, indices):
     """Distinguish a wrong base from a wrong script on single-pair crops."""
     totals = {"count": len(indices), "position": 0, "position_and_index": 0, "base": 0}
     pair = re.compile(r"(\\[a-zA-Z]+|[a-zA-Z0-9])\s*([_^])\{([^{}]+)\}")
     for i in indices:
         out = outputs[i]
-        if out["math"] < .8 or not out["readings"]:
+        if out["math"] < MATH_THRESHOLD or not out["readings"]:
             continue
         actual = pair.fullmatch(out["readings"][0]["text"])
         expected = pair.fullmatch(latex(rows[i][1]))
@@ -90,6 +111,7 @@ def compare(models, ibem, gtdb, repeats):
             "model": path.name, "bytes": path.stat().st_size,
             "ms_per_crop": round(1000*median(times)/len(rows), 3),
             "formulas_top5": sum(coverage[i] for i in subsets["formulas"]),
+            "review_coverage": review_coverage(rows, outputs),
             "pair_details": {name: pair_details(rows, outputs, subsets[name])
                              for name in ("GTDB_sub", "GTDB_sup")},
             "scores": {name: paired([reference[i] for i in indices], [current[i] for i in indices])

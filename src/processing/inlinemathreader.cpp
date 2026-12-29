@@ -18,6 +18,8 @@
 
 namespace yagf::processing {
 namespace {
+constexpr double reviewThreshold = .55;
+
 struct Reading {
     QString text;
     int support = -1;
@@ -28,7 +30,40 @@ struct Reading {
 bool likelyMath(const QJsonObject &output)
 {
     const auto math = output["math"].toDouble();
-    return math >= .8 && math <= 1;
+    return math >= .90 && math <= 1;
+}
+
+QString pairLabel(const QString &latex)
+{
+    static const QRegularExpression pair(R"(^([a-zA-Z0-9]|\\[a-zA-Z]+)\s*([_^])\{([a-zA-Z0-9]|\\[a-zA-Z]+)\}$)");
+    const auto match=pair.match(latex);
+    if (!match.hasMatch()) return {};
+    const auto base=core::unicodeMath(match.captured(1));
+    const auto mark=core::unicodeMath(match.captured(3));
+    if (!base || base->size()!=1 || !base->front().isLetterOrNumber() ||
+        !mark || mark->size()!=1 || !mark->front().isLetterOrNumber()) return {};
+    return *base+match.captured(2)+*mark;
+}
+
+// The conditional score assumes an independent match for the *changed*
+// glyph. An unchanged base alone cannot support a new index or vice versa.
+QString requiredBookGlyph(const QJsonObject &first, const QJsonObject &choice, const QString &label)
+{
+    const double score=choice["book_confidence"].toDouble();
+    if (score<reviewThreshold || score>1 || label.size()!=3 ||
+        first["stem"].toBool() || choice["stem"].toBool()) return {};
+    const auto text=first["text"].toString();
+    const auto original=pairLabel(text);
+    if (original.isEmpty()) {
+        if (text!=label.left(1)) return {};
+    } else {
+        if (original[1]!=label[1] || original==label) return {};
+        if (original[0]!=label[0]) {
+            if (original[2]!=label[2]) return {};
+            return label.left(2)+'?';
+        }
+    }
+    return QString("?")+label.mid(1);
 }
 
 void rememberPair(const core::OcrWord &word, const QJsonObject &output, QVector<PendingInlinePair> &pending)
@@ -39,30 +74,31 @@ void rememberPair(const core::OcrWord &word, const QJsonObject &output, QVector<
         (word.text.size()==3 && !QStringLiteral(".,").contains(word.text[2])) ||
         (!word.alternative.text.isEmpty() && word.alternative.engine!=inlineMathEngine) ||
         !likelyMath(output) || output["math"].toDouble()<.98) return;
-    static const QRegularExpression pair(R"(^([a-zA-Z]|\\[a-zA-Z]+)\s*([_^])\{([a-zA-Z0-9]|\\[a-zA-Z]+)\}$)");
     PendingInlinePair saved{word.id,word.text,word.alternative.text,word.bounds,{}};
     const auto choices=output["readings"].toArray();
     for (int j=0; j<choices.size() && j<5; ++j) {
         const auto choice=choices[j].toObject();
         const auto latex=choice["text"].toString();
-        const auto confidence=choice["confidence"].toDouble();
-        if (confidence<.55 || confidence>1 || latex.size()>48 || choice["stem"].toBool()) continue;
-        const auto match=pair.match(latex);
-        if (!match.hasMatch()) continue;
-        const auto base=core::unicodeMath(match.captured(1));
-        const auto mark=core::unicodeMath(match.captured(3));
-        if (!base || *base!=word.text.left(1) || !mark || mark->size()!=1 || !mark->front().isLetterOrNumber()) continue;
-        const bool strong=j==0 && confidence>=.95 && std::ranges::none_of(choices,[&](const auto &other) {
+        const auto confidence=choice["confidence"].toDouble(-1);
+        if (confidence<0 || confidence>1 || latex.size()>48 || choice["stem"].toBool()) continue;
+        const auto label=pairLabel(latex);
+        if (label.isEmpty() || label.front()!=word.text.front()) continue;
+        // Deferred review checks the mark against the completed dictionary
+        // and keeps the native base. It cannot certify an alternate base.
+        if (confidence<reviewThreshold &&
+            (!j || !requiredBookGlyph(choices.first().toObject(),choice,label).startsWith('?'))) continue;
+        const bool strong=j==0 && !choice["corroborated"].toBool() && confidence>=.95 &&
+            std::ranges::none_of(choices,[&](const auto &other) {
             return other.toObject()["text"].toString()!=latex &&
                    other.toObject()["confidence"].toDouble()>confidence-.10;
         });
-        saved.choices.append({*base+match.captured(2)+*mark,latex,strong});
+        saved.choices.append({label,latex,strong});
     }
     if (!saved.choices.isEmpty()) pending.append(std::move(saved));
 }
 
 Reading selectReading(const QJsonObject &output, const QRect &box, const QImage &gray,
-                      const BookSubscripts *book, const core::OcrWord &anchor)
+                      const BookSubscripts *book, const core::OcrWord &anchor, const QString &hint={})
 {
     // The decoder emits only one level of scripts and a restricted alphabet.
     static const QRegularExpression notation(
@@ -72,14 +108,27 @@ Reading selectReading(const QJsonObject &output, const QRect &box, const QImage 
     static const QRegularExpression orphan(R"((?:^|[\(\[=,+./-])[_^])");
     const auto hypotheses = output["readings"].toArray();
     Reading best;
+    if (!likelyMath(output)) return best;
     for (int i=0; i<hypotheses.size() && i<5; ++i) {
         const auto result = hypotheses[i].toObject();
         const auto text = result["text"].toString();
-        const double confidence = result["confidence"].toDouble();
-        if (text.isEmpty() || text.size()>160 || confidence<.55 || confidence>1 ||
+        double confidence = result["confidence"].toDouble(-1);
+        if (text.isEmpty() || text.size()>160 || confidence<0 || confidence>1 ||
             text.contains("()") || text.contains("[]") ||
             !notation.match(text).hasMatch() || !text.contains(structure) || text.contains(orphan) ||
             text.count('(')!=text.count(')') || text.count('[')!=text.count(']')) continue;
+        bool confirmed=false;
+        if (i>0 && book && !hint.isEmpty()) {
+            const auto label=pairLabel(text);
+            const auto required=requiredBookGlyph(hypotheses.first().toObject(),result,label);
+            confirmed=!required.isEmpty() && (hint==label || hint==required);
+        }
+        if (confidence<reviewThreshold) {
+            if (!confirmed) continue;
+            // This evidence is strictly for review. Keep it below all
+            // thresholds for changing native text or formula structure.
+            confidence=std::min(.74,result["book_confidence"].toDouble());
+        }
         core::OcrWord word;
         word.page=anchor.page;
         word.fontFamily=anchor.fontFamily;
@@ -92,11 +141,20 @@ Reading selectReading(const QJsonObject &output, const QRect &box, const QImage 
         if (support<0) continue;
         // Each alternative needs evidence for the particular glyph it changes.
         // Never promote a new base merely because the index matches.
-        if (i>0 && result["alternate"].toString()=="base") {
+        if (confirmed) {
+            support=std::max(1,support);
+        } else if (i>0 && result["alternate"].toString()=="base") {
             if (!book || !matchesBookBase(word,gray,*book)) continue;
             ++support;
         }
-        if (support<=best.support || (i>0 && !support) || (!support && confidence<.75)) continue;
+        // Multiple views of one crop can justify a suggestion, but cannot
+        // stand in for independent book evidence or change formula structure.
+        const bool corroborated = result["corroborated"].toBool();
+        if (corroborated) {
+            if (i || output["math"].toDouble()<.97 || (!text.contains("_{") && !text.contains("^{"))) continue;
+            confidence=std::min(.74,confidence);
+        }
+        if (support<=best.support || (i>0 && !support) || (!support && !corroborated && confidence<.75)) continue;
         best={text,support,confidence,i==0 && output["math"].toDouble()>=.98 && confidence>=.95};
     }
     if (best.strong) {
@@ -362,7 +420,7 @@ std::expected<void,OcrError> suggestInlineMath(const QString &model, core::OcrPa
             const auto &word=page.words[crop.words.first()];
             for (int view : {i,originals[i]}) {
                 if (view<0 || views[view].rectCount()!=1) continue;
-                const auto hint=bookPairCandidate(gray,views[view].boundingRect(),word,page.number,*book);
+                const auto hint=bookPairCandidate(gray,views[view].boundingRect(),word,page.number,*book,true);
                 if (!hint.isEmpty()) hints.insert(QString::number(view),hint);
             }
         }
@@ -392,6 +450,16 @@ std::expected<void,OcrError> suggestInlineMath(const QString &model, core::OcrPa
         const auto &crop=crops[i];
         auto &anchor=page.words[crop.words.first()];
         if (anchor.reviewed || anchor.text!=anchor.originalText || !anchor.alternative.text.isEmpty()) continue;
+        // The inline alphabet cannot encode accents. Keep a decorated reading
+        // from the formula pass for review, even with a strong plain book match.
+        static const QRegularExpression accent(
+            R"(\\(?:hat|widehat|bar|overline|underline|vec|dot|ddot|tilde|widetilde)(?![a-zA-Z]))");
+        const auto &standard=crop.standardReading;
+        if (crop.words.size()==1 && !anchor.layoutBlock && standard.formula &&
+            standard.sourceTokens==QStringList{anchor.text} && standard.text.contains(accent)) {
+            anchor.alternative=standard;
+            continue;
+        }
         const auto output=outputs[i].toObject();
         if (crop.formulaIndex>=0) {
             // Only a single index can change. Keep the rest of the formula
@@ -443,13 +511,15 @@ std::expected<void,OcrError> suggestInlineMath(const QString &model, core::OcrPa
             }
         }
         if (!likelyMath(output) && originals[i]<0) continue;
-        auto best=likelyMath(output) ? selectReading(output,crop.shape.boundingRect(),gray,book,anchor) : Reading{};
+        auto best=selectReading(output,crop.shape.boundingRect(),gray,book,anchor,
+                                hints.value(QString::number(i)).toString());
         if (originals[i]>=0) {
             // Recovering a stroke cannot turn rejected prose into a formula.
             // Compare the two views against their own book evidence.
             const auto original=outputs[originals[i]].toObject();
             if (!likelyMath(original)) continue;
-            const auto before=selectReading(original,crop.originalBox,gray,book,anchor);
+            const auto before=selectReading(original,crop.originalBox,gray,book,anchor,
+                                            hints.value(QString::number(originals[i])).toString());
             if (before.text!=best.text || original["math"].toDouble()<.98) arg.prefix=-1;
             const bool agree=best.strong && before.strong && best.text==before.text;
             if (before.support>best.support ||

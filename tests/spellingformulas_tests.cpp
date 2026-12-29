@@ -626,6 +626,155 @@ private slots:
         QVERIFY(p.words[0].alternative.text.isEmpty());
     }
 
+    void bookCanMatchAnIndexUnderAnUnrelatedBase()
+    {
+        auto p=page({word("Hl",10)},"eng");
+        p.words[0].bounds={10,10,23,20};
+        auto gray=image(p).convertToFormat(QImage::Format_Grayscale8);
+        gray.fill(Qt::white);
+        QPainter ink(&gray);
+        ink.fillRect(10,10,15,16,Qt::black);
+        ink.fillRect(27,20,6,10,Qt::black);
+        ink.fillRect(64,10,8,16,Qt::black);
+        ink.fillRect(74,20,6,10,Qt::black);
+        ink.end();
+        processing::BookSubscripts book;
+        auto reference=page({word("\\(K_{1}\\)",64)});
+        reference.words[0].layoutBlock=true;
+        reference.words[0].bounds={64,10,16,20};
+        reference.number=2;
+        processing::refinePageSymbols(reference,gray,{},&book);
+        const auto hint=[&] {
+            return processing::bookPairCandidate(gray,p.words[0].bounds,p.words[0],p.number,book,true);
+        };
+        QCOMPARE(book.examples.size(),1);
+        book.examples.append(book.examples.first());
+        QVERIFY(hint().isEmpty());
+        reference.number=3;
+        processing::refinePageSymbols(reference,gray,{},&book);
+        QCOMPARE(hint(),"?_1");
+        QVERIFY(processing::bookPairCandidate(gray,p.words[0].bounds,p.words[0],p.number,book).isEmpty());
+        QVERIFY(!processing::applyBookScript(p.words[0],"H_{1}",gray,book));
+        QVector<processing::PendingInlinePair> pending{
+            {p.words[0].id,"Hl",{},p.words[0].bounds,{{"H_1","H_{1}",true}}}};
+        auto earlier=p;
+        QVERIFY(processing::revisitInlinePairs(earlier,gray,book,pending));
+        QCOMPARE(earlier.words[0].alternative.text,"H_{1}");
+        QCOMPARE(earlier.words[0].text,"Hl");
+        QVERIFY(earlier.words[0].scripts.isEmpty());
+        p.words[0].bold=true;
+        QVERIFY(hint().isEmpty());
+        p.words[0].bold=false;
+        auto other=book.examples.first();
+        other.index='7';
+        book.examples.append(other);
+        QVERIFY(hint().isEmpty());
+        book.examples.clear();
+        book.powers.append(other);
+        book.powers.first().reviewed=true;
+        QVERIFY(hint().isEmpty()); // A power cannot teach a lowered index.
+        auto body=p;
+        body.number=4;
+        body.words[0].layoutBlock=true;
+        body.words[0].text=body.words[0].originalText="\\(H_{2}\\)";
+        body.words[0].reviewed=true;
+        auto different=gray;
+        QPainter pen(&different);
+        pen.fillRect(28,21,5,8,Qt::white);
+        pen.end();
+        processing::refinePageSymbols(body,different,{},&book);
+        QCOMPARE(book.examples.size(),1);
+        QCOMPARE(hint(),"H_?");
+    }
+
+    void corroboratedScriptsAreReviewOnly()
+    {
+        const auto model=temporary.filePath("corroborated.json");
+        const auto restore=useInlineRunner(model);
+        auto raw=page({word("2e0",10),word("Iz",70),word("AB",130),word("KL",190)},"eng");
+        QVector<processing::InlineMathCrop> input;
+        for (const auto &w : raw.words) input.append({{int(input.size())},w.bounds});
+        write(model,R"([
+            {"math":0.97,"readings":[{"text":"2\\epsilon _{0}","confidence":0.58,"corroborated":true}]},
+            {"math":0.96,"readings":[{"text":"I_{2}","confidence":0.65,"corroborated":true}]},
+            {"math":0.99,"readings":[{"text":"A_{B}","confidence":0.54,"corroborated":true}]},
+            {"math":0.99,"readings":[{"text":"K_{L}","confidence":0.70}]}
+        ])");
+        auto result=raw;
+        QVERIFY(processing::suggestInlineMath(model,result,image(raw),input,nullptr,{}));
+        QCOMPARE(result.words[0].alternative.text,"2\\epsilon _{0}");
+        for (int i=0;i<raw.words.size();++i) {
+            QCOMPARE(result.words[i].text,raw.words[i].text);
+            QVERIFY(result.words[i].scripts.isEmpty());
+            if (i) QVERIFY(result.words[i].alternative.text.isEmpty());
+        }
+        raw.words[0].reviewed=true;
+        QVERIFY(processing::suggestInlineMath(model,raw,image(raw),input,nullptr,{}));
+        QVERIFY(raw.words[0].alternative.text.isEmpty());
+    }
+
+    void bookConfidenceRequiresTheDisputedGlyphAndCannotAutoEdit()
+    {
+        const auto model=temporary.filePath("book-confidence.json");
+        const auto restore=useInlineRunner(model);
+        auto raw=page({word("Hl",10)},"eng");
+        raw.words[0].bounds={10,10,23,20};
+        auto scan=image(raw);
+        scan.fill(Qt::white);
+        QPainter ink(&scan);
+        ink.fillRect(10,10,15,16,Qt::black);
+        ink.fillRect(27,20,6,10,Qt::black);
+        ink.fillRect(64,10,8,16,Qt::black);
+        ink.fillRect(74,20,6,10,Qt::black);
+        ink.end();
+        processing::BookSubscripts book;
+        auto ref=page({word("\\(K_{1}\\)",64)});
+        ref.number=2;
+        ref.words[0].layoutBlock=true;
+        ref.words[0].reviewed=true;
+        ref.words[0].bounds={64,10,16,20};
+        processing::refinePageSymbols(ref,scan,{},&book);
+        const QVector<processing::InlineMathCrop> input{{{0},raw.words[0].bounds}};
+        auto check=[&](double math, double score, const QString &first, const QString &alternative,
+                       const QString &expected, const processing::BookSubscripts *refs) {
+            const QString output=R"([{"math":%1,"readings":[{"text":"%2","confidence":0.83},
+                {"text":"%3","confidence":0.33,"book_confidence":%4}]}])";
+            write(model,output.arg(math).arg(first,alternative).arg(score).toUtf8());
+            auto p=raw;
+            QVERIFY(processing::suggestInlineMath(model,p,scan,input,refs,{}));
+            QCOMPARE(p.words[0].text,"Hl");
+            QVERIFY(p.words[0].scripts.isEmpty());
+            QCOMPARE(p.words[0].alternative.text,expected);
+        };
+        check(.899,.99,"H_{l}","H_{1}","",&book);
+        check(.90,.55,"H_{l}","H_{1}","H_{1}",&book);
+        check(.99,.54,"H_{l}","H_{1}","H_{l}",&book);
+        check(.99,.99,"H_{l}","H_{1}","H_{l}",nullptr);
+        check(.99,.99,"H_{l}","H_{7}","H_{l}",&book);
+        check(.99,.99,"H_{l}","H^{1}","H_{l}",&book);
+        check(.99,.99,"H_{1}","K_{1}","H_{1}",&book);
+        check(.99,.99,"H_{l}","K_{1}","H_{l}",&book);
+        // Even a matching reference must not turn a corroborated
+        // suggestion into an automatic edit, now or on a later page.
+        write(model,R"([{"math":0.99,"readings":[{"text":"H_{1}","confidence":0.99,"corroborated":true}]}])");
+        auto uncertain=raw;
+        QVector<processing::PendingInlinePair> deferred;
+        QVERIFY(processing::suggestInlineMath(model,uncertain,scan,input,&book,{},&deferred));
+        QVERIFY(!deferred.isEmpty());
+        QVERIFY(!deferred.first().choices.first().unambiguous);
+        QCOMPARE(uncertain.words[0].alternative.text,"H_{1}");
+        QVERIFY(uncertain.words[0].scripts.isEmpty());
+        check(.99,.99,"H_{l}","H_{1}","H_{1}",&book);
+        auto p=raw;
+        QVector<processing::PendingInlinePair> pending;
+        QVERIFY(processing::suggestInlineMath(model,p,scan,input,nullptr,{},&pending));
+        QCOMPARE(p.words[0].alternative.text,"H_{l}");
+        QVERIFY(processing::revisitInlinePairs(p,scan,book,pending));
+        QCOMPARE(p.words[0].alternative.text,"H_{1}");
+        QCOMPARE(p.words[0].text,"Hl");
+        QVERIFY(p.words[0].scripts.isEmpty());
+    }
+
     void frozenBookRechecksBothScriptRolesAndProtectsEdits()
     {
         const auto oldPython=qgetenv("YAGF_INLINE_MATH_PYTHON");
@@ -682,6 +831,17 @@ print('[{"math":0.99,"readings":[{"text":"H_{l}","confidence":0.82},{"text":"H_{
         QVERIFY(processing::bookPairCandidate(gray,p.words[1].bounds,p.words[1],3,book).isEmpty());
         auto withHints=raw;
         QVERIFY(processing::suggestInlineMath(runner,withHints,scan,input,&book,{}));
+        QCOMPARE(withHints.words[1].htmlText(),"S<sup>3</sup>");
+        auto decorated=raw;
+        auto accented=input;
+        accented[1].standardReading={"formula","{\\hat{S}}^{3}",{"S3"},true,{"from-formula"}};
+        QVector<processing::PendingInlinePair> after;
+        QVERIFY(processing::suggestInlineMath(runner,decorated,scan,accented,&book,{},&after));
+        processing::revisitInlinePairs(decorated,scan,book,after);
+        QCOMPARE(decorated.words[1].text,"S3");
+        QVERIFY(decorated.words[1].scripts.isEmpty());
+        QCOMPARE(decorated.words[1].alternative.text,"{\\hat{S}}^{3}");
+        QCOMPARE(decorated.words[1].alternative.historyIds,QStringList{"from-formula"});
         auto conflict=book;
         auto other=book.examples.first();
         other.index='7';

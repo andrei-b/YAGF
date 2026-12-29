@@ -39,7 +39,7 @@ class CandidateReader(nn.Module):
         return torch.split(self.predict(features), (len(GLYPHS), len(GLYPHS), 3), dim=1)
 
 
-def synthetic(rng, families, *, focus=False):
+def synthetic(rng, families, *, focus=False, subscript_only=False):
     """Print pairs at varying weights, sometimes cutting off strokes or adding a neighbor."""
     letters = string.ascii_letters
     digits = string.digits
@@ -72,7 +72,7 @@ def synthetic(rng, families, *, focus=False):
         h, w = a.shape
         scale = rng.uniform(.57, .81)
         b = cv2.resize(b, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
-        role = 1 if rng.random() < .61 else 2
+        role = 1 if subscript_only or rng.random() < .61 else 2
         v = round(top*scale + (rng.uniform(7, 16) if role == 1 else rng.uniform(-31, -19)))
         left = w + rng.randint(-7, 10)
         height = max(y+h, v+len(b))-min(y, v)

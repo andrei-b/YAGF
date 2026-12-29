@@ -15,7 +15,8 @@ import torch
 from torch import nn
 import torch.nn.functional as F
 
-from inline_math import COMMANDS, GLYPHS, LEGACY_GLYPHS, HEIGHT, WIDTH, SCHEMA, ROLES, Reader, prepare, token, latex
+from inline_math import (COMMANDS, GLYPHS, LEGACY_GLYPHS, HEIGHT, WIDTH, MATH_THRESHOLD,
+                         SCHEMA, ROLES, Reader, prepare, token, latex)
 
 
 class InlineMath(nn.Module):
@@ -381,7 +382,7 @@ def score(reader, data):
         batch = data[start:start+32]
         outputs = reader.read([x for x, _ in batch])
         for (_, labels), out in zip(batch, outputs, strict=True):
-            math = out["math"] >= .8
+            math = out["math"] >= MATH_THRESHOLD
             correct += math == bool(labels)
             if labels:
                 total += 1

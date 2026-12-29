@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -11,6 +12,12 @@ import numpy as np
 from PIL import Image, ImageOps, ImageFilter
 
 HEIGHT, WIDTH = 32, 128
+# Match likelyMath() in inlinemathreader.cpp. This applies to the crop,
+# independently of the confidence assigned to any individual reading.
+MATH_THRESHOLD = .90
+REVIEW_THRESHOLD = .55
+# Fitted by calibrate_inline_math.py on the GTDB and IBEM development sets.
+BOOK_WEIGHTS = (-2.575106, 0.873434, 2.568533, 2.174875, 0.804549, 1.122994, 0.316739)
 ROLES = ("base", "sub", "sup")
 COMMANDS = dict(zip("αβγδεθλμπρστφωΔΓΛΣΩ∂∈≤≥≠×∞",
                     "alpha beta gamma delta epsilon theta lambda mu pi rho sigma tau phi omega Delta Gamma Lambda Sigma Omega partial in leq geq neq times infty".split(), strict=True))
@@ -29,6 +36,8 @@ GLYPH_SCHEMA = "yagf-glyph-v1:" + GLYPHS
 PAIR_SCHEMA = "yagf-pair-v1:" + GLYPHS
 CANDIDATE_SCHEMA = "yagf-candidates-v1:" + GLYPHS + ":" + ",".join(ROLES)
 RANK_SCHEMA = "yagf-pair-rank-v1"
+SUBSCRIPT_SCHEMA = "yagf-subscript-v1:" + GLYPHS
+PAIR_BEAM = 24
 PAIR_TEXT = re.compile(r"([a-zA-Z0-9]|\\[a-zA-Z]+) ?([_^])\{([a-zA-Z0-9]|\\[a-zA-Z]+)\}")
 SYMBOLS = {latex_name: char for char, latex_name in COMMANDS.items()}
 
@@ -552,17 +561,82 @@ def scan_variants(image):
         yield np.asarray(canvas, dtype=np.float32)[None]/255
 
 
+def displaced_relation(image, result):
+    """Look for a lowered digit after an apparent relation, as in 2 ε₀."""
+    if result["math"] < .97 or not result["readings"]:
+        return None
+    first = result["readings"][0]
+    if first["confidence"] >= .75 or first.get("stem"):
+        return None
+    match = re.fullmatch(r"([0-9])\\(?:in|leq|geq) (?:_\{([0-9])\}|([0-9]))", first["text"])
+    if not match:
+        return None
+    # Faint bridges can connect all three symbols. Check the darker cores
+    # on the original crop before trying any changes to contrast.
+    for level in (85, 120, 150):
+        parts = separate_glyphs(image, level)
+        if len(parts) != 3:
+            continue
+        (x, y, w, h), (u, v, a, b), (left, top, _, height) = (box for box, _ in parts)
+        baseline = y+h
+        if (h >= 12 and x+w <= u and u+a <= left and
+                max(u-x-w, left-u-a) <= .35*h and abs(v+b-baseline) <= .15*h and
+                .4*h <= b <= h and .35*h <= height <= .85*h and
+                top+height >= baseline+.15*h and top+height/2 >= max(y+.75*h, v+b/2+.10*h)):
+            return match[1], match[2] or match[3]
+    return None
+
+
+def verify_relation(result, digits, retries):
+    """Require two matching readings preserving both digits and a single script."""
+    candidates = []
+    for retry in retries:
+        if retry["math"] < MATH_THRESHOLD or not retry["readings"]:
+            continue
+        first = retry["readings"][0]
+        text = first["text"]
+        if first.get("stem") or not text.startswith(digits[0]):
+            continue
+        pair = parse_pair(text[1:])
+        if pair and pair[0].isalpha() and pair[1:] == (digits[1], 1):
+            candidates.append(first)
+    if len(candidates) < 2 or len({c["text"] for c in candidates}) != 1:
+        return result
+    best = max(candidates, key=lambda c: c["confidence"])
+    if best["confidence"] < REVIEW_THRESHOLD:
+        return result
+    proposal = {"text": best["text"], "confidence": min(.90, best["confidence"]), "corroborated": True}
+    old = [r for r in result["readings"] if r["text"] != best["text"]]
+    return {**result, "readings": [proposal, *old[:4]]}
+
+
+def contrast_variants(image):
+    """Keep distinct contrast views only. Binary ink may not change at all."""
+    seen = {image.tobytes()}
+    for gain, center in ((3, .40), (3, .45), (4, .45), (4, .50)):
+        variant = np.clip(gain*(image-center)+.5, 0, 1)
+        key = variant.tobytes()
+        if key not in seen:
+            seen.add(key)
+            yield variant
+
+
 def consensus(original, retries):
     """Require corroboration before changing a reading. Keep the original context gate."""
-    if original["math"] < .8:
+    if original["math"] < MATH_THRESHOLD:
         return original
     totals = {}
     choices = {}
     for i, out in enumerate([original, *retries]):
-        if out["math"] < .8 or not out["readings"]:
+        # A distorted copy may corroborate the original text at a lower
+        # score. Only a view passing the full gate can propose different text.
+        if not out["readings"] or out["math"] < .80:
             continue
         best = out["readings"][0]
         text = best["text"]
+        if out["math"] < MATH_THRESHOLD and (
+                not original["readings"] or text != original["readings"][0]["text"]):
+            continue
         totals[text] = totals.get(text, 0.) + best["confidence"]*(1 if i else 1.4)
         choices.setdefault(text, []).append(out["readings"])
     if totals:
@@ -721,7 +795,7 @@ def recover_pair(result, votes, retries, evidence):
 def rank_pairs(result, votes, retries, evidence):
     """Combine the intact crop with independent sequence/segmentation readings."""
     readings = result["readings"]
-    if result["math"] < .8 or (readings and readings[0].get("stem")):
+    if result["math"] < MATH_THRESHOLD or (readings and readings[0].get("stem")):
         return result
     if not readings or len(readings[0]["text"]) == 1:
         return recover_pair(result, votes, retries, evidence)
@@ -767,7 +841,7 @@ def rank_pairs(result, votes, retries, evidence):
     proposal = body, index, role
     repeats = retained = 0
     for other in retries:
-        if other["math"] < .8 or not other["readings"]:
+        if other["math"] < MATH_THRESHOLD or not other["readings"]:
             continue
         reading = other["readings"][0]
         retained += reading["text"] == first["text"]
@@ -805,6 +879,40 @@ def rank_pairs(result, votes, retries, evidence):
     return {**result, "readings": ranked}
 
 
+def resolve_glyph_hint(result, hint, votes, focused, evidence, subscript):
+    """Supply the other letter from the current crop, never from another pair."""
+    if "?" not in hint:
+        return hint
+    if (len(hint) != 3 or hint[1] not in "_^" or hint.count("?") != 1 or
+            result["math"] < .98 or not result["readings"]):
+        return ""
+    first = result["readings"][0]
+    pair = parse_pair(first["text"])
+    role = 1 if hint[1] == "_" else 2
+    slot = int(hint[0] == "?")
+    glyph = hint[2*slot]
+    if (glyph not in GLYPHS or not operand(glyph) or first.get("stem") or
+            min(votes[2][role], focused[2][role]) < .90):
+        return ""
+    if pair:
+        if pair[2] != role or first["confidence"] >= .95:
+            return ""
+        other = pair[1-slot]
+    elif slot and len(first["text"]) == 1 and operand(first["text"]):
+        other = first["text"]
+    else:
+        return ""
+    local = [votes[slot], focused[slot]]
+    if role in evidence:
+        detail, joint, _ = evidence[role]
+        local.extend((detail[slot], joint[slot]))
+    if slot and role == 1 and subscript is not None:
+        local.append(subscript)
+    if max(d[GLYPHS.index(glyph)] for d in local) < .10:
+        return ""
+    return hint.replace("?", other)
+
+
 def hinted_pair(result, votes, focused, hint):
     """Recover a missing mark for review if the book and both visual models agree."""
     readings = result["readings"]
@@ -822,7 +930,19 @@ def hinted_pair(result, votes, focused, hint):
                                    *(r for r in readings if r["text"] != text)][:5]}
 
 
-def verify_placement(result, votes, retries, evidence, focused):
+def matching_retries(retries, pair):
+    for r in retries:
+        if r["math"] >= MATH_THRESHOLD and r["readings"]:
+            first = r["readings"][0]
+            if not first.get("stem") and parse_pair(first["text"]) == pair:
+                yield first
+
+
+def retry_count(retries, pair):
+    return sum(1 for _ in matching_retries(retries, pair))
+
+
+def verify_placement(result, votes, retries, evidence, focused, subscript=None):
     """Recheck a missing or displaced script against independent measurements."""
     readings = result["readings"]
     if not readings or readings[0].get("stem") or result["math"] < .98:
@@ -838,16 +958,34 @@ def verify_placement(result, votes, retries, evidence, focused):
     detail, joint, _ = evidence.get(role, (None, None, None))
     mark = int(focused[1].argmax())
     if not pair:
-        if detail is None or min(votes[0].max(), focused[0].max()) < .9:
-            return result
+        local = int(joint[1].argmax()) if joint is not None else None
+        if min(votes[0].max(), focused[0].max()) < .9:
+            # A neighboring stroke may confuse both whole-pair classifiers.
+            # Verify each glyph on its own before accepting a weaker base.
+            if role != 1 or subscript is None or local is None or base not in GLYPHS:
+                return result
+            k = GLYPHS.index(base)
+            if (min(votes[0][k], focused[0][k]) < .55 or min(detail[0][k], joint[0][k]) < .90 or
+                    joint[1][local] < .98 or detail[1][local] < .80 or subscript[local] < .20):
+                return result
+        agreed = (role == 1 and subscript is not None and
+                  min(subscript[mark], votes[1][mark], focused[1][mark]) >= .9 and
+                  (joint is None or joint[1].max() < .90 or local == mark))
         if any(GLYPHS[model[0].argmax()] != base for model in (votes, focused)):
-            return result
-        local = int(joint[1].argmax())
-        if joint[1][local] >= .98 and detail[1][local] >= .8:
-            mark = local
-        elif (votes[1][mark] < .65 or focused[1][mark] < .75 or
-              (joint[1].max() > .75 and mark != local)):
-            return result
+            # A clipped pair can be ambiguous in case. Keep the sequence
+            # reader's base only if two retries and its isolated ink agree.
+            if (not agreed or joint is None or joint[0][GLYPHS.index(base)] < .25 or
+                    any(GLYPHS[m[0].argmax()].lower() != base.lower() for m in (votes, focused)) or
+                    retry_count(retries, (base, GLYPHS[mark], role)) < 2):
+                return result
+        if not agreed:
+            if local is None:
+                return result
+            if joint[1][local] >= .98 and detail[1][local] >= .8:
+                mark = local
+            elif (votes[1][mark] < .65 or focused[1][mark] < .75 or
+                  (joint[1].max() > .75 and mark != local)):
+                return result
     else:
         # A role disagreement needs two matching retries. Keep the same
         # base, and require measured ink for a simultaneous change of mark.
@@ -856,9 +994,7 @@ def verify_placement(result, votes, retries, evidence, focused):
         if GLYPHS[mark] != pair[1] and (detail is None or
                 min(detail[1][mark], joint[1][mark], votes[1][mark], focused[1][mark]) < .90):
             return result
-        if sum(bool(r["math"] >= .9 and r["readings"] and not r["readings"][0].get("stem") and
-                    parse_pair(r["readings"][0]["text"]) == (base, GLYPHS[mark], role))
-               for r in retries) < 2:
+        if retry_count(retries, (base, GLYPHS[mark], role)) < 2:
             return result
     if not operand(GLYPHS[mark]):
         return result
@@ -867,17 +1003,77 @@ def verify_placement(result, votes, retries, evidence, focused):
                                    *(r for r in readings if r["text"] != proposal)][:5]}
 
 
-def candidate_features(result, votes, retries, evidence, focused, hint=""):
+def missing_alternatives(result, votes, focused, evidence, subscript):
+    """Keep the original base first. Offer measured marks for book review."""
+    readings = result["readings"]
+    if (subscript is None or not readings or readings[0].get("stem") or
+            result["math"] < .98 or 1 not in evidence or min(votes[2][1], focused[2][1]) < .98):
+        return result
+    base = readings[0]["text"]
+    if (len(base) != 1 or base not in GLYPHS or not operand(base) or
+            min(votes[0][GLYPHS.index(base)], focused[0][GLYPHS.index(base)]) < .55):
+        return result
+    detail, joint, _ = evidence[1]
+    marks = np.stack((votes[1], focused[1], subscript, detail[1], joint[1]))
+    # Use the second strongest vote. A lone confident guess cannot seed
+    # a later book correction, even if it is the specialist's top choice.
+    scores = np.partition(marks, -2, axis=0)[-2]
+    options = readings[:5]
+    for k in np.argsort(-scores, kind="stable"):
+        if scores[k] < .12 or len(options) >= 5:
+            break
+        if not operand(GLYPHS[k]) or max(subscript[k], votes[1][k], focused[1][k]) < .10:
+            continue
+        text = latex([token(base), token(GLYPHS[k], "sub")])
+        if all(r["text"] != text for r in options):
+            options.append({"text": text, "confidence": min(.84, float(scores[k]))})
+    return {**result, "readings": options}
+
+
+def widen_pairs(labels, pair, variants, distributions):
+    """Keep 24 possibilities internally. Vary only the base or the mark."""
+    body, mark, role = pair
+    for candidate in variants:
+        if len(labels) >= PAIR_BEAM:
+            return
+        if (candidate and candidate[2] == role and
+                (candidate[0] == body or candidate[1] == mark)):
+            labels.setdefault(candidate, .20)
+    # Interleave changes to both slots so that a less certain base cannot
+    # crowd out every alternate mark. Use the best evidence from any view.
+    by_slot = []
+    for slot, sources in enumerate(distributions):
+        support = np.maximum.reduce(sources)
+        choices = []
+        for i in np.argsort(-support, kind="stable"):
+            if support[i] <= 0:
+                break
+            char = GLYPHS[i]
+            if char != pair[slot] and operand(char):
+                choices.append(((body, char, role) if slot else (char, mark, role), min(.25, float(support[i]))))
+            if len(choices) >= PAIR_BEAM:
+                break
+        by_slot.append(choices)
+    for rank in range(max(map(len, by_slot))):
+        for choices in reversed(by_slot):
+            if len(labels) >= PAIR_BEAM:
+                return
+            if rank < len(choices):
+                key, confidence = choices[rank]
+                labels.setdefault(key, confidence)
+
+
+def candidate_features(result, votes, retries, evidence, focused, hint="", subscript=None):
     """Score only single pairs. Never replace both glyphs or switch script roles."""
     readings = result["readings"]
-    if (result["math"] < .8 or not readings or readings[0].get("stem") or
+    if (result["math"] < MATH_THRESHOLD or not readings or readings[0].get("stem") or
             not (pair := parse_pair(readings[0]["text"]))):
         return []
     body, mark, role = pair
     labels = {}
     for row in readings:
         choice = parse_pair(row["text"])
-        if choice and choice[2] == role:
+        if choice and choice[2] == role and (choice[0] == body or choice[1] == mark):
             labels.setdefault(choice, row["confidence"])
     details = evidence.get(role)
     if details:
@@ -894,7 +1090,11 @@ def candidate_features(result, votes, retries, evidence, focused, hint=""):
             if probabilities_[k] >= .28 and operand(GLYPHS[k]):
                 labels.setdefault((body if i else GLYPHS[k], GLYPHS[k] if i else mark, role), .25)
     variants = [parse_pair(r["readings"][0]["text"]) for r in retries
-                if r["math"] >= .8 and r["readings"] and not r["readings"][0].get("stem")]
+                if r["math"] >= MATH_THRESHOLD and r["readings"] and not r["readings"][0].get("stem")]
+    sources = [[votes[i], focused[i], joint[i], local[i]] for i in range(2)]
+    if role == 1 and subscript is not None:
+        sources[1].append(subscript)
+    widen_pairs(labels, pair, variants, sources)
     rows = []
     for choice, confidence in labels.items():
         a, b, _ = choice
@@ -932,8 +1132,7 @@ def promotion_threshold(pair, choice, votes, retries, evidence, focused, hint, c
         visual = max(detail[change][index], joint[change][index]) >= .75
     old, new = pair[change], (a, b)[change]
     whole = min(votes[change][index], focused[change][index])
-    repeats = any(r["math"] >= .8 and r["readings"] and not r["readings"][0].get("stem") and
-                  parse_pair(r["readings"][0]["text"]) == choice for r in retries)
+    repeats = retry_count(retries, choice)
     # Case alone is particularly ambiguous on a small subscript. A digit
     # must not turn into a similarly shaped letter on a single model vote.
     if old.isdigit() and new.isalpha() and not repeats:
@@ -941,6 +1140,10 @@ def promotion_threshold(pair, choice, votes, retries, evidence, focused, hint, c
     if not change and old.isalpha() != new.isalpha():
         return np.inf
     if role in evidence:
+        if (not change and old.lower() == new.lower() and not repeats and
+                retry_count(retries, pair) >= 3 and
+                joint[0][index] < .85):
+            return np.inf
         if change and old.lower() == new.lower() and not repeats and whole < .98:
             return np.inf
         # A clipped tail on a Greek letter can look like a Latin capital
@@ -954,30 +1157,138 @@ def promotion_threshold(pair, choice, votes, retries, evidence, focused, hint, c
     return .93 if visual else np.inf
 
 
-def choose_candidate(result, rows, scores, votes, retries, evidence, focused, hint):
+def subscript_scores(pair, rows, scores, subscript, votes, focused, evidence):
+    """Combine the index-only reader with the full pair and the isolated mark."""
+    if (subscript is None or pair[2] != 1 or min(votes[2][1], focused[2][1]) < .95):
+        return scores, None
+    mark = int(subscript.argmax())
+    old = GLYPHS.index(pair[1])
+    if (mark == old or subscript[mark] < .65 or subscript[old] > .1 or
+            min(votes[1][mark], focused[1][mark]) < .35):
+        return scores, None
+    # Full-pair classifiers can share the same case error on tiny letters.
+    # Let the normal height and retry checks decide these.
+    if pair[1].lower() == GLYPHS[mark].lower():
+        return scores, None
+    if 1 in evidence:
+        detail, joint, _ = evidence[1]
+        # An isolated shape can be ambiguous across alphabets (e.g. x and
+        # chi). Require all context views and a credible joint runner-up.
+        if (max(detail[1][old], joint[1][old]) >= .50 and
+                (joint[1][mark] < .30 or joint[1][old] >= .70 or
+                 min(votes[1][mark], focused[1][mark]) < .55 or
+                 max(votes[1][old], focused[1][old]) > .05)):
+            return scores, None
+    elif min(votes[1][mark], focused[1][mark]) < .50:
+        return scores, None
+    if pair[1].isdigit() and GLYPHS[mark].isalpha() and (
+            1 not in evidence or joint[1][mark] < .65 or joint[1][old] > .1):
+        return scores, None
+    for j, ((base, index, _), _) in enumerate(rows):
+        if base == pair[0] and index == GLYPHS[mark]:
+            if scores[j] < .40:
+                break
+            boosted = scores.copy()
+            boosted[j] = max(scores[j], .20*scores[j] + .80*subscript[mark])
+            return boosted, j
+    return scores, None
+
+
+def corroborated_pair(pair, votes, retries, evidence, focused, subscript):
+    """Resolve a split vote only with measured placement and an independent reading."""
+    body, mark, role = pair
+    if role not in evidence or min(votes[2][role], focused[2][role]) < .95:
+        return None
+    detail, joint, layout = evidence[role]
+    base, index = GLYPHS.index(body), GLYPHS.index(mark)
+    a, b = (int(p.argmax()) for p in joint)
+    new_body, new_mark = GLYPHS[a], GLYPHS[b]
+    # The two whole-crop models are related. Require the separate glyph-pair
+    # model to agree with both, and the specialist for a lowered mark.
+    readers = [votes[1], focused[1]]
+    if role == 1:
+        if subscript is None:
+            return None
+        readers.append(subscript)
+    if (mark.isalpha() and new_mark.isalnum() and new_mark.lower() != mark.lower() and
+            joint[1][b] >= .70 and detail[1][index] < .85 and joint[0][base] >= .30 and
+            all(p.argmax() == b and p[b] >= .25 for p in readers)):
+        return (body, new_mark, role), float(joint[1][b])
+
+    # A cap-height index provides a scale reference for a disputed base
+    # (e.g. r versus Gamma). Require the same pair on a second view.
+    if (body.islower() and new_body.isupper() and new_body.lower() != body.lower() and
+            (mark.isdigit() or mark.isupper()) and .45 <= layout[2] <= .78 and
+            joint[0][a] >= .60 and joint[1][index] >= .95 and
+            min(votes[1][index], focused[1][index]) >= .85 and
+            max(votes[0][base], focused[0][base]) < .85 and
+            retry_count(retries, (new_body, mark, role))):
+        return (new_body, mark, role), float(joint[0][a])
+
+    # Normalizing an isolated glyph loses the distinction between c and C.
+    # Only use relative height for shapes which differ mainly in size.
+    if (body.isupper() and mark in "cosuvwxz" and new_mark == mark and
+            script_case(body, mark, layout[2]) == mark.upper()):
+        choice = body, mark.upper(), role
+        matching = list(matching_retries(retries, choice))
+        if len(matching) >= 2:
+            return choice, max(r["confidence"] for r in matching)
+    return None
+
+
+def choose_candidate(result, rows, scores, votes, retries, evidence, focused, hint, subscript=None):
     """Keep the original on disagreement. Cap new proposals below auto-edit confidence."""
     if len(rows) < 2:
         return result
+    scores, supported = subscript_scores(rows[0][0], rows, scores, subscript, votes, focused, evidence)
     order = np.argsort(-scores, kind="stable")
     winner = order[0]
+    confidence = result["readings"][0]["confidence"]
+    threshold = promotion_threshold(rows[0][0], rows[winner][0], votes, retries, evidence,
+                                    focused, hint, confidence)
+    if winner == supported and not hint:
+        if confidence < .80:
+            threshold = .70
+        elif (confidence < .95 and 1 in evidence and
+              rows[winner][0][1].isascii() != rows[0][0][1].isascii()):
+            _, joint, _ = evidence[1]
+            mark = GLYPHS.index(rows[winner][0][1])
+            if joint[1][mark] >= .30 and scores[0] < .20:
+                threshold = .75
     promote = (winner != 0 and result["math"] >= .98 and scores[winner]-scores[order[1]] >= .30 and
-               scores[winner] >= promotion_threshold(rows[0][0], rows[winner][0], votes, retries, evidence,
-                                                     focused, hint, result["readings"][0]["confidence"]))
+               scores[winner] >= threshold)
+    corroborated = None
     if not promote:
         winner = 0
+        if not hint and result["math"] >= .98 and confidence < .90:
+            proposal = corroborated_pair(rows[0][0], votes, retries, evidence, focused, subscript)
+            if proposal and proposal[1] >= REVIEW_THRESHOLD:
+                winner = next((k for k, (p, _) in enumerate(rows) if p == proposal[0]), 0)
+                if winner:
+                    corroborated = min(.90, proposal[1])
     selected = rows[winner][0]
     existing = {r["text"]: r for r in result["readings"]}
     ranked = []
-    for k in dict.fromkeys([winner, 0, *order]):
+    # A speculative tail may fill empty slots but should not displace
+    # existing alternatives with independent evidence.
+    prior = {}
+    for r in existing.values():
+        pair = parse_pair(r["text"])
+        if pair and (pair[0].isalpha() == selected[0].isalpha() or r["confidence"] >= REVIEW_THRESHOLD):
+            prior[pair] = r["confidence"]
+    alternatives = sorted(order, key=lambda k: max(scores[k], .60*prior.get(rows[k][0], 0)), reverse=True)
+    for k in dict.fromkeys([winner, 0, *alternatives]):
         a, b, role = rows[k][0]
         if a != selected[0] and b != selected[1]:
             continue
         text = latex([token(a), token(b, ROLES[role])])
         entry = dict(existing.get(text, {}))
-        if k == winner and promote:
+        if k == winner and corroborated is not None:
+            entry = {"text": text, "confidence": corroborated, "corroborated": True}
+        elif k == winner and promote:
             entry = {"text": text, "confidence": min(.92, float(scores[k]))}
         elif not entry:
-            if scores[k] < .02 and hint != a+"_^"[role-1]+b:
+            if scores[k] < .01 and hint != a+"_^"[role-1]+b:
                 continue
             entry = {"text": text, "confidence": min(.84, float(scores[k]))}
         if a != selected[0]:
@@ -988,6 +1299,47 @@ def choose_candidate(result, rows, scores, votes, retries, evidence, focused, hi
         if len(ranked) == 5:
             break
     return {**result, "readings": ranked}
+
+
+def book_features(result, entry, votes, retries, evidence, focused, subscript):
+    """Measure an alternative for review if the book confirms its changed glyph."""
+    first = result["readings"][0]
+    pair = parse_pair(entry["text"])
+    if (result["math"] < MATH_THRESHOLD or not pair or first.get("stem") or entry.get("stem")):
+        return None
+    role = pair[2]
+    if min(votes[2][role], focused[2][role]) < .90:
+        return None
+    original = parse_pair(first["text"])
+    if original:
+        if original[2] != role or sum(a != b for a, b in zip(original, pair)) != 1:
+            return None
+        changed = int(original[0] == pair[0])
+    elif first["text"] == pair[0]:
+        changed = 1
+    else:
+        return None
+
+    def support(slot):
+        k = GLYPHS.index(pair[slot])
+        values = [votes[slot][k], focused[slot][k]]
+        if role in evidence:
+            detail, joint, _ = evidence[role]
+            values.extend((detail[slot][k], joint[slot][k]))
+        if slot and role == 1 and subscript is not None:
+            values.append(subscript[k])
+        return sorted(values, reverse=True)
+
+    best, second = support(changed)[:2]
+    return (1., entry["confidence"], best, second, support(1-changed)[1],
+            1.-first["confidence"], bool(retry_count(retries, pair)))
+
+
+def book_confidence(features):
+    # Conditional on an independent book match. Never overwrite the raw
+    # score, change the ordering or use this value for automatic editing.
+    logit = sum(float(x)*w for x, w in zip(features, BOOK_WEIGHTS, strict=True))
+    return 1. / (1. + math.exp(-logit))
 
 
 class Reader:
@@ -1018,7 +1370,7 @@ class Reader:
                 raise ValueError("incompatible inline candidate classifier")
         ranker = Path(path).with_name("inline-ranker.onnx")
         focus = Path(path).with_name("inline-focus.onnx")
-        self.ranker = self.focus = None
+        self.ranker = self.focus = self.subscript = None
         if self.candidates and focus.is_file() and (ranker.is_file() or training_ranker):
             self.focus = ort.InferenceSession(str(focus), options, providers=["CPUExecutionProvider"])
             if self.focus.get_modelmeta().custom_metadata_map.get("candidate_schema") != CANDIDATE_SCHEMA:
@@ -1027,6 +1379,11 @@ class Reader:
             self.ranker = ort.InferenceSession(str(ranker), options, providers=["CPUExecutionProvider"])
             if self.ranker.get_modelmeta().custom_metadata_map.get("rank_schema") != RANK_SCHEMA:
                 raise ValueError("incompatible inline candidate ranker")
+        subscript = Path(path).with_name("inline-subscript.onnx")
+        if self.ranker and subscript.is_file():
+            self.subscript = ort.InferenceSession(str(subscript), options, providers=["CPUExecutionProvider"])
+            if self.subscript.get_modelmeta().custom_metadata_map.get("subscript_schema") != SUBSCRIPT_SCHEMA:
+                raise ValueError("incompatible inline subscript classifier")
 
     def read(self, pixels, hints=None):
         evidence = []
@@ -1036,7 +1393,7 @@ class Reader:
         retries = []
         indices = []
         for i, (image, result) in enumerate(zip(pixels, results, strict=True)):
-            if result["math"] < .8:
+            if result["math"] < MATH_THRESHOLD:
                 continue
             if result["readings"] and result["readings"][0]["confidence"] >= .94:
                 continue
@@ -1058,12 +1415,20 @@ class Reader:
             self._verify_touching(pixels, results, chosen)
             if self.candidates is not None:
                 self._candidates(pixels, chosen, groups, evidence, hints)
+                for i, result in enumerate(chosen):
+                    if hints and hints[i]:
+                        continue
+                    digits = displaced_relation(pixels[i], result)
+                    if digits:
+                        variants = list(contrast_variants(pixels[i]))
+                        if len(variants) >= 2:
+                            chosen[i] = verify_relation(result, digits, self._pass(variants))
         return chosen
 
     def _candidates(self, pixels, chosen, groups, evidence, hints):
         rows, clipped = [], []
         for i, (image, result) in enumerate(zip(pixels, chosen, strict=True)):
-            if result["math"] < .8:
+            if result["math"] < MATH_THRESHOLD:
                 continue
             first = result["readings"][0] if result["readings"] else {"text": ""}
             if first.get("stem"):
@@ -1093,28 +1458,45 @@ class Reader:
         inputs = {"image": np.stack(ink), "width": np.asarray(widths, np.float32)[:, None]}
         predictions = self.candidates.run(["base", "index", "role"], inputs)
         focused = list(map(probabilities, self.focus.run(["base", "index", "role"], inputs))) if self.focus else None
+        subscripts = {}
+        if self.subscript is not None:
+            # Only score likely lowered marks. Never vote on a superscript.
+            lower = np.flatnonzero(predictions[2].argmax(axis=1) == 1)
+            if len(lower):
+                batch = {key: value[lower] for key, value in inputs.items()}
+                scores = probabilities(self.subscript.run(["subscript"], batch)[0])
+                subscripts = dict(zip(lower, scores, strict=True))
         cases = []
         for j, (i, *votes) in enumerate(zip(indices, *map(probabilities, predictions), strict=True)):
             chosen[i] = rank_pairs(chosen[i], votes, groups[i], evidence[i])
             if focused is not None:
-                cases.append((i, votes, groups[i], evidence[i], [d[j] for d in focused]))
+                cases.append((i, votes, groups[i], evidence[i], [d[j] for d in focused], subscripts.get(j)))
         self._rank(chosen, cases, hints)
+        if self.ranker is not None:
+            for i, *context in cases:
+                for entry in chosen[i]["readings"][1:]:
+                    features = book_features(chosen[i], entry, *context)
+                    if features is not None:
+                        entry["book_confidence"] = book_confidence(features)
 
     def _rank(self, chosen, cases, hints):
         if self.ranker is None:
             return
         groups, inputs = [], []
-        for i, votes, retries, evidence, focused in cases:
-            hint = hints[i] if hints else ""
+        for i, votes, retries, evidence, focused, subscript in cases:
+            hint = resolve_glyph_hint(chosen[i], hints[i], votes, focused, evidence, subscript) if hints else ""
             complete = hinted_pair(chosen[i], votes, focused, hint)
             if complete is chosen[i]:
-                complete = verify_placement(chosen[i], votes, retries, evidence, focused)
+                complete = verify_placement(chosen[i], votes, retries, evidence, focused, subscript)
             if complete is not chosen[i]:
                 chosen[i] = complete
                 continue
-            rows = candidate_features(chosen[i], votes, retries, evidence, focused, hint)
+            if chosen[i]["readings"] and len(chosen[i]["readings"][0]["text"]) == 1:
+                chosen[i] = missing_alternatives(chosen[i], votes, focused, evidence, subscript)
+                continue
+            rows = candidate_features(chosen[i], votes, retries, evidence, focused, hint, subscript)
             if len(rows) > 1:
-                groups.append((i, rows, len(inputs), (votes, retries, evidence, focused, hint)))
+                groups.append((i, rows, len(inputs), (votes, retries, evidence, focused, hint, subscript)))
                 inputs.extend(features for _, features in rows)
         if not inputs:
             return

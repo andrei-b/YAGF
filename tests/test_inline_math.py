@@ -293,14 +293,19 @@ class DecoderTests(unittest.TestCase):
         self.assertEqual(reader.latex(corrected), "x^{2}+t")
 
     def test_variants_need_agreement_and_preserve_prose_gate(self):
-        original = {"math": .85, "readings": [{"text": "x^{1}", "confidence": .61}]}
+        original = {"math": .90, "readings": [{"text": "x^{1}", "confidence": .61}]}
         other = {"math": .99, "readings": [{"text": "x^{i}", "confidence": .89}]}
         self.assertEqual(reader.consensus(original, [other]), original)
         answer = reader.consensus(original, [other, other])
         self.assertEqual(answer["math"], original["math"])
         self.assertEqual(answer["readings"], other["readings"])
-        prose = dict(original, math=.15)
-        self.assertEqual(reader.consensus(prose, [other, other]), prose)
+        for score in (.15, .80, .8999):
+            prose = dict(original, math=score)
+            self.assertEqual(reader.consensus(prose, [other, other]), prose)
+        weak = dict(other, math=.89)
+        self.assertEqual(reader.consensus(original, [weak, weak]), original)
+        matching = dict(original, math=.85)
+        self.assertEqual(reader.consensus(original, [other, other, matching, matching]), original)
         image = np.zeros((1, 32, 128), np.float32)
         image[:, 2:30, 124:126] = 1.
         for variant in reader.scan_variants(image):
@@ -425,6 +430,183 @@ class DecoderTests(unittest.TestCase):
         self.assertEqual(rank({}, "p^t", [.03, .86]), "p^{t}")
         self.assertEqual(rank(details, "p^t", [.68, .90]), "p^{i}")
         self.assertEqual(rank({}, "p_t", [.01, .99]), "p^{i}")
+
+    def test_wide_search_keeps_one_role_and_returns_only_five(self):
+        body = np.linspace(.02, .0001, len(reader.GLYPHS))
+        votes = (body, body[::-1], np.array([0., .999, .001]))
+        value = {"math": .99, "readings": [{"text": "H_{i}", "confidence": .96}]}
+        retry = {"math": .99, "readings": [{"text": "H_{4}", "confidence": .72}]}
+        rows = reader.candidate_features(value, votes, [retry], {}, votes, "H_1", self.glyph("n"))
+        pairs = [p for p, _ in rows]
+        self.assertEqual(len(pairs), 24)
+        self.assertEqual(len(set(pairs)), len(pairs))
+        self.assertEqual(pairs[0], ("H", "i", 1))
+        self.assertIn(("H", "4", 1), pairs)
+        self.assertIn(("H", "1", 1), pairs)
+        self.assertIn(("H", "n", 1), pairs)
+        self.assertTrue(any(a != "H" for a, b, role in pairs))
+        self.assertTrue(all((a == "H" or b == "i") and role == 1 for a, b, role in pairs))
+        scores = np.linspace(.1, .9, len(rows))
+        output = reader.choose_candidate(value, rows, scores, votes, [retry], {}, votes, "")
+        self.assertEqual(output["readings"][0], value["readings"][0])
+        self.assertEqual(len({r["text"] for r in output["readings"]}), 5)
+        self.assertEqual(len(output["readings"]), 5)
+
+    def test_weak_new_marks_do_not_discard_an_existing_base_alternative(self):
+        readings = [{"text": "l_{2}", "confidence": .68},
+                    {"text": "I_{2}", "confidence": .42, "alternate": "base"}]
+        value = {"math": .99, "readings": readings}
+        votes = (self.glyph("l"), self.glyph("2"), np.array([0., 1., 0.]))
+        rows = [((a, b, 1), []) for a, b in ["l2", "I2", "lz", "lg", "la", "lZ"]]
+        scores = np.array([.85, .01, .11, .13, .14, .16])
+        result = reader.choose_candidate(value, rows, scores, votes, [], {}, votes, "")
+        self.assertIn(readings[1], result["readings"])
+
+    def test_review_confidence_is_conditional_on_one_glyph_and_position(self):
+        first = {"text": "K_{a}", "confidence": .75}
+        other = {"text": "K_{n}", "confidence": .34}
+        value = {"math": .99, "readings": [first, other]}
+        votes = (self.glyph("K"), self.glyph("n", .43), np.array([0., .999, .001]))
+        def features(entry, specialist=None):
+            return reader.book_features(value, entry, votes, [], {}, votes, specialist)
+        score = reader.book_confidence(features(other, self.glyph("n", .8)))
+        self.assertGreater(score, reader.REVIEW_THRESHOLD)
+        self.assertLess(score, 1.)
+        self.assertEqual(other["confidence"], .34)
+        weak = dict(other, text="K_{x}")
+        self.assertLess(reader.book_confidence(features(weak)), reader.REVIEW_THRESHOLD)
+        for text in ("K^{n}", "W_{n}", "K_{nn}", "K_{a}"):
+            self.assertIsNone(features(dict(other, text=text)))
+        self.assertIsNone(features(dict(other, stem=True)))
+        value["math"] = .89
+        self.assertIsNone(features(other))
+        value["math"] = .99
+        first["text"] = "K"
+        self.assertIsNotNone(features(other))
+        self.assertIsNone(features(dict(other, text="W_{n}")))
+
+    def test_partial_book_hint_keeps_other_glyph_and_checks_the_ink(self):
+        votes = (self.glyph("E"), self.glyph("γ"), np.array([0., 1., 0.]))
+        value = {"math": .99, "readings": [{"text": "E_{y}", "confidence": .62}]}
+        def resolve(hint):
+            return reader.resolve_glyph_hint(value, hint, votes, votes, {}, None)
+        self.assertEqual(resolve("?_γ"), "E_γ")
+        for bad in ("?^γ", "?_z", "?_?", "H_?", "?_", "?_99"):
+            self.assertEqual(resolve(bad), "")
+        value["readings"][0]["text"] = "F_{y}"
+        self.assertEqual(resolve("E_?"), "E_y")
+        value["readings"][0]["confidence"] = .96
+        self.assertEqual(resolve("E_?"), "")
+        value["readings"][0]["text"] = "E"
+        self.assertEqual(resolve("?_γ"), "E_γ")
+        value["math"] = .80
+        self.assertEqual(resolve("?_γ"), "")
+
+    def test_subscript_specialist_cannot_overrule_intact_mark_or_power(self):
+        body = self.glyph("E")
+        old, new = self.glyph("γ"), self.glyph("T")
+        votes = (body, new, np.array([0., 1., 0.]))
+        first = {"math": .99, "readings": [{"text": r"E_{\gamma}", "confidence": .65}]}
+        rows = reader.candidate_features(first, votes, [], {}, votes, subscript=new)
+        scores = np.array([.1, .46])
+        def rank(measured, specialist):
+            result = reader.choose_candidate(first, rows, scores, votes, [], measured, votes, "", specialist)
+            self.assertLess(result["readings"][0]["confidence"], .95)
+            return result["readings"][0]["text"]
+        self.assertEqual(rank({}, None), r"E_{\gamma}")
+        self.assertEqual(rank({}, new), "E_{T}")
+        evidence = {1: ((body, old), (body, old), [1., .3, .46, .5])}
+        self.assertEqual(rank(evidence, new), r"E_{\gamma}")
+        _, supported = reader.subscript_scores(("E", "γ", 2), rows, scores, new, votes, votes, {})
+        self.assertIsNone(supported)
+
+    def test_recheck_requires_measured_position_and_independent_votes(self):
+        body, digit, letter = self.glyph("D"), self.glyph("2"), self.glyph("z")
+        votes = (body, digit, np.array([0., .999, .001]))
+        detail = (body, self.glyph("z", .20))
+        pair = (body, digit)
+        measured = {1: (detail, pair, [.7, .4, .6, .45])}
+        rows = [(("D", "z", 1), []), (("D", "2", 1), [])]
+        soft_digit = self.glyph("2", .52) + self.glyph("z", .48)
+        def rank(confidence=.72, hint="", specialist=soft_digit, evidence=measured, focused=votes):
+            value = {"math": .99, "readings": [{"text": "D_{z}", "confidence": confidence}]}
+            return reader.choose_candidate(value, rows, np.array([.48, .52]), votes, [],
+                                           evidence, focused, hint, specialist)["readings"]
+        revised = rank()
+        self.assertEqual([entry["text"] for entry in revised], ["D_{2}", "D_{z}"])
+        self.assertTrue(revised[0]["corroborated"])
+        self.assertLess(revised[0]["confidence"], .95)
+        for unchanged in (rank(.95), rank(hint="D_z"), rank(specialist=letter), rank(evidence={}),
+                          rank(focused=(body, digit, np.array([0., .01, .99]))),
+                          rank(evidence={1: ((body, letter), pair, [.7, .4, .6, .45])})):
+            self.assertEqual(unchanged[0]["text"], "D_{z}")
+
+    def test_relative_height_can_confirm_a_capital_on_a_second_view(self):
+        body, index = self.glyph("Γ"), self.glyph("A")
+        votes = (self.glyph("r", .6), index, np.array([0., 1., 0.]))
+        original = ("r", "A", 1)
+        retry = {"math": .99, "readings": [{"text": r"\Gamma _{A}", "confidence": .72}]}
+        def check(ratio, retries):
+            evidence = {1: ((votes[0], index), (body, index), [.7, .55, ratio, .45])}
+            return reader.corroborated_pair(original, votes, retries, evidence, votes, index)
+        self.assertEqual(check(.67, [retry])[0], ("Γ", "A", 1))
+        self.assertIsNone(check(.96, [retry]))
+        self.assertIsNone(check(.67, []))
+        self.assertIsNone(check(.67, [dict(retry, math=.88)]))
+        c = self.glyph("c")
+        votes = (body, c, votes[2])
+        evidence = {1: ((body, c), (body, c), [.7, .45, .6, .45])}
+        retry = {"math": .99, "readings": [{"text": r"\Gamma _{C}", "confidence": .76}]}
+        def case(retries):
+            return reader.corroborated_pair(("Γ", "c", 1), votes, retries, evidence, votes, c)
+        self.assertIsNone(case([retry]))
+        self.assertEqual(case([retry, retry])[0], ("Γ", "C", 1))
+
+    def test_relation_retry_needs_lowered_ink_and_two_complete_readings(self):
+        def reading(text, confidence=.62):
+            return {"math": .99, "readings": [{"text": text, "confidence": confidence}]}
+        original = reading(r"3\leq 1")
+        crop = np.zeros((1, 32, 128), np.float32)
+        crop[0, 2:24, 2:14] = 1.
+        crop[0, 9:24, 16:27] = 1.
+        crop[0, 14:29, 29:38] = 1.
+        self.assertEqual(list(reader.contrast_variants(crop)), [])
+        crop[0, 17:20, 14:16] = .42  # faint bridges
+        crop[0, 17:20, 27:29] = .42
+        digits = reader.displaced_relation(crop, original)
+        self.assertEqual(digits, ("3", "1"))
+        self.assertEqual(reader.displaced_relation(crop, reading(r"3\in _{1}")), digits)
+        self.assertIsNone(reader.displaced_relation(crop, reading(r"3\leq 1", .95)))
+        self.assertIsNone(reader.displaced_relation(crop, reading(r"3\leq 12")))
+        crop[0, :, 29:] = 0.
+        crop[0, 2:24, 29:38] = 1.
+        self.assertIsNone(reader.displaced_relation(crop, original))
+        good = reading(r"3\epsilon _{1}")
+        for alt in (reading(r"3\epsilon ^{1}"), reading(r"2\epsilon _{1}"), reading(r"3\epsilon _{0}"),
+                    reading(r"3\in _{1}"), dict(good, math=.80), reading("3c_{1}")):
+            self.assertIs(reader.verify_relation(original, digits, [good, alt]), original)
+        revised = reader.verify_relation(original, digits, [good, original, good])
+        self.assertEqual(revised["readings"][0]["text"], r"3\epsilon _{1}")
+        self.assertTrue(revised["readings"][0]["corroborated"])
+        self.assertEqual(revised["readings"][1], original["readings"][0])
+
+    def test_missing_index_needs_agreement_or_stays_an_alternative(self):
+        body, mark = self.glyph("K"), self.glyph("n")
+        votes = (body, mark, np.array([0., 1., 0.]))
+        value = {"math": .99, "readings": [{"text": "K", "confidence": .90}]}
+        self.assertIs(reader.verify_placement(value, votes, [], {}, votes), value)
+        recovered = reader.verify_placement(value, votes, [], {}, votes, mark)
+        self.assertEqual(recovered["readings"][0]["text"], "K_{n}")
+        self.assertLess(recovered["readings"][0]["confidence"], .95)
+        contrary = (body, self.glyph("m"))
+        evidence = {1: (contrary, contrary, [1., .3, .46, .5])}
+        isolated = reader.verify_placement(value, votes, [], evidence, votes, mark)
+        self.assertEqual(isolated["readings"][0]["text"], "K_{m}")
+        evidence[1] = (contrary, (body, self.glyph("m", .91)), [1., .3, .46, .5])
+        self.assertIs(reader.verify_placement(value, votes, [], evidence, votes, mark), value)
+        options = reader.missing_alternatives(value, votes, votes, evidence, self.glyph("j"))
+        self.assertEqual([x["text"] for x in options["readings"]], ["K", "K_{n}"])
+        self.assertIs(reader.missing_alternatives(value, votes, votes, {}, mark), value)
 
     def test_candidate_list_is_bounded_unique_and_marks_new_bases(self):
         scores = np.zeros((2, len(reader.GLYPHS)))
@@ -585,6 +767,7 @@ class NetworkTests(unittest.TestCase):
         self.assertEqual(paired.candidates.get_providers(), ["CPUExecutionProvider"])
         self.assertEqual(paired.focus.get_providers(), ["CPUExecutionProvider"])
         self.assertEqual(paired.ranker.get_providers(), ["CPUExecutionProvider"])
+        self.assertEqual(paired.subscript.get_providers(), ["CPUExecutionProvider"])
         def patch(body, mark):
             image = Image.new("L", (48, 40), 255)
             draw = ImageDraw.Draw(image)
@@ -650,20 +833,37 @@ class NetworkTests(unittest.TestCase):
     def test_paired_scores_count_abstentions_and_regressions(self):
         labels = [reader.token("x"), reader.token("i", "sub")]
         rows = [(None, labels), (None, labels), (None, labels), (None, []), (None, [])]
-        correct = {"math": .8, "readings": [{"text": "x_{i}"}]}
+        correct = {"math": .90, "readings": [{"text": "x_{i}"}]}
         wrong = {"math": .99, "readings": [{"text": "x^{i}"}, {"text": "x_{i}"}]}
-        rejected = {"math": .79, "readings": [{"text": "x_{i}"}]}
+        rejected = {"math": .89, "readings": [{"text": "x_{i}"}]}
         results = benchmark.outcomes(rows, [correct, wrong, rejected, correct, rejected])
         self.assertEqual(results, [True, False, False, False, True])
         self.assertEqual(benchmark.outcomes(rows, [correct, wrong, rejected, correct, rejected], top_k=5),
                          [True, True, False, False, True])
         with self.assertRaises(ValueError):
             benchmark.outcomes([], [], top_k=0)
+        wrong["readings"][1].update(confidence=.27, book_confidence=.78)
+        self.assertEqual(benchmark.review_coverage(rows, [correct, wrong, rejected, correct, rejected]),
+                         {"correct_alternatives": 1, "above_cutoff": 0, "with_matching_book": 1})
+        class FakeReader:
+            def read(self, images):
+                return [correct, rejected]
+        self.assertEqual(training.score(FakeReader(), rows[:2])["exact"], 1)
         other_base = {"math": .9, "readings": [{"text": r"\Lambda _{i}"}]}
         details = benchmark.pair_details(rows, [other_base, wrong, rejected], range(3))
         self.assertEqual(details, {"count": 3, "base": 1, "position": 1, "position_and_index": 1})
         self.assertEqual(benchmark.paired([False, True, True, True, True], results),
                          {"count": 5, "correct": 2, "gained": 1, "lost": 3})
+
+    def test_book_calibration_requires_both_outcomes_and_is_reproducible(self):
+        from calibrate_inline_math import fit
+        rows = [((1., .90), True, 2), ((1., .12), False, 4)]
+        for invalid in ([], rows[:1], rows[1:]):
+            with self.assertRaises(ValueError):
+                fit(invalid)
+        weights = fit(rows)
+        self.assertEqual(weights, fit(rows))
+        self.assertGreater(weights[1], 0.)
 
     def test_wide_reader_starts_with_compact_predictions_and_learns(self):
         torch.manual_seed(31)

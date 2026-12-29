@@ -53,9 +53,10 @@ struct BookSubscripts {
 };
 
 bool matchesBookBase(const core::OcrWord &reading, const QImage &gray, const BookSubscripts &book);
-// A compact Unicode pair (base, _ or ^, mark) or empty if the evidence conflicts.
+// A compact Unicode pair (base, _ or ^, mark). When requested, a question
+// mark denotes the unknown half of a single-glyph hint for review only.
 QString bookPairCandidate(const QImage &gray, QRect box, const core::OcrWord &word,
-                          int page, const BookSubscripts &book);
+                          int page, const BookSubscripts &book, bool allowSingleGlyph = false);
 QRect shortDigitPair(const QImage &gray, QRect bounds);
 bool confirmsMissingDot(const core::OcrPage &page, const core::OcrWord &word,
                         const QImage &gray, QRect crop, QChar base, const BookSubscripts &book);

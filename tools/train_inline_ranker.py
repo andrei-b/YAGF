@@ -18,7 +18,7 @@ from train_inline_candidates import synthetic, fonts
 class Capture(Reader):
     """Record the evidence before the ranking pass, including wrong first choices."""
     def _rank(self, chosen, cases, hints):
-        for i, votes, retries, details, focused in cases:
+        for i, votes, retries, details, focused, _ in cases:
             row = chosen[i]
             if row["readings"] and parse_pair(row["readings"][0]["text"]):
                 self.samples.append((self.targets[i], (row, votes, retries, details, focused)))
