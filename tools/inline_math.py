@@ -12,8 +12,15 @@ HEIGHT, WIDTH = 32, 128
 ROLES = ("base", "sub", "sup")
 COMMANDS = dict(zip("αβγδεθλμπρστφωΔΓΛΣΩ∂∈≤≥≠×∞",
                     "alpha beta gamma delta epsilon theta lambda mu pi rho sigma tau phi omega Delta Gamma Lambda Sigma Omega partial in leq geq neq times infty".split(), strict=True))
+LEGACY_GLYPHS = string.ascii_letters + string.digits + "()+-=,./[]" + "".join(COMMANDS)
+# Append new classes so v1 token IDs and their learned projections stay valid.
+COMMANDS.update(zip("ζηικνξυχψΞΠΥΦΨΘ",
+                    "zeta eta iota kappa nu xi upsilon chi psi Xi Pi Upsilon Phi Psi Theta".split(), strict=True))
 GLYPHS = string.ascii_letters + string.digits + "()+-=,./[]" + "".join(COMMANDS)
-SCHEMA = "yagf-inline-v1:" + GLYPHS + ":" + ",".join(ROLES)
+# TeX uses ordinary Latin glyphs for these visually identical letters.
+ALIASES = dict(zip("ΑΒΕΖΗΙΚΜΝΟΡΤΧο", "ABEZHIKMNOPTXo", strict=True))
+LEGACY_SCHEMA = "yagf-inline-v1:" + LEGACY_GLYPHS + ":" + ",".join(ROLES)
+SCHEMA = "yagf-inline-v2:" + GLYPHS + ":" + ",".join(ROLES)
 
 
 def prepare(image):
@@ -35,7 +42,7 @@ def prepare(image):
 
 def token(char, role="base"):
     # Zero is the CTC blank. Role is the fastest-changing dimension.
-    return 1 + len(ROLES)*GLYPHS.index(char) + ROLES.index(role)
+    return 1 + len(ROLES)*GLYPHS.index(ALIASES.get(char, char)) + ROLES.index(role)
 
 
 def latex(tokens):
@@ -67,7 +74,7 @@ def probabilities(logits):
 
 
 def decode(glyphs, roles):
-    """Collapse identical CTC runs, retaining a runner-up for a lowered glyph."""
+    """Collapse identical CTC runs, retaining alternatives for independent book checks."""
     g, r = probabilities(glyphs), probabilities(roles)
     joint = (g[:, 1:, None] * r[:, None, :]).reshape(len(g), -1)
     scores = np.concatenate((g[:, :1], joint), axis=1)
@@ -99,6 +106,15 @@ def decode(glyphs, roles):
             if latex(alt):
                 readings.append({"text": latex(alt), "confidence": confidence * float(ratio)**(1/len(tokens))})
                 break
+    # A book can independently check the body of an isolated scripted letter.
+    # Preserve the script exactly, including its vertical position.
+    if len(tokens) == 2 and (tokens[0]-1) % 3 == 0 and (tokens[1]-1) % 3:
+        first = GLYPHS[(tokens[0]-1)//3]
+        other = GLYPHS[np.argsort(g[peaks[0], 1:])[-2]]
+        ratio = scores[peaks[0], token(other)] / selected[0]
+        if first.isalpha() and other.isalpha() and ratio >= .15:
+            readings.append({"text": latex([token(other), tokens[1]]), "alternate": "base",
+                             "confidence": confidence * float(ratio)**.5})
     return readings
 
 
@@ -109,7 +125,8 @@ class Reader:
         options.intra_op_num_threads = 2
         options.inter_op_num_threads = 1
         self.session = ort.InferenceSession(str(path), options, providers=["CPUExecutionProvider"])
-        if self.session.get_modelmeta().custom_metadata_map.get("schema") != SCHEMA:
+        schema = self.session.get_modelmeta().custom_metadata_map.get("schema")
+        if schema not in (SCHEMA, LEGACY_SCHEMA):
             raise ValueError("incompatible inline math model")
 
     def read(self, pixels):

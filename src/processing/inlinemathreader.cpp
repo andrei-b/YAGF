@@ -25,7 +25,7 @@ QString selectReading(const QJsonObject &output, const QRect &box, const QImage 
     const auto hypotheses = output["readings"].toArray();
     QString best;
     int bestSupport = -1;
-    for (int i=0; i<hypotheses.size() && i<2; ++i) {
+    for (int i=0; i<hypotheses.size() && i<3; ++i) {
         const auto result = hypotheses[i].toObject();
         const auto text = result["text"].toString();
         const double confidence = result["confidence"].toDouble();
@@ -40,9 +40,14 @@ QString selectReading(const QJsonObject &output, const QRect &box, const QImage 
         word.text=word.originalText=text;
         word.layoutBlock=true;
         word.bounds=box;
-        const int support=book ? formulaIndexSupport(word,gray,*book) : 0;
-        // A second choice differs in a single subscript. Only independent
-        // image evidence from the book may promote it over the first choice.
+        int support=book ? formulaIndexSupport(word,gray,*book) : 0;
+        if (support<0) continue;
+        // Each alternative needs evidence for the particular glyph it changes.
+        // Never promote a new base merely because the index matches.
+        if (i>0 && result["alternate"].toString()=="base") {
+            if (!book || !matchesBookBase(word,gray,*book)) continue;
+            ++support;
+        }
         if (support<=bestSupport || (i>0 && !support) || (!support && confidence<.75)) continue;
         best=text;
         bestSupport=support;
@@ -101,7 +106,7 @@ std::expected<void,OcrError> suggestInlineMath(const QString &model, core::OcrPa
     const auto outputs=QJsonDocument::fromJson(process.readAllStandardOutput()).array();
     if (outputs.size()!=crops.size())
         return std::unexpected(OcrError{QStringLiteral("Unexpected inline math reader output.")});
-    const auto gray=book && !book->examples.isEmpty() ? image.convertToFormat(QImage::Format_Grayscale8) : QImage{};
+    const auto gray=book && (!book->examples.isEmpty() || !book->powers.isEmpty()) ? image.convertToFormat(QImage::Format_Grayscale8) : QImage{};
     for (int i=0; i<crops.size(); ++i) {
         const auto &crop=crops[i];
         auto &anchor=page.words[crop.words.first()];

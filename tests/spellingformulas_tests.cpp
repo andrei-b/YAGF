@@ -409,6 +409,79 @@ private slots:
         QVERIFY(p.words[0].alternative.text.isEmpty());
     }
 
+    void neuralReaderChecksTheBaseOfAPowerAgainstBookInk()
+    {
+        const auto oldPython=qgetenv("YAGF_INLINE_MATH_PYTHON");
+        const auto restore=qScopeGuard([&]{
+            if (oldPython.isNull()) qunsetenv("YAGF_INLINE_MATH_PYTHON");
+            else qputenv("YAGF_INLINE_MATH_PYTHON",oldPython);
+        });
+        const auto model=temporary.filePath("base-model.json");
+        const auto runner=temporary.filePath("base-python");
+        write(runner,"#!/usr/bin/python3\nimport sys\nprint(open(sys.argv[2]).read())\n");
+        QVERIFY(QFile::setPermissions(runner,QFileDevice::ReadOwner|QFileDevice::ExeOwner));
+        qputenv("YAGF_INLINE_MATH_PYTHON",QFile::encodeName(runner));
+        write(model,R"([{"math":0.97,"readings":[{"text":"K^{n}","confidence":0.76},
+            {"text":"\\Lambda ^{n}","alternate":"base","confidence":0.60}]}])");
+        auto reference=page({word("\\(\\Lambda^{m}\\)",10)});
+        reference.number=1;
+        reference.words[0].layoutBlock=true;
+        const QRect box(10,10,23,20);
+        reference.words[0].bounds=box;
+        auto scan=image(reference);
+        QPainter ink(&scan);
+        ink.fillRect(box,Qt::white);
+        ink.fillRect(10,14,15,16,Qt::black);
+        ink.fillRect(27,10,6,10,Qt::black);
+        ink.end();
+        processing::BookSubscripts book;
+        processing::refinePageSymbols(reference,scan,{},&book);
+        QCOMPARE(book.powers.size(),1);
+        QVERIFY(book.examples.isEmpty());
+        auto p=page({word("Kn",10)});
+        p.words[0].bounds=box;
+        const auto run=[&](const processing::BookSubscripts *dictionary) {
+            p.words[0].alternative={};
+            QVERIFY(processing::suggestInlineMath(model,p,scan,{{{0},QRegion(box)}},dictionary,{}));
+            QCOMPARE(p.words[0].text,"Kn");
+        };
+        run(nullptr);
+        QCOMPARE(p.words[0].alternative.text,"K^{n}");
+        run(&book);
+        QCOMPARE(p.words[0].alternative.text,"\\Lambda ^{n}");
+        // A subscript example can support the same letter in a power.
+        processing::BookSubscripts lower;
+        auto other=reference;
+        other.words[0].text=other.words[0].originalText="\\(\\Lambda_{1}\\)";
+        auto lowered=scan;
+        QPainter lowerInk(&lowered);
+        lowerInk.fillRect(box,Qt::white);
+        lowerInk.fillRect(10,10,15,16,Qt::black);
+        lowerInk.fillRect(27,20,6,10,Qt::black);
+        lowerInk.end();
+        processing::refinePageSymbols(other,lowered,{},&lower);
+        QCOMPARE(lower.examples.size(),1);
+        run(&lower);
+        QCOMPARE(p.words[0].alternative.text,"\\Lambda ^{n}");
+        lower.examples.first().body.invertPixels();
+        run(&lower);
+        QCOMPARE(p.words[0].alternative.text,"K^{n}");
+        p.words[0].bold=true;
+        run(&book);
+        QCOMPARE(p.words[0].alternative.text,"K^{n}");
+        p.words[0].bold=false;
+        auto conflicting=book.powers.first();
+        conflicting.base='K';
+        book.powers.append(conflicting);
+        run(&book);
+        QCOMPARE(p.words[0].alternative.text,"K^{n}");
+        processing::refinePageSymbols(reference,scan,{},&book);
+        QCOMPARE(book.powers.size(),1);
+        book.powers.first().confirmed=false;
+        run(&book);
+        QCOMPARE(p.words[0].alternative.text,"K^{n}");
+    }
+
     void shortAssignmentsBypassDictionaryIdentifierExclusions()
     {
         response("p_{3}=2,");

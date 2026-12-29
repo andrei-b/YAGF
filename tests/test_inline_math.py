@@ -1,4 +1,6 @@
 import json
+import random
+import string
 from pathlib import Path
 import sys
 import tempfile
@@ -17,6 +19,7 @@ try:
     import onnx
     import onnxruntime
     import train_inline_math as training
+    import benchmark_inline_math as benchmark
 except ImportError:
     training = None
 
@@ -35,6 +38,24 @@ class DecoderTests(unittest.TestCase):
         self.assertEqual([r["text"] for r in results], [r"H_{22}^{2}(E_{\gamma})", "H_{22}^{2}(E_{y})"])
         self.assertGreater(results[0]["confidence"], results[1]["confidence"])
 
+    def test_alternate_base_preserves_script_and_role(self):
+        glyphs = np.full((2, len(reader.GLYPHS)+1), -20.)
+        roles = np.full((2, 3), -20.)
+        roles[0, 0] = 0
+        glyphs[0, reader.GLYPHS.index("K")+1] = 0
+        glyphs[0, reader.GLYPHS.index("Λ")+1] = -.4
+        glyphs[1, reader.GLYPHS.index("n")+1] = 0
+        for role, marker in ((1, "_"), (2, "^")):
+            roles[1] = -20
+            roles[1, role] = 0
+            top, alternate = reader.decode(glyphs, roles)
+            self.assertEqual(top["text"], "K"+marker+"{n}")
+            self.assertEqual(alternate["text"], r"\Lambda "+marker+"{n}")
+            self.assertEqual(alternate["alternate"], "base")
+            self.assertLess(alternate["confidence"], top["confidence"])
+        glyphs[0, reader.GLYPHS.index("Λ")+1] = -4
+        self.assertEqual(len(reader.decode(glyphs, roles)), 1)
+
     def test_blank_or_orphan_is_not_math(self):
         self.assertEqual(reader.latex([reader.token("2", "sub")]), "")
         self.assertEqual(reader.decode(np.zeros((3, len(reader.GLYPHS)+1)), np.zeros((3, 3))), [])
@@ -49,6 +70,100 @@ class DecoderTests(unittest.TestCase):
 
 @unittest.skipUnless(training, "requires training dependencies")
 class NetworkTests(unittest.TestCase):
+    def test_script_balance_and_complete_alphabet(self):
+        greek = "ΑΒΓΔΕΖΗΘΙΚΛΜΝΞΟΠΡΣΤΥΦΧΨΩαβγδεζηθικλμνξοπρστυφχψω"
+        alphabet = string.ascii_letters + greek
+        for excess in ("sub", "sup"):
+            data = [(None, [reader.token("x"), reader.token("i", excess), reader.token("2", excess)])]
+            training.balance_scripts(data, random.Random(12), ["DejaVuSerif.ttf"])
+            counts = np.sum([training.script_counts(labels) for _, labels in data], axis=0)
+            self.assertEqual(counts[0], counts[1])
+            for role in ("sub", "sup"):
+                indices = {index for _, (base, index) in data[1:] if (index-1)%3 == reader.ROLES.index(role)}
+                bases = {base for _, (base, index) in data[1:] if index in indices}
+                self.assertTrue({reader.token(c) for c in alphabet} <= bases)
+                self.assertTrue({reader.token(c, role) for c in alphabet} <= indices)
+        self.assertEqual(reader.latex([reader.token("Θ"), reader.token("ξ", "sup")]), r"\Theta ^{\xi}")
+
+    def test_checkpoint_score_rewards_rare_superscripts(self):
+        class FakeReader:
+            def read(self, images):
+                return [{"math": 1., "readings": [{"text": image}]} for image in images]
+
+        sub = [reader.token("x"), reader.token("i", "sub")]
+        sup = [reader.token("x"), reader.token("k", "sup")]
+        missed = training.score(FakeReader(), [("x_{i}", sub)]*10 + [("x^{K}", sup)])
+        recovered = training.score(FakeReader(), [("x_{i}", sub)]*8 + [("x_{1}", sub)]*2 + [("x^{k}", sup)])
+        self.assertEqual(missed["sup_exact"], 0)
+        self.assertEqual(recovered["sup_exact"], 1)
+        self.assertGreater(training.development_score([recovered]), training.development_score([missed]))
+
+    def test_legacy_projection_and_reader(self):
+        net = training.InlineMath()
+        old = net.state_dict()
+        width = len(reader.LEGACY_GLYPHS)+1
+        for key in ("glyph.weight", "glyph.bias"):
+            old[key] = old[key][:width].clone()
+        migrated = training.InlineMath()
+        migrated.resume(old)
+        for key in ("glyph.weight", "glyph.bias"):
+            torch.testing.assert_close(migrated.state_dict()[key][:width], old[key])
+        self.assertGreater(migrated.glyph.out_features, width)
+        deployed = reader.Reader(Path(__file__).resolve().parents[1]/"models"/"inline-book.onnx")
+        self.assertEqual(len(deployed.read([np.zeros((1, 32, 128), dtype=np.float32)])), 1)
+
+    def test_paired_scores_count_abstentions_and_regressions(self):
+        labels = [reader.token("x"), reader.token("i", "sub")]
+        rows = [(None, labels), (None, labels), (None, labels), (None, []), (None, [])]
+        correct = {"math": .8, "readings": [{"text": "x_{i}"}]}
+        wrong = {"math": .99, "readings": [{"text": "x^{i}"}, {"text": "x_{i}"}]}
+        rejected = {"math": .79, "readings": [{"text": "x_{i}"}]}
+        results = benchmark.outcomes(rows, [correct, wrong, rejected, correct, rejected])
+        self.assertEqual(results, [True, False, False, False, True])
+        other_base = {"math": .9, "readings": [{"text": r"\Lambda _{i}"}]}
+        details = benchmark.pair_details(rows, [other_base, wrong, rejected], range(3))
+        self.assertEqual(details, {"count": 3, "base": 1, "position": 1, "position_and_index": 1})
+        self.assertEqual(benchmark.paired([False, True, True, True, True], results),
+                         {"count": 5, "correct": 2, "gained": 1, "lost": 3})
+
+    def test_wide_reader_starts_with_compact_predictions_and_learns(self):
+        torch.manual_seed(31)
+        torch.set_num_threads(1)
+        original = training.InlineMath().eval()
+        wide = training.InlineMath(wide=True).eval()
+        wide.resume(original.state_dict())
+        batch = torch.rand(3, 1, 32, 128)
+        for expected, actual in zip(original(batch), wide(batch), strict=True):
+            torch.testing.assert_close(actual, expected)
+        optimizer = torch.optim.AdamW(wide.parameters(), lr=.00025)
+        labels = [[reader.token("x"), reader.token("i", "sub")],
+                  [reader.token("x"), reader.token("2", "sup")], []]
+        for step in range(2):
+            optimizer.zero_grad()
+            loss = training.objective(wide(training.augment(batch)), labels)
+            loss.backward()
+            # The output projection starts at zero. From the second step
+            # onwards gradients also flow into the input projection.
+            if step:
+                for param in wide.detail.parameters():
+                    self.assertTrue(torch.isfinite(param.grad).all())
+                    self.assertGreater(param.grad.abs().sum(), 0)
+            optimizer.step()
+        restored = training.InlineMath(wide=True).eval()
+        restored.resume(wide.state_dict())
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "wide.onnx"
+            training.export(restored, path)
+            deployed = reader.Reader(path)
+            for size in (1, 3):
+                actual = deployed.session.run(None, {"image": batch[:size].numpy()})
+                for expected, output in zip(wide(batch[:size]), actual, strict=True):
+                    np.testing.assert_allclose(expected.detach().numpy(), output, atol=1e-5)
+        bad = original.state_dict()
+        del bad["context.weight"]
+        with self.assertRaises(RuntimeError):
+            wide.resume(bad)
+
     def test_backprop_and_dynamic_onnx_batch(self):
         torch.manual_seed(17)
         torch.set_num_threads(1)

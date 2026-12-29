@@ -219,11 +219,22 @@ double difference(const QImage &left, const QImage &right)
     return sum/double(left.width()*left.height());
 }
 
+using Example = BookSubscripts::Example;
+
+Example example(const QImage &gray, const Pair &pair, const OcrWord &word,
+                int page, QChar base = {}, QChar index = {})
+{
+    const auto shape = sample(gray,pair);
+    return {base,index,shape.base,shape.index,pair.base.size(),pair.index.size(),
+            shape.shift,page,word.fontFamily,word.bold,word.italic,word.reviewed || word.confidence>=80,false};
+}
+
 using Examples = QHash<QChar,QVector<Sample>>;
 
 // Only learn from unambiguous single-glyph powers. Reject an entire
 // formula if its exponents cannot be paired with the ink in reading order.
-void learnPowers(const QImage &gray, const OcrWord &word, QString source, Examples &powers)
+void learnPowers(const QImage &gray, const OcrWord &word, QString source, Examples &powers,
+                 BookSubscripts *book, int page)
 {
     if (!source.contains('^') || source.contains("\\frac") || source.contains("\\\\") ||
         source.contains('\n') || (word.confidence>=0 && word.confidence<65 && !word.reviewed)) return;
@@ -251,7 +262,9 @@ void learnPowers(const QImage &gray, const OcrWord &word, QString source, Exampl
     for (int i=0; i<pairs.size(); ++i) {
         const auto [base,value] = labels[i];
         auto &list = powers[base];
-        if (list.size()<48) list.append(sample(gray,pairs[i],value));
+        if (list.size()>=48) continue;
+        list.append(sample(gray,pairs[i],value));
+        if (book) book->powers.append(example(gray,pairs[i],word,page,base,value));
     }
 }
 
@@ -443,25 +456,20 @@ void refineIndices(const QImage &gray, OcrWord &word, const Examples &examples, 
     }
 }
 
-using Example = BookSubscripts::Example;
-
-Example example(const QImage &gray, const Pair &pair, const OcrWord &word,
-                int page, QChar base = {}, QChar index = {})
-{
-    const auto shape = sample(gray,pair);
-    return {base,index,shape.base,shape.index,pair.base.size(),pair.index.size(),
-            shape.shift,page,word.fontFamily,word.bold,word.italic,word.reviewed || word.confidence>=80,false};
-}
-
 // Never transfer labels on the strength of the text alone. Check font metadata
 // where available and compare the actual size and shape of each printed glyph.
-bool compatible(const Example &a, const Example &b)
+bool compatibleBody(const Example &a, const Example &b)
 {
     const double scale = double(a.bodySize.height())/b.bodySize.height();
     return a.italic==b.italic && a.bold==b.bold &&
         (a.family.isEmpty() || b.family.isEmpty() || a.family==b.family) &&
-        scale>=.78 && scale<=1.28 && std::abs(a.shift-b.shift)<=.16 &&
+        scale>=.78 && scale<=1.28 &&
         std::abs(a.bodySize.width()-scale*b.bodySize.width())<=.32*a.bodySize.width()+1;
+}
+
+bool compatible(const Example &a, const Example &b)
+{
+    return compatibleBody(a,b) && std::abs(a.shift-b.shift)<=.16;
 }
 
 const QRegularExpression &boundIndexPattern()
@@ -769,6 +777,7 @@ void verifyFormulaIndices(core::OcrPage &page, const QImage &gray, const BookSub
 void collectSubscripts(core::OcrPage &page, const QImage &gray, BookSubscripts &book, std::stop_token stop)
 {
     book.pending.removeIf([&](const auto &s){return s.page==page.number;});
+    book.powers.removeIf([&](const auto &s){return s.page==page.number;});
     book.examples.removeIf([&](const auto &s){return s.page==page.number;});
     book.sequences.removeIf([&](const auto &s){return s.first().page==page.number;});
     for (const auto &word : std::as_const(page.words)) {
@@ -881,6 +890,39 @@ void refineNegativePower(const QImage &gray, OcrWord &word, const QSet<QChar> &i
 }
 }
 
+bool matchesBookBase(const OcrWord &reading, const QImage &gray, const BookSubscripts &book)
+{
+    // Match one isolated letter, with no inference from the index's label.
+    // The same printed letter can occur with either kind of script.
+    static const QRegularExpression operand(
+        R"(^(\\[a-zA-Z]+|[a-zA-Z])\s*([_^])\{(?:\\[a-zA-Z]+|[a-zA-Z0-9])\}$)");
+    const auto match=operand.match(reading.text);
+    if (!match.hasMatch()) return false;
+    const auto base=core::unicodeMath(match.captured(1));
+    if (!base || base->size()!=1 || !base->front().isLetter()) return false;
+    const auto pairs=match.captured(2)=="^" ? raisedPairs(gray,reading.bounds)
+                                            : loweredPairs(gray,reading.bounds,true);
+    if (pairs.size()!=1) return false;
+    const auto target=example(gray,pairs.first(),reading,reading.page);
+    double agree=100, disagree=100;
+    int hits=0;
+    bool confirmed=false;
+    for (const auto *refs : {&book.examples,&book.powers}) {
+        for (const auto &ref : *refs) {
+            if (!compatibleBody(target,ref)) continue;
+            const double error=difference(target.body,ref.body);
+            if (ref.base!=base->front()) {
+                disagree=std::min(disagree,error);
+            } else if (error<35) {
+                agree=std::min(agree,error);
+                confirmed |= ref.confirmed;
+                ++hits;
+            }
+        }
+    }
+    return (confirmed || hits>=2) && agree+8<disagree;
+}
+
 int formulaIndexSupport(const core::OcrWord &reading, const QImage &gray, const BookSubscripts &book)
 {
     if (book.examples.isEmpty() || !reading.text.contains('_')) return 0;
@@ -989,8 +1031,9 @@ void refinePageSymbols(core::OcrPage &page, const QImage &image, std::stop_token
         while (inverses.hasNext()) inverseBases.insert(inverses.next().captured(1).front());
         congruence |= source.contains("\\cong") || source.contains(QChar(0x2245));
         if (!boundIndexPattern().match(source).hasMatch()) learnFormula(gray,word,source,examples);
-        learnPowers(gray,word,source,powers);
+        learnPowers(gray,word,source,powers,book,page.number);
     }
+    if (book && book->powers.size()>512) book->powers.remove(0,book->powers.size()-512);
     verifyFormulaIndices(page,gray,dictionary,stop);
     for (int i=0; i<page.words.size(); ++i) {
         if (stop.stop_requested()) return;
