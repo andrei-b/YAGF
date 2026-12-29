@@ -763,7 +763,11 @@ static std::expected<core::OcrPage, OcrError> recognizeBlocks(const QImage &imag
     page.height = page.sourceHeight = gray.height();
     page.engineId = QStringLiteral("local-mixed");
     const bool localText = !textProvider || textProvider->id() == "tesseract";
-    page.language = localText ? TesseractEngine::modelLanguage(options.language) : options.language;
+    const bool needsText = includeUnmarked || readBaseline || std::ranges::any_of(regions,[](const auto &block) {
+        return !block.notText && block.content != "math" && block.content != "picture";
+    });
+    page.language = localText && needsText ? TesseractEngine::resolveLanguage(image,options.language,stop) : options.language;
+    settings.language = page.language;
     page.imageRegions = regions;
     const bool explicitMath = std::ranges::any_of(regions,[](const auto &r) {
         return !r.notText && !r.autoDetected && r.content == "math";
@@ -787,7 +791,11 @@ static std::expected<core::OcrPage, OcrError> recognizeBlocks(const QImage &imag
         QVector<int> heights;
         if (mode != "math") {
             language = language.isEmpty() ? page.language : language;
-            if (localText) language = TesseractEngine::modelLanguage(language);
+            if (localText) {
+                language = TesseractEngine::modelLanguage(language);
+                if (language == "auto")
+                    language = TesseractEngine::resolveLanguage(pixels.copy(area),language,stop);
+            }
             if (!baselines.contains(language)) {
                 if (initialReading && inkBox(pixels, area).isEmpty()) return QVector<Row>{};
                 auto textSettings = settings;

@@ -168,7 +168,7 @@ public:
     void setService(const OcrService &s) {
         if (addLanguage) {
             addLanguage->setVisible(s.provider == "tesseract");
-            hint->setText(s.provider == "tesseract" ? tr("Add an installed language or find a new language pack. The first language is primary.")
+            hint->setText(s.provider == "tesseract" ? tr("Auto detects one language per page. For mixed text, choose multiple languages such as eng+deu.")
                           : s.provider == "paddleocr" ? tr("Enter a language supported by this PaddleOCR service.")
                                                      : tr("This model reports its languages. Additional languages depend on the service."));
         }
@@ -450,6 +450,9 @@ void OcrServicesDialog::populateTextModels()
         textEngine->setItemData(row, modelDetails(service), Qt::ToolTipRole);
         if (key == activeKey) selected = row;
         if (service.provider != "tesseract") continue;
+        textEngine->addItem(tr("Tesseract auto-detect language (local)"),key);
+        textEngine->setItemData(row+1,"auto",LocalLanguageRole);
+        if (key == activeKey && service.language == "auto") selected = row+1;
         const int firstLanguageRow = textEngine->count();
         for (const auto &language : localLanguages) {
             if (hiddenLanguages.contains(language.code)) continue;

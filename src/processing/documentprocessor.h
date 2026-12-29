@@ -114,9 +114,8 @@ private:
     };
 
     const core::OcrDocument *book; // Read only on the owning thread, before starting an OCR job.
-    core::BookVocabulary batchVocabulary;
+    QHash<QString,core::BookVocabulary> batchVocabulary;
     BookSubscripts bookSubscripts;
-    QString vocabularyLanguage;
     int nextEvidencePage = 1;
     QProcess process;
     QProcess thumbnailProcess;

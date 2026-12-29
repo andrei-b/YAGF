@@ -5,6 +5,7 @@ __pycache__/
 /build/
 cmake-build-*/
 .idea/
+/.qwencli/
 .env
 .env.*
 !.env.example

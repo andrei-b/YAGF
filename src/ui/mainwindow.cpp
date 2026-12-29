@@ -138,6 +138,13 @@ using processing::ImageProcessor;
 using processing::BatchPageOptions;
 
 namespace {
+// A service describes the engine. A language used on an older project
+// must not silently become the default for every subsequent document.
+QString localLanguagePreference()
+{
+    return QSettings("YAGF","YAGF Revival").value("ocr/localLanguage","auto").toString();
+}
+
 class ProjectLoadingDialog final : public QProgressDialog {
 public:
     using QProgressDialog::QProgressDialog;
@@ -428,6 +435,14 @@ PageView::PageView(QWidget *parent) : QGraphicsView(parent), rubberBand(new QRub
     hideImageToolbar = new QTimer(this);
     hideImageToolbar->setSingleShot(true);
     hideImageToolbar->setInterval(200);
+    if (auto *more = imageToolbar->findChild<QToolButton *>("qt_toolbar_ext_button")) {
+        more->setToolTip(tr("More page tools"));
+        more->setAccessibleName(more->toolTip());
+        if (auto *overflow = more->menu()) {
+            connect(overflow,&QMenu::aboutToShow,this,[this]{ hideImageToolbar->stop(); });
+            connect(overflow,&QMenu::aboutToHide,hideImageToolbar,qOverload<>(&QTimer::start));
+        }
+    }
     connect(hideImageToolbar, &QTimer::timeout, this, [this] { updateImageToolbar(viewport()->mapFromGlobal(QCursor::pos())); });
     connect(pinImageToolbar, &QAction::toggled, this, [this](bool pinned) {
         QSettings("YAGF", "YAGF Revival").setValue("view/imageToolbarPinned", pinned);
@@ -445,8 +460,8 @@ PageView::PageView(QWidget *parent) : QGraphicsView(parent), rubberBand(new QRub
 void PageView::positionImageToolbar()
 {
     if (!imageToolbar) return;
-    imageToolbar->adjustSize();
-    imageToolbar->resize(std::min(imageToolbar->sizeHint().width(), std::max(1, viewport()->width()-16)), imageToolbar->sizeHint().height());
+    const auto size = imageToolbar->sizeHint();
+    imageToolbar->resize(std::min(size.width(), std::max(1, viewport()->width()-16)), size.height());
     imageToolbar->move(std::max(0, (viewport()->width()-imageToolbar->width())/2), 10);
     imageToolbar->raise();
 }
@@ -455,7 +470,8 @@ void PageView::updateImageToolbar(const QPoint &position)
 {
     if (!imageToolbar) return;
     const bool nearTop = viewport()->rect().contains(position) && position.y() <= std::max(56, imageToolbar->height()+24);
-    imageToolbar->setVisible(pinImageToolbar->isChecked() || nearTop);
+    const auto *popup = QApplication::activePopupWidget();
+    imageToolbar->setVisible(pinImageToolbar->isChecked() || nearTop || (popup && imageToolbar->isAncestorOf(popup)));
     if (imageToolbar->isVisible()) imageToolbar->raise();
 }
 
@@ -1113,8 +1129,8 @@ MainWindow::MainWindow()
     auto *languageLayout = new QVBoxLayout(languagePanel);
     languageLayout->setContentsMargins(12, 10, 12, 10);
     languageLayout->addWidget(new QLabel(tr("OCR languages"), languagePanel));
-    languageEdit = new QLineEdit(QStringLiteral("eng"), languagePanel);
-    languageEdit->setToolTip(tr("Tesseract languages, for example eng+deu. The first language is primary."));
+    languageEdit = new QLineEdit(localLanguagePreference(), languagePanel);
+    languageEdit->setToolTip(tr("Use auto to detect the language of each page, or enter codes such as eng+deu."));
     languageEdit->setObjectName(QStringLiteral("languageField"));
     languageEdit->setMinimumWidth(260);
     languageLayout->addWidget(languageEdit);
@@ -1133,6 +1149,7 @@ MainWindow::MainWindow()
         languageMenu->close();
         if (const auto codes = chooseAdditionalOcrLanguage(this,languageEdit->text())) {
             languageEdit->setText(*codes);
+            QSettings("YAGF","YAGF Revival").setValue("ocr/localLanguage",*codes);
             refreshOcrLanguageList();
         }
     });
@@ -1148,23 +1165,34 @@ MainWindow::MainWindow()
         refreshOcrLanguageList();
     });
     connect(languageMenu, &QMenu::aboutToHide, this, [this, languageMenu] {
-        const QString code = languageEdit->text().trimmed();
-        languageEdit->setText(QRegularExpression("^[A-Za-z0-9_+/-]{1,64}$").match(code).hasMatch()
-            ? code : languageMenu->property("previousLanguages").toString());
+        QString code = languageEdit->text().trimmed();
+        const auto previous = languageMenu->property("previousLanguages").toString();
+        if (!QRegularExpression("^[A-Za-z0-9_+/-]{1,64}$").match(code).hasMatch()) code = previous;
+        if (processor.engineId() == "tesseract" && code != previous) {
+            code = processing::TesseractEngine::modelLanguage(code);
+            QSettings("YAGF","YAGF Revival").setValue("ocr/localLanguage",code);
+        }
+        languageEdit->setText(code);
     });
     connect(doneLanguages, &QPushButton::clicked, languageMenu, &QMenu::close);
     connect(languageEdit, &QLineEdit::returnPressed, languageMenu, &QMenu::close);
     connect(ocrLanguageList, &QListWidget::itemChanged, this, [this](QListWidgetItem *item) {
         QStringList selected = languageEdit->text().split('+', Qt::SkipEmptyParts);
         const QString code = item->data(Qt::UserRole).toString();
-        if (item->checkState() == Qt::Checked) { if (!selected.contains(code)) selected.append(code); }
-        else selected.removeAll(code);
-        languageEdit->setText(selected.join('+'));
+        selected.removeAll("auto");
+        if (item->checkState() == Qt::Checked) {
+            if (code == "auto") selected.clear();
+            else if (!selected.contains(code)) selected.append(code);
+        } else selected.removeAll(code);
+        if (selected.isEmpty() && code == "auto" && item->checkState() == Qt::Unchecked) {
+            const QSignalBlocker blocker(ocrLanguageList);
+            item->setCheckState(Qt::Checked);
+        }
+        languageEdit->setText(selected.isEmpty() ? QStringLiteral("auto") : selected.join('+'));
     });
     const auto updateLanguageButton = [this] {
         const QString codes = languageEdit->text();
-        languagePickerButton->setText(tr("Languages: %1").arg(codes));
-        languagePickerButton->setToolTip(tr("OCR languages: %1. Select languages or enter a combination.").arg(codes));
+        updateLanguageButtonLabel();
         const QSignalBlocker blocker(ocrLanguageList);
         const auto selected = codes.split('+', Qt::SkipEmptyParts);
         for (int i = 0; i < ocrLanguageList->count(); ++i)
@@ -1351,6 +1379,18 @@ MainWindow::MainWindow()
         menu->addAction(reanalyzeMixedAction);
         button->setMenu(menu);
         button->setPopupMode(QToolButton::MenuButtonPopup);
+        // Qt moves the main action to the overflow menu, but the split
+        // button's secondary commands belong to the button itself.
+        if (auto *more = imageTools->findChild<QToolButton *>("qt_toolbar_ext_button"); more && more->menu()) {
+            auto *overflow = more->menu();
+            menu->setTitle(tr("Smart split options"));
+            connect(overflow,&QMenu::aboutToShow,menu,[this,overflow,menu] {
+                const auto actions = overflow->actions();
+                const auto index = actions.indexOf(imageSplitAction);
+                if (index >= 0) overflow->insertMenu(actions.value(index+1),menu);
+            });
+            connect(overflow,&QMenu::aboutToHide,menu,[overflow,menu]{ overflow->removeAction(menu->menuAction()); });
+        }
     }
     imageClearBlocksAction = imageTools->addAction(QIcon(":/actions/clear-blocks.png"), tr("Clear all blocks"));
     imageClearBlocksAction->setObjectName("imageClearBlocksAction");
@@ -1804,7 +1844,7 @@ MainWindow::MainWindow()
             core::normalizeBlockFontSizes(newPage, {}, true);
         }
         document.engine = newPage.engineId;
-        document.language = newPage.language;
+        document.language = localAutoLanguage() ? QStringLiteral("auto") : newPage.language;
         document.totalPages = pageCount;
         if (region.isEmpty()) {
             newPage.fullPageRecognized = true;
@@ -1935,7 +1975,7 @@ MainWindow::MainWindow()
         undoStack.push(new ReplacePageCommand(document, number, std::move(page), tr("Recognize page")));
         ++recognizedThisRun;
         document.engine = engineId;
-        document.language = language;
+        document.language = localAutoLanguage() ? QStringLiteral("auto") : language;
         document.totalPages = pageCount;
         if (number == currentPage) showDocument();
     });
@@ -1993,7 +2033,7 @@ MainWindow::MainWindow()
         if (restored) {
             processor.setEngine(std::move(*restored));
             const bool local=service.provider=="tesseract";
-            languageEdit->setText(service.language.isEmpty() ? (local ? QStringLiteral("eng") : QStringLiteral("auto")) : service.language);
+            if (!local) languageEdit->setText(service.language.isEmpty() ? QStringLiteral("auto") : service.language);
             languageEdit->setReadOnly(!local && service.provider!="paddleocr");
             languagePickerAction->setEnabled(local);
         }
@@ -2153,6 +2193,7 @@ void MainWindow::newProject()
 
     projectPath.clear();
     document = {};
+    if (processor.engineId() == "tesseract") languageEdit->setText(localLanguagePreference());
     document.totalPages = 0;
     document.unicodeFormulas = QSettings("YAGF", "YAGF Revival").value("ocr/unicodeFormulas", false).toBool();
     externalDirty = false;
@@ -2363,6 +2404,7 @@ void MainWindow::loadSource(const QString &path)
     document = {};
     verification->invalidate(1);
     syncNativeOcrModel();
+    if (processor.engineId() == "tesseract") languageEdit->setText(localLanguagePreference());
     document.preserveFormatting = preserveFormattingAction->isChecked();
     document.useRawOcrOutput = rawOcrOutputAction->isChecked();
     document.mathOcr = mathMode->isChecked();
@@ -2542,7 +2584,9 @@ bool MainWindow::loadProjectFile(const QString &path, bool recovered, const QStr
     externalDirty = recovered;
     mathMode->setChecked(document.mathOcr);
     { const QSignalBlocker blocker(unicodeFormulasAction); unicodeFormulasAction->setChecked(document.unicodeFormulas); }
-    if (const auto *first = document.page(1); first && !mathMode->isChecked() &&
+    if (processor.engineId() == "tesseract" && document.language == "auto")
+        languageEdit->setText("auto");
+    else if (const auto *first = document.page(1); first && !mathMode->isChecked() &&
         std::ranges::any_of(first->imageRegions, [](const auto &r) { return !r.content.isEmpty(); }) &&
         !first->language.isEmpty())
         languageEdit->setText(first->language);
@@ -2966,7 +3010,7 @@ void MainWindow::showPage(int number)
     originalPath = document.sourceForPage(number).path;
     updatePageControls();
     if (const OcrPage *page = document.page(number);
-        page && !mathMode->isChecked() && (page->engineId == processor.engineId() || page->engineId == "local-mixed") && !page->language.isEmpty())
+        page && !mathMode->isChecked() && !localAutoLanguage() && (page->engineId == processor.engineId() || page->engineId == "local-mixed") && !page->language.isEmpty())
         languageEdit->setText(page->engineId == "tesseract"
             ? processing::TesseractEngine::modelLanguage(page->language) : page->language);
     wordList->clear();
@@ -3292,7 +3336,7 @@ void MainWindow::configureOcrEngine()
     languagePickerButton->setEnabled(!mathMode->isChecked());
     languageEdit->setReadOnly(provider->currentIndex() > 1);
     languageEdit->setToolTip(tesseract
-        ? tr("Tesseract languages, for example eng+deu. The first language is primary.")
+        ? tr("Use auto to detect the language of each page, or enter codes such as eng+deu.")
         : provider->currentIndex() == 1
             ? tr("Language configured on the PaddleOCR service, for example en")
             : tr("This engine chooses its model vocabulary; language is auto."));
@@ -3345,7 +3389,8 @@ void MainWindow::configureOcrServices()
         const bool local=selected->provider=="tesseract";
         languageEdit->setText(local ? processing::TesseractEngine::modelLanguage(selected->language.isEmpty() ? current.language : selected->language) : selected->language.isEmpty() ? QStringLiteral("auto") : selected->language);
         languageEdit->setReadOnly(!local && selected->provider!="paddleocr");
-        languageEdit->setToolTip(local ? tr("Tesseract languages, for example rus+eng.") : tr("Language reported by the selected OCR service."));
+        languageEdit->setToolTip(local ? tr("Use auto to detect the language of each page, or enter codes such as eng+deu.") : tr("Language reported by the selected OCR service."));
+        if (local) QSettings("YAGF","YAGF Revival").setValue("ocr/localLanguage",languageEdit->text());
         languagePickerAction->setEnabled(local);
     }
     auto primary=dialog.primaryService().value_or(current);
@@ -3499,13 +3544,32 @@ void MainWindow::chooseOcrLanguages()
         languagePickerButton->showMenu();
 }
 
+bool MainWindow::localAutoLanguage() const
+{
+    return processor.engineId() == "tesseract" && languageEdit->text().trimmed() == "auto";
+}
+
+void MainWindow::updateLanguageButtonLabel()
+{
+    if (localAutoLanguage()) {
+        const auto *page = document.page(currentPage);
+        const auto code = page && (page->engineId == "tesseract" || page->engineId == "local-mixed" || page->engineId.isEmpty())
+            ? page->language : QString();
+        languagePickerButton->setText(code.isEmpty() || code == "auto" ? tr("Language: Auto") : tr("Auto (%1)").arg(code));
+        languagePickerButton->setToolTip(tr("Detect the language of each page using installed Tesseract languages."));
+    } else {
+        languagePickerButton->setText(tr("Languages: %1").arg(languageEdit->text()));
+        languagePickerButton->setToolTip(tr("OCR languages: %1. Select languages or enter a combination.").arg(languageEdit->text()));
+    }
+}
+
 void MainWindow::refreshOcrLanguageList()
 {
     const QSignalBlocker blocker(ocrLanguageList);
     ocrLanguageList->clear();
     const bool local = processor.engineId() == "tesseract";
     ocrLanguageList->setVisible(local);
-    ocrLanguageStatus->setText(local ? tr("Check languages to recognize together. The first code is primary.")
+    ocrLanguageStatus->setText(local ? tr("Detect one language per page, or check languages to use together. The first code is primary.")
         : languageEdit->toolTip());
     if (!local) return;
     const auto installed = processing::installedTesseractLanguages();
@@ -3515,8 +3579,8 @@ void MainWindow::refreshOcrLanguageList()
     }
     const auto &languages = installed->codes;
     const auto selected = languageEdit->text().split('+', Qt::SkipEmptyParts);
-    for (const auto &language : languages) {
-        auto *item = new QListWidgetItem(language, ocrLanguageList);
+    for (const auto &language : QStringList{"auto"} + languages) {
+        auto *item = new QListWidgetItem(language == "auto" ? tr("Auto-detect language") : language, ocrLanguageList);
         item->setData(Qt::UserRole, language);
         item->setFlags(item->flags() | Qt::ItemIsUserCheckable);
         item->setCheckState(selected.contains(language) ? Qt::Checked : Qt::Unchecked);
@@ -3637,6 +3701,7 @@ void MainWindow::createRegionFromSelection()
 
 void MainWindow::showDocument()
 {
+    updateLanguageButtonLabel();
     if (verification) verification->setPage(currentPage);
     const QSignalBlocker blockListSignals(wordList);
     const QSignalBlocker blockRegionSignals(regionList);
@@ -4324,13 +4389,13 @@ void MainWindow::showBlockContextMenu(int index, const QPoint &globalPosition)
     addLanguage(tr("Not a text"), region.language, true);
     languages->addSeparator();
     const bool tesseract = !region.content.isEmpty() || processor.engineId() == QStringLiteral("tesseract");
-    const QStringList labels{tr("Automatic"), tr("English"), tr("German"), tr("French"), tr("Spanish"),
+    const QStringList labels{tr("Auto-detect language"), tr("English"), tr("German"), tr("French"), tr("Spanish"),
         tr("Italian"), tr("Portuguese"), tr("Russian"), tr("Ukrainian"), tr("Chinese"), tr("Japanese"),
         tr("Korean"), tr("Arabic"), tr("Hebrew")};
     const QStringList codes = tesseract
-        ? QStringList{"", "eng", "deu", "fra", "spa", "ita", "por", "rus", "ukr", "chi_sim", "jpn", "kor", "ara", "heb"}
+        ? QStringList{"auto", "eng", "deu", "fra", "spa", "ita", "por", "rus", "ukr", "chi_sim", "jpn", "kor", "ara", "heb"}
         : QStringList{"auto", "en", "de", "fr", "es", "it", "pt", "ru", "uk", "zh", "ja", "ko", "ar", "he"};
-    for (int i = tesseract ? 1 : 0; i < labels.size(); ++i) addLanguage(labels[i], codes[i]);
+    for (int i = 0; i < labels.size(); ++i) addLanguage(labels[i], codes[i]);
     if (processor.engineId() == "tesseract") {
         languages->addAction(tr("Add language…"), this, [this, index, region] {
             if (const auto codes = chooseAdditionalOcrLanguage(this, region.language))
@@ -4425,9 +4490,13 @@ void MainWindow::refreshSpellLanguage()
         const auto *page = document.page(currentPage);
         const QString fallback = page && !page->language.isEmpty() && page->language != "auto"
             ? page->language : languageEdit->text().trimmed();
+        const auto spellingCode = [&](const ImageRegion &region) {
+            const auto code = blockLanguage(region);
+            return code == "auto" ? fallback : code;
+        };
         if (page && !selectedRegionIds.isEmpty()) {
             for (const auto &region : page->imageRegions)
-                if (selectedRegionIds.contains(region.id) && !region.notText) languages.append(blockLanguage(region));
+                if (selectedRegionIds.contains(region.id) && !region.notText) languages.append(spellingCode(region));
             languages.removeDuplicates();
             if (languages.isEmpty()) languages.append(fallback);
         } else if (page && !selectedWords.isEmpty()) {
@@ -4436,7 +4505,7 @@ void MainWindow::refreshSpellLanguage()
                 QString code = fallback;
                 for (const auto &region : page->imageRegions)
                     if (!region.notText && region.shape().contains(page->words[index].bounds.center())) {
-                        code = blockLanguage(region);
+                        code = spellingCode(region);
                         break;
                     }
                 if (!languages.contains(code)) languages.append(code);

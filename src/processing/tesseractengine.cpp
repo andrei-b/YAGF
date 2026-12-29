@@ -6,9 +6,11 @@
 #include <QDir>
 #include <QJsonArray>
 #include <QRegularExpression>
+#include <QSet>
 
 #include <QElapsedTimer>
 #include <QFile>
+#include <QLocale>
 #include <QProcess>
 #include <QProcessEnvironment>
 #include <QStandardPaths>
@@ -56,19 +58,40 @@ ScriptSupport scriptSupport(const QString &executable, std::stop_token stop,
     return available;
 }
 
-} // namespace
-
-std::expected<TesseractLanguages,QString> installedTesseractLanguages()
+// Language probes never run the script refiner or record a page reading.
+// Keep both discovery and sampling interruptible during batch OCR.
+std::expected<QByteArray,QString> languageProbe(const QStringList &arguments, int timeout,
+    std::stop_token stop, const std::atomic_bool *cancelled)
 {
     QProcess process;
-    process.start("tesseract", {"--list-langs"});
-    if (!process.waitForFinished(5000) || process.exitStatus() != QProcess::NormalExit || process.exitCode() != 0) {
-        const auto error = process.error() == QProcess::UnknownError
-            ? QString::fromUtf8(process.readAllStandardError()).trimmed() : process.errorString();
-        if (process.state() != QProcess::NotRunning) { process.kill(); process.waitForFinished(); }
-        return std::unexpected(error);
+    auto env = QProcessEnvironment::systemEnvironment();
+    env.insert("OMP_THREAD_LIMIT", "1");
+    process.setProcessEnvironment(env);
+    QElapsedTimer timer;
+    timer.start();
+    process.start("tesseract", arguments);
+    while (process.state() != QProcess::NotRunning) {
+        if (stop.stop_requested() || (cancelled && cancelled->load()) || timer.elapsed() >= timeout) {
+            process.kill();
+            process.waitForFinished(1000);
+            return std::unexpected(QStringLiteral("Language check cancelled or timed out."));
+        }
+        process.waitForFinished(50);
     }
-    const QString output = QString::fromUtf8(process.readAllStandardOutput() + process.readAllStandardError());
+    if (process.error() == QProcess::FailedToStart) return std::unexpected(process.errorString());
+    const auto diagnostics = process.readAllStandardError();
+    if (process.exitStatus() != QProcess::NormalExit || process.exitCode() != 0)
+        return std::unexpected(QString::fromUtf8(diagnostics).trimmed());
+    auto output = process.readAllStandardOutput();
+    if (arguments.first() == "--list-langs") output += diagnostics;
+    return output;
+}
+
+std::expected<TesseractLanguages,QString> availableLanguages(std::stop_token stop, const std::atomic_bool *cancelled)
+{
+    const auto response = languageProbe({"--list-langs"}, 5000, stop, cancelled);
+    if (!response) return std::unexpected(response.error());
+    const QString output = QString::fromUtf8(*response);
     static const QRegularExpression location(QStringLiteral("List of available languages in \"([^\"]+)\""));
     static const QRegularExpression code(QStringLiteral("^[A-Za-z][A-Za-z0-9_/-]*$"));
     TesseractLanguages languages;
@@ -82,20 +105,150 @@ std::expected<TesseractLanguages,QString> installedTesseractLanguages()
     return languages;
 }
 
+QImage languageSample(const QImage &image)
+{
+    // Sample a band with several lines of ink, avoiding blank margins and
+    // solid illustrations. The original image is used for recognition.
+    const auto reduced = image.width() > 1400 || image.height() > 2400
+        ? image.scaled(1400,2400,Qt::KeepAspectRatio,Qt::SmoothTransformation) : image;
+    const auto gray = reduced.convertToFormat(QImage::Format_Grayscale8);
+    const int height = std::min(180,gray.height());
+    QVector<int> ink(gray.height()+1);
+    int start = 0, best = 0;
+    for (int y=0; y<gray.height(); ++y) {
+        const auto *line = gray.constScanLine(y);
+        int changes = 0;
+        for (int x=1; x<gray.width(); ++x)
+            changes += (line[x-1]<160) != (line[x]<160);
+        ink[y+1] = ink[y] + std::min(changes,80);
+        if (y+1 >= height && ink[y+1]-ink[y+1-height] > best) {
+            best = ink[y+1]-ink[y+1-height];
+            start = y+1-height;
+        }
+    }
+    if (!best) return {};
+    return gray.copy(0,start,gray.width(),height);
+}
+
+struct LanguageScore {
+    QString code;
+    double confidence = 0;
+    int letters = 0;
+};
+
+LanguageScore scoreLanguage(const QString &code, const QByteArray &tsv)
+{
+    // Short, common words help separate models that share the same alphabet
+    // and can read each other's text with very similar confidence.
+    static const QHash<QString,QSet<QString>> words{
+        {"eng", {"the","and","is","of","for","with","that","this","are","from","to","in"}},
+        {"deu", {"der","die","das","und","ist","den","von","mit","für","ein","eine","auf"}},
+        {"fra", {"le","la","les","des","du","une","et","est","pour","dans","que","avec"}},
+        {"spa", {"la","el","los","las","del","que","es","con","por","una","para","en"}},
+        {"ita", {"il","la","del","di","che","per","con","una","della","nel","sono"}},
+        {"por", {"os","as","para","que","com","uma","por","em","do","da","não"}},
+        {"rus", {"это","для","что","как","на","из","по","от","при","или","не"}},
+        {"ukr", {"це","для","що","як","на","із","до","від","або","та","не"}}
+    };
+    const auto common = words.constFind(code);
+    LanguageScore result{code};
+    for (const auto &row : tsv.split('\n')) {
+        if (!row.startsWith("5\t")) continue;
+        const auto fields = row.split('\t');
+        if (fields.size() < 12) continue;
+        const auto confidence = fields[10].toDouble();
+        if (!(confidence >= 0 && confidence <= 100)) continue;
+        const QString text = QString::fromUtf8(fields[11]).trimmed().toLower();
+        int letters = 0;
+        for (auto c : text) letters += c.isLetter();
+        if (!letters || letters*2 < text.size()) continue;
+        const bool familiar = common != words.cend() && common->contains(text);
+        result.letters += letters;
+        result.confidence += letters*confidence + (familiar ? 120 : 0);
+    }
+    return result;
+}
+} // namespace
+
+std::expected<TesseractLanguages,QString> installedTesseractLanguages()
+{
+    return availableLanguages({},nullptr);
+}
+
 QString TesseractEngine::modelLanguage(const QString &language)
 {
     // Region settings and imported projects can carry the short provider codes.
     const auto selected = language.trimmed();
-    if (selected.isEmpty() || selected == QStringLiteral("auto")) return QStringLiteral("eng");
-    QStringList languages = selected.split('+');
+    if (selected.isEmpty()) return QStringLiteral("eng");
+    QStringList languages = selected.split('+',Qt::SkipEmptyParts);
     for (QString &code : languages) {
         code = code.trimmed();
+        if (code.compare("auto",Qt::CaseInsensitive) == 0) code = "auto";
         if (code == QStringLiteral("en")) code = QStringLiteral("eng");
         else if (code == QStringLiteral("ru")) code = QStringLiteral("rus");
         else if (code == QStringLiteral("de")) code = QStringLiteral("deu");
     }
+    // Never pass "auto" to Tesseract as a traineddata file.
+    languages.removeAll("auto");
+    if (languages.isEmpty()) return QStringLiteral("auto");
     languages.removeDuplicates();
     return languages.join('+');
+}
+
+QString TesseractEngine::resolveLanguage(const QImage &image, const QString &language,
+                                        std::stop_token stop, const std::atomic_bool *cancelled)
+{
+    const auto requested = modelLanguage(language);
+    if (requested != "auto") return requested;
+    const auto interrupted = [&] { return stop.stop_requested() || (cancelled && cancelled->load()); };
+    if (interrupted() || image.isNull()) return QStringLiteral("eng");
+    const auto available = availableLanguages(stop,cancelled);
+    if (!available || interrupted()) return QStringLiteral("eng");
+    QStringList codes = available->codes;
+    codes.removeIf([](const QString &code) {
+        return code == "equ" || code == "auto" || code.contains('/') || code.endsWith("_vert");
+    });
+    if (codes.isEmpty()) return QStringLiteral("eng");
+    // Prefer English for inconclusive or empty samples when installed.
+    const auto prioritize = [&](const QString &code) {
+        if (codes.removeOne(code)) codes.prepend(code);
+    };
+#if QT_VERSION >= QT_VERSION_CHECK(6, 3, 0)
+    prioritize(QLocale::languageToCode(QLocale::system().language(),QLocale::ISO639Part3));
+#endif
+    prioritize("eng");
+    const QString fallback = codes.first();
+    if (codes.size() == 1) return fallback;
+    const auto sample = languageSample(image);
+    if (sample.isNull() || interrupted()) return fallback;
+    QTemporaryDir directory;
+    const auto path = directory.filePath("sample.png");
+    if (!directory.isValid() || !sample.save(path)) return fallback;
+    QElapsedTimer timer;
+    timer.start();
+    QVector<LanguageScore> scores;
+    int mostLetters = 0;
+    for (const auto &code : codes) {
+        const int remaining = 5000 - timer.elapsed();
+        if (remaining <= 0 || interrupted()) break;
+        auto tsv = languageProbe({path,"stdout","-l",code,"--psm","6","tsv"},
+                                 std::min(remaining,2000),stop,cancelled);
+        if (!tsv) continue;
+        scores.append(scoreLanguage(code,*tsv));
+        mostLetters = std::max(mostLetters,scores.last().letters);
+    }
+    QString best = fallback;
+    double bestScore = 40;
+    for (const auto &score : scores) {
+        // A single confident word must not beat a well-read paragraph.
+        if (score.letters < 4) continue;
+        const double quality = score.confidence / std::max(score.letters, mostLetters*3/4);
+        if (quality > bestScore) {
+            bestScore = quality;
+            best = score.code;
+        }
+    }
+    return best;
 }
 
 std::expected<RecognitionResult, OcrError> TesseractEngine::recognizeResult(
@@ -130,8 +283,9 @@ std::expected<core::OcrPage, OcrError> TesseractEngine::recognize(
         return std::unexpected(OcrError{QStringLiteral("Could not prepare the OCR image.")});
     if (interrupted()) return std::unexpected(OcrError{{}, true});
     OcrOptions resolved = options;
+    resolved.language = resolveLanguage(image,options.language,stop,cancelled);
+    if (interrupted()) return std::unexpected(OcrError{{}, true});
     if (options.progress) options.progress(QStringLiteral("Reading text with Tesseract"),0,0);
-    resolved.language = modelLanguage(options.language);
     QStringList arguments{imagePath, QStringLiteral("stdout"), QStringLiteral("-l"), resolved.language};
     if (options.singleTextLine) arguments << QStringLiteral("--psm") << QStringLiteral("7");
     if (!options.userWords.isEmpty()) {

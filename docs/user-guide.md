@@ -4,6 +4,8 @@ See the [README](../README.md) for installation, builds and screenshots.
 
 ## Current workflow
 
+When the page preview is narrow, the **»** arrow at the right of the floating toolbar opens **More page tools**. It contains the commands that no longer fit, including **Smart split options** when the split button is hidden.
+
 The **Recognize** split button runs recognition on the current page or selected blocks. Its arrow menu contains **Recognize all** and **Math only**; single-page and whole-document actions have different icons. **Cancel** appears only during recognition. **Languages** opens the OCR language selector. With local Tesseract, choose **Add language…** to search for a language by name.
 
 Zoom, **Fit page**, rotation, **Correct skew**, **Smart split**, and **Clear all blocks** are on the translucent toolbar at the top of the image preview. Its leftmost pin button switches between staying visible and appearing when the pointer approaches the top edge; this setting is remembered. The toolbar stays at the top of the visible preview when scrolling. Selecting a block replaces rotation and skew correction with block recognition, options, and removal controls. **Correct skew** detects the remaining text-line tilt and updates the saved angle, preserving other preprocessing settings. It moves the saved text, corrections, and regions through the recorded source coordinates. When skew correction is the latest undoable action on the current page, an **Undo skew correction** button appears beside it and restores the previous image, text, and blocks. The button follows Undo/Redo history and hides after undoing the correction or making another edit. **Clear all blocks** is also available in block context menus and supports Undo. Opening a project shows a loading indicator while its pages are restored and the first preview is rendered.
@@ -47,6 +49,14 @@ The project and document JSON schemas are version 2. They record the source path
 Projects also retain native recognition evidence: Markdown, structured model output, formulas, table metadata, figures, layout relationships, model versions, and input/crop provenance. Editing the document does not alter that evidence. Real word boxes remain exact; line/block output stays coarse. If a model returns no coordinates, YAGF uses an explicitly inferred editing block covering the submitted image or crop and records no model-produced box or source fragments. These optional fields do not prevent older projects from opening.
 
 Recognition runs through `IOcrEngine` in `processing/`. Tesseract is the default provider. Choose **Tools → Recognition → OCR engine…** to use an optional remote service and enter its URL and bearer token if configured. The token stays in memory for this session; each provider's URL is saved in desktop settings. PaddleOCR and RapidOCR return line boxes, docTR and Kraken return word boxes, and Surya returns ordered layout blocks with region types. See [service/README.md](../service/README.md) for setup and the HTTP protocol. `DocumentProcessor` runs engine work asynchronously and handles PDF rendering, batching, and cancellation. The `core` document model has no Python or inference framework dependency.
+
+### Detect or choose an OCR language
+
+Local Tesseract starts in **Auto** mode. Open **Languages → Auto-detect language** to return to this mode after choosing a language manually. An older saved OCR service no longer sets the default for new documents. YAGF remembers your explicit language choice and respects the languages saved in existing projects.
+
+Auto checks a small sample of each page against installed text models. It compares recognized letters, confidence and common words, then uses the selected model on the original image. The toolbar shows the page's last language code, for example **Auto (deu)**. Batch recognition checks each page separately. Right-click a block and choose **Select block language → Auto-detect language** to check its text separately.
+
+The check has a time limit and may skip some models if many packs are installed. For very little readable text, YAGF falls back to English when available. Choose a specific language to skip the check or select several languages for bilingual pages.
 
 ### Add an OCR language
 

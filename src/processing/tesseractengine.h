@@ -25,6 +25,8 @@ public:
         const std::atomic_bool *cancelled);
 
     static QString modelLanguage(const QString &language);
+    static QString resolveLanguage(const QImage &image, const QString &language, std::stop_token stop,
+                                   const std::atomic_bool *cancelled = nullptr);
     QJsonObject lastStructuredOutput() const override { return structuredOutput; }
     QJsonObject lastRunDetails() const override { return runDetails; }
     static std::expected<core::OcrPage, OcrError> parseTsv(

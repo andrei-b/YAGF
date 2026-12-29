@@ -199,6 +199,8 @@ private:
     void configureDocumentContext();
     void reviewNextSpecialist();
     void chooseOcrLanguages();
+    bool localAutoLanguage() const;
+    void updateLanguageButtonLabel();
     void refreshOcrLanguageList();
     void finishProjectLoading();
     void refreshImageToolbar();

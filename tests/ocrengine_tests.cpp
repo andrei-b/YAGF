@@ -437,9 +437,97 @@ if [ -e "$0.invalid" ]; then echo '<' >> "$2.hocr"; fi
 }
 }
 
+static void testAutoLanguage()
+{
+    QTemporaryDir directory;
+    assert(directory.isValid());
+    const auto oldPath = qgetenv("PATH");
+    QFile script(directory.filePath("tesseract"));
+    assert(script.open(QIODevice::WriteOnly));
+    script.write(R"SH(#!/bin/sh
+case "$1" in
+    --list-langs)
+        if [ "$LANG_TEST_MODEL" = slow ]; then exec sleep 5; fi
+        if [ "$LANG_TEST_MODEL" = single ]; then echo deu; exit; fi
+        printf 'List of available languages:\nrus\ndeu\neng\nequ\nosd\nscript/Latin\n'
+        exit;;
+    --version|--print-parameters) exit;;
+esac
+if [ "$5" = "--psm" ] && [ "$6" = 6 ]; then echo probe >> "$LANG_TEST_LOG"; fi
+case "$4" in
+    eng|deu|rus|eng+deu) ;;
+    *) echo unexpected >> "$LANG_TEST_LOG"; exit 1;;
+esac
+confidence=55
+if [ "$4" = "$LANG_TEST_MODEL" ]; then confidence=95; fi
+printf 'level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext\n'
+printf '5\t1\t1\t1\t1\t1\t10\t10\t40\t12\t%s\tSample\n' "$confidence"
+)SH");
+    script.close();
+    assert(script.setPermissions(QFileDevice::ReadOwner|QFileDevice::WriteOwner|QFileDevice::ExeOwner));
+    qputenv("PATH",QFile::encodeName(directory.path())+':'+oldPath);
+    QFile log(directory.filePath("probes"));
+    qputenv("LANG_TEST_LOG",QFile::encodeName(log.fileName()));
+    QImage page(300,120,QImage::Format_RGB32);
+    page.fill(Qt::white);
+    qputenv("LANG_TEST_MODEL","rus");
+    assert(TesseractEngine::resolveLanguage(page,"eng+deu",{})=="eng+deu" && !log.exists());
+    assert(TesseractEngine::resolveLanguage(page,"auto",{})=="eng");
+    assert(TesseractEngine::modelLanguage("auto+de")=="deu");
+    QPainter painter(&page);
+    painter.fillRect(10,10,40,12,Qt::black);
+    painter.end();
+    for (const auto *code : {"rus","eng","deu"}) {
+        qputenv("LANG_TEST_MODEL",code);
+        auto reading = TesseractEngine().recognize(page,{.language="auto"},{});
+        assert(reading && reading->language == code);
+    }
+    qputenv("LANG_TEST_MODEL","single");
+    assert(TesseractEngine::resolveLanguage(page,"auto",{})=="deu");
+    assert(log.open(QIODevice::ReadOnly));
+    // Three candidate packs per nonblank sample. Metadata discovery can
+    // independently call --list-langs while recording recognition history.
+    assert(log.readAll()==QByteArray("probe\n").repeated(9));
+    {
+        const QString path = directory.filePath("batch.png");
+        assert(page.save(path));
+        yagf::core::OcrDocument book;
+        book.sourcePath = path;
+        book.totalPages = 3;
+        book.pageSources = {{path},{path},{path}};
+        book.useRawOcrOutput = true;
+        DocumentProcessor processor(nullptr,&book);
+        QEventLoop loop;
+        QStringList models;
+        qputenv("LANG_TEST_MODEL","deu");
+        QObject::connect(&processor,&DocumentProcessor::batchPageRecognized,&loop,
+            [&](const yagf::core::OcrPage &result) {
+                models.append(result.language);
+                qputenv("LANG_TEST_MODEL","rus");
+            });
+        QObject::connect(&processor,&DocumentProcessor::batchFinished,&loop,&QEventLoop::quit);
+        QTimer::singleShot(5000,&loop,&QEventLoop::quit);
+        processor.recognizePages({{1,"auto"},{2,"auto"},{3,"eng+deu"}});
+        loop.exec();
+        assert((models==QStringList{"deu","rus","eng+deu"}));
+        assert(log.readAll()==QByteArray("probe\n").repeated(6));
+    }
+    qputenv("LANG_TEST_MODEL","slow");
+    std::stop_source stop;
+    std::jthread cancel([&]{std::this_thread::sleep_for(std::chrono::milliseconds(100));stop.request_stop();});
+    QElapsedTimer timer;
+    timer.start();
+    auto result = TesseractEngine().recognize(page,{.language="auto"},stop.get_token());
+    assert(!result && result.error().cancelled && timer.elapsed()<2000);
+    qunsetenv("LANG_TEST_MODEL");
+    qunsetenv("LANG_TEST_LOG");
+    qputenv("PATH",oldPath);
+}
+
 int main(int argc, char **argv)
 {
     QCoreApplication app(argc, argv);
+    testAutoLanguage();
     const QByteArray tsv =
         "level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext\n"
         "5\t1\t1\t1\t1\t1\t10\t20\t30\t12\t91.2\tHello\n"

@@ -473,19 +473,16 @@ void DocumentProcessor::startOcrImage(const QString &path, const QImage &image,
     const int savedDpi = savedPage ? savedPage->renderDpi : jobDpi;
     if (book && engine->id() == "tesseract") {
         options.language = TesseractEngine::modelLanguage(options.language);
-        if (!batch || batchIndex == 0 || vocabularyLanguage != options.language ||
-            nextEvidencePage > options.pageNumber) {
+        if (!batch || batchIndex == 0 || nextEvidencePage > options.pageNumber) {
             batchVocabulary = {};
-            vocabularyLanguage = options.language;
             nextEvidencePage = 1;
         }
         // In a sparse project a high page number can have very few recognized predecessors.
         for (const auto &page : book->pages) {
-            if (page.number >= nextEvidencePage && page.number < options.pageNumber &&
-                TesseractEngine::modelLanguage(page.language) == options.language) batchVocabulary.addPage(page);
+            if (page.number >= nextEvidencePage && page.number < options.pageNumber)
+                batchVocabulary[TesseractEngine::modelLanguage(page.language)].addPage(page);
         }
         nextEvidencePage = options.pageNumber;
-        options.userWords = batchVocabulary.terms();
     }
     QVector<QRect> formulaRegions;
     if (book && formulaEngine && engine->id() == "tesseract") {
@@ -516,7 +513,7 @@ void DocumentProcessor::startOcrImage(const QString &path, const QImage &image,
     const bool parallelFormulas = textService.key() != formulaService.key() && !sharedEndpoint;
     QVector<core::ImageRegion> blocks = selected;
     if (blocks.isEmpty() && savedPage) {
-        const bool newLanguage = localText && region.isEmpty() && !savedPage->language.isEmpty() &&
+        const bool newLanguage = localText && options.language != "auto" && region.isEmpty() && !savedPage->language.isEmpty() &&
             TesseractEngine::modelLanguage(savedPage->language) != options.language;
         for (const auto &block : savedPage->imageRegions) {
             if (block.autoDetected && (splitOnly || (newLanguage && block.detectedLabel.isEmpty()))) continue;
@@ -556,7 +553,7 @@ void DocumentProcessor::startOcrImage(const QString &path, const QImage &image,
     const bool mathProject = pageScan && book && hasMathContent(*book);
     const auto layoutBase = (deskewLayout || pageScan || options.refineInlineScripts) && savedPage ? *savedPage : core::OcrPage{};
     const auto rawPath = pagedSource ? pageFile(options.pageNumber) : sourcePath;
-    ocrWatcher.setFuture(QtConcurrent::run([this, path, image, options, region, token, formulaRegions, pagedSource, jobDpi, savedImageSize, savedDpi, batch, blocks, smart, automatic, localText, splitOnly, selected, rawOutput, symbolRules, unicodeFormulas, layoutService, automaticLayout, deferredCompanion, parallelFormulas, savedCoordinates, preprocessing, sourcePath, rawPath, layoutBase, deskewLayout, tableService, pageScan, mathProject, subscripts=bookSubscripts]() mutable {
+    ocrWatcher.setFuture(QtConcurrent::run([this, path, image, options, region, token, formulaRegions, pagedSource, jobDpi, savedImageSize, savedDpi, batch, blocks, smart, automatic, localText, splitOnly, selected, rawOutput, symbolRules, unicodeFormulas, layoutService, automaticLayout, deferredCompanion, parallelFormulas, savedCoordinates, preprocessing, sourcePath, rawPath, layoutBase, deskewLayout, tableService, pageScan, mathProject, subscripts=bookSubscripts, vocabulary=batchVocabulary]() mutable {
         const auto startedUtc=QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs);
         QElapsedTimer elapsed;elapsed.start();QImage auditInput;core::OcrPage auditPage;
         auto perform=[&]() -> OcrJobResult {
@@ -572,6 +569,24 @@ void DocumentProcessor::startOcrImage(const QString &path, const QImage &image,
                     QStringLiteral("Could not read OCR image: %1").arg(reader.errorString())});
                 return result;
             }
+        }
+        // Resolve once on the worker, before skew analysis and splitting. The
+        // UI keeps Auto selected while each page records the actual model.
+        if (localText && !tableService) {
+            if (options.language == "auto") {
+                if (options.progress) options.progress(QStringLiteral("Detecting OCR language"),0,0);
+                const auto sample = region.isEmpty() ? input
+                    : blocks.size() == 1 ? blocks.first().crop(input) : input.copy(region.intersected(input.rect()));
+                options.language = TesseractEngine::resolveLanguage(sample,options.language,token);
+                if (token.stop_requested()) {
+                    result.outcome = std::unexpected(OcrError{{},true});
+                    return result;
+                }
+                if (region.isEmpty() && selected.isEmpty() && !layoutBase.language.isEmpty() &&
+                    TesseractEngine::modelLanguage(layoutBase.language) != options.language)
+                    blocks.removeIf([](const auto &block){ return block.autoDetected && block.detectedLabel.isEmpty(); });
+            }
+            options.userWords = vocabulary.value(options.language).terms();
         }
         const int dpi = pagedSource && !batch && savedImageSize == input.size() ? savedDpi : jobDpi;
         QSize sourceSize = input.size();
@@ -674,7 +689,11 @@ void DocumentProcessor::startOcrImage(const QString &path, const QImage &image,
         } else if (smart) {
             if (options.progress) options.progress(QStringLiteral("Detecting text and formula areas"),0,0);
             auto local = blocks;
-            for (auto &block : local) block.bounds.translate(-result.offset);
+            for (auto &block : local) {
+                block.bounds.translate(-result.offset);
+                // A region job already sampled this block in its own frame.
+                if (localText && !region.isEmpty() && block.language == "auto") block.language.clear();
+            }
             if (automaticLayout) {
                 if (options.progress) options.progress(QStringLiteral("Analyzing AI page layout"),0,0);
                 auto layoutOptions=options;layoutOptions.historyRole="layout";

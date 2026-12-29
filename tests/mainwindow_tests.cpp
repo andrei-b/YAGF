@@ -1216,7 +1216,8 @@ int main(int argc, char **argv)
         preferences.setValue("ocr/serviceLibrary",QJsonDocument(processing::ocrServicesJson({formulas})).toJson(QJsonDocument::Compact));
         for (int reopen=0;reopen<2;++reopen) {
             yagf::ui::MainWindow settingsWindow;
-            assert(settingsWindow.findChild<QLineEdit *>("languageField")->text()=="rus");
+            // A service saved by an older version must not force Russian on new documents.
+            assert(settingsWindow.findChild<QLineEdit *>("languageField")->text()=="auto");
             auto *settings=settingsWindow.findChild<QAction *>("ocrServicesAction");assert(settings);
             QTimer::singleShot(0,&settingsWindow,[&,reopen] {
                 auto *dialog=qobject_cast<QDialog *>(QApplication::activeModalWidget());assert(dialog);
@@ -1231,7 +1232,12 @@ int main(int argc, char **argv)
             settings->trigger();
             preferences.sync();assert(preferences.status()==QSettings::NoError);
         }
-        for (const auto *key:{"ocr/primaryService","ocr/formulaService","ocr/serviceLibrary","ocr/discoveryHosts","layout/url","layout/threshold","layout/automatic"}) preferences.remove(key);
+        preferences.setValue("ocr/localLanguage","rus");
+        {
+            yagf::ui::MainWindow explicitChoice;
+            assert(explicitChoice.findChild<QLineEdit *>("languageField")->text()=="rus");
+        }
+        for (const auto *key:{"ocr/localLanguage","ocr/primaryService","ocr/formulaService","ocr/serviceLibrary","ocr/discoveryHosts","layout/url","layout/threshold","layout/automatic"}) preferences.remove(key);
         QSettings().remove("layout/url");QSettings().remove("layout/threshold");
     }
     const QString sourcePath = directory.filePath(QStringLiteral("source.png"));
@@ -1398,15 +1404,23 @@ int main(int argc, char **argv)
     QAction *picker = nullptr;
     for (QAction *action : window.findChildren<QAction *>())
         if (action->text() == QStringLiteral("Choose OCR languages…")) picker = action;
-    assert(language && picker);
+    assert(language && picker && language->text()=="auto");
     bool choseLanguages = false;
     QTimer::singleShot(0, &window, [&] {
         auto *menu = qobject_cast<QMenu *>(QApplication::activePopupWidget());
         assert(menu && menu->objectName() == "ocrLanguageMenu");
         auto *list = menu->findChild<QListWidget *>(QStringLiteral("availableOcrLanguages"));
-        assert(list && list->count() == 2);
-        for (int i = 0; i < list->count(); ++i)
-            if (list->item(i)->text() == QStringLiteral("deu")) list->item(i)->setCheckState(Qt::Checked);
+        assert(list && list->count() == 3);
+        auto *automatic = list->item(0);
+        auto *english = list->findItems("eng",Qt::MatchExactly).first();
+        auto *german = list->findItems("deu",Qt::MatchExactly).first();
+        assert(automatic->data(Qt::UserRole) == "auto" && automatic->checkState() == Qt::Checked);
+        german->setCheckState(Qt::Checked);
+        assert(language->text()=="deu" && automatic->checkState()==Qt::Unchecked);
+        automatic->setCheckState(Qt::Checked);
+        assert(language->text()=="auto" && german->checkState()==Qt::Unchecked);
+        english->setCheckState(Qt::Checked);
+        german->setCheckState(Qt::Checked);
         choseLanguages = true;
         menu->close();
     });
@@ -1443,6 +1457,14 @@ int main(int argc, char **argv)
     QFile args(argsPath);
     assert(args.open(QIODevice::ReadOnly));
     assert(args.readAll().split('\n').contains("eng+deu"));
+    QTimer::singleShot(0, &window, [&] {
+        auto *menu = qobject_cast<QMenu *>(QApplication::activePopupWidget());
+        menu->findChild<QListWidget *>("availableOcrLanguages")->item(0)->setCheckState(Qt::Checked);
+        menu->close();
+    });
+    picker->trigger();
+    assert(language->text()=="auto" && languageDropdown->text()=="Auto (eng+deu)");
+    assert(QSettings("YAGF","YAGF Revival").value("ocr/localLanguage")=="auto");
     {
         yagf::ui::MainWindow rawSwitchWindow;
         rawSwitchWindow.loadSource(sourcePath);
@@ -1622,6 +1644,40 @@ int main(int argc, char **argv)
     pageView->viewport()->setCursor(Qt::SizeHorCursor);
     auto *splitControl=qobject_cast<QToolButton *>(imageTools->widgetForAction(pageView->findChild<QAction *>("imageSmartSplitAction")));
     assert(splitControl);
+    {
+        auto *more = imageTools->findChild<QToolButton *>("qt_toolbar_ext_button");
+        assert(more && more->menu());
+        const auto min = pageView->minimumWidth(), max = pageView->maximumWidth();
+        pageView->setFixedWidth(260);
+        QTest::qWait(50);
+        assert(more->isVisible() && more->isEnabled() && !splitControl->isVisible());
+        assert(imageTools->rect().contains(more->geometry()));
+        assert(more->accessibleName()=="More page tools");
+        // Check the painted indicator too. The default 5px padding on each
+        // side used to leave a visible but completely blank extension button.
+        const auto arrow = more->grab().toImage();
+        bool hasInk = false;
+        for (int y=0;y<arrow.height();++y) for (int x=0;x<arrow.width();++x) {
+            const auto color = arrow.pixelColor(x,y);
+            hasInk |= color.alpha() > 200 && color.lightness() < 150;
+        }
+        assert(hasInk);
+        for (int click=0; click<2; ++click) {
+            QTimer::singleShot(0,more,[&] {
+                assert(more->menu()->isVisible());
+                assert(more->menu()->actions().contains(splitControl->defaultAction()));
+                assert(more->menu()->actions().count(splitControl->menu()->menuAction())==1);
+                more->menu()->close();
+            });
+            more->showMenu();
+        }
+        pageView->setFixedWidth(imageTools->sizeHint().width()+80);
+        QTest::qWait(50);
+        assert(!more->isVisible() && splitControl->isVisible());
+        pageView->setMinimumWidth(min);
+        pageView->setMaximumWidth(max);
+        QTest::qWait(50);
+    }
     QTest::mouseMove(splitControl,splitControl->rect().center());
     QApplication::processEvents();
     assert(splitControl->cursor().shape()==Qt::ArrowCursor);
@@ -1800,6 +1856,8 @@ int main(int argc, char **argv)
         }
     };
     regions->setCurrentRow(0);
+    blockMenu(1, "Auto-detect language", true);
+    assert(regions->item(1)->text().contains("auto"));
     blockMenu(1, "German", true);
     assert(regions->item(1)->text().contains("deu"));
     assert(regions->currentRow() == 1 && !regions->item(0)->text().contains("deu"));

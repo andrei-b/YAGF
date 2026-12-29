@@ -558,7 +558,8 @@ private slots:
         ui::OcrServicesDialog dialog({text1,text2,formula,vision,layout},primary,nullptr,vision);
         auto *text=dialog.findChild<QComboBox *>("textOcrEngine"),*math=dialog.findChild<QComboBox *>("formulaOcrEngine");
         auto *tabs=dialog.findChild<QTabWidget *>("recognitionSettingsTabs");QVERIFY(tabs);QCOMPARE(tabs->currentIndex(),0);
-        QCOMPARE(text->count(),5);QCOMPARE(math->count(),3);
+        QCOMPARE(text->count(),6);QCOMPARE(math->count(),3);
+        QVERIFY(text->findText("Tesseract auto-detect language (local)") >= 0);
         QVERIFY(text->findData(formula.key())<0);QVERIFY(text->findData(layout.key())<0);QVERIFY(math->findData(text1.key())<0);
         QVERIFY(math->itemText(math->findData(formula.key())).contains(formula.model));
         QVERIFY(text->itemText(text->findData(text1.key())).contains(text1.model));
@@ -645,6 +646,9 @@ private slots:
             dialog.show();
             QTRY_VERIFY(models->isEnabled() && models->findText("Tesseract custom_book (local)") >= 0);
             QVERIFY(!dialog.primaryService());
+            models->setCurrentIndex(models->findText("Tesseract auto-detect language (local)"));
+            QVERIFY(dialog.primaryService());
+            QCOMPARE(dialog.primaryService()->language, "auto");
             models->setCurrentIndex(models->findText("Tesseract French (local)"));
             QVERIFY(dialog.primaryService());
             QCOMPARE(dialog.primaryService()->language, "fra");

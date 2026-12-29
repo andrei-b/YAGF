@@ -62,6 +62,13 @@ QToolBar#imageToolbar QToolButton {
 }
 QToolBar#imageToolbar QToolButton:hover { background: rgba(247, 236, 216, 185); }
 QToolBar#imageToolbar QToolButton:checked { background: rgba(205, 226, 251, 180); border-color: #adc9eb; }
+/* Qt reserves only the style's extension width. Normal button padding
+   consumes the entire indicator on styles with a 12 px extension. */
+QToolBar#imageToolbar QToolButton#qt_toolbar_ext_button {
+    padding: 0; border: 0; border-radius: 3px; background: #d3e6fb; color: #174e88;
+}
+QToolBar#imageToolbar QToolButton#qt_toolbar_ext_button:hover { background: #abcff6; }
+QToolBar#imageToolbar QToolButton#qt_toolbar_ext_button::menu-indicator { image: none; }
 QToolBar#imageToolbar QToolButton#imageSmartSplitButton { padding-right: 19px; }
 QToolBar#imageToolbar QToolButton::menu-button {
     background: rgba(255, 250, 242, 60);

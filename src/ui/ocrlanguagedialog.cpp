@@ -205,7 +205,7 @@ std::optional<QString> chooseAdditionalOcrLanguage(QWidget *parent,const QString
     layout->addWidget(buttons);
 
     Catalog data;
-    const auto current = selection.trimmed().isEmpty() ? QStringList{}
+    const auto current = selection.trimmed().isEmpty() || selection.trimmed() == "auto" ? QStringList{}
         : processing::TesseractEngine::modelLanguage(selection).split('+', Qt::SkipEmptyParts);
     std::optional<QString> result;
     std::stop_source cancellation;
