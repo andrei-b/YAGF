@@ -6,6 +6,16 @@
 #include <algorithm>
 
 namespace yagf::processing {
+// Common labels, dimensions, ordinals and units are weak evidence of a
+// formula, even when OCR places a digit directly beside a letter.
+inline bool ordinaryNumberedLabel(const QString &text)
+{
+    static const QRegularExpression label(
+        R"(^[(\[]?(?:[A-Z]{2,}\d{3,}|[vV]\d+(?:\.\d+)+|[23][dD]|\d+-?(?:st|nd|rd|th)|)"
+        R"(\d+(?:[.,]\d+)?(?:mm|cm|km|mg|kg|ml|ms|Hz|MHz|GHz|[KMGT]B))[)\].,;:]*$)");
+    return label.match(text).hasMatch();
+}
+
 inline bool compactAssignment(const QString &text)
 {
     // Short variables with indices can look like Cyrillic prose (рз, р3, х1).

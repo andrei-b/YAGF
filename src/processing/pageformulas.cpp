@@ -1,5 +1,6 @@
 #include "pageformulas.h"
 
+#include "compactassignment.h"
 #include "formulagrowth.h"
 #include "formulatext.h"
 #include "inlinesymbols.h"
@@ -134,7 +135,7 @@ Token classify(const QImage &gray, const OcrWord &word, const Line &line)
     const auto &s=word.text;
     if (s.isEmpty() || s.size()>80 || word.reviewed || word.geometryInferred || word.layoutBlock ||
         s!=word.originalText || !word.alternative.text.isEmpty() || !word.latexText.isEmpty() ||
-        b.height()>2.5*line.height || b.width()>40*line.height) return {};
+        b.height()>2.5*line.height || b.width()>40*line.height || ordinaryNumberedLabel(s)) return {};
     static const QRegularExpression names(R"(^(?:Link|Ker|ker|Hom|Im|sin|cos|tan|log|exp|lim|det|dim|rank)(?=[(A-Z]|$))");
     static const QRegularExpression prose(
         R"(\p{Ll}{3,}|\p{L}{4,}|^[([]?\p{Lu}\p{Ll}{2,}|^\((?:cf|pp?|fig|eq)\.|^(?:\p{L}\.){2,})"

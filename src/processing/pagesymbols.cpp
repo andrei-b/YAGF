@@ -938,6 +938,31 @@ bool revisitSubscripts(core::OcrPage &page, const QImage &image, const BookSubsc
     const auto before=page.words;
     matchSubscripts(page,gray,book,stop);
     checkScriptLayout(page,gray,book,stop);
+    // A later page may confirm a previously ambiguous formula retry.
+    // Match the native ink independently and require agreement on both
+    // the visible text and the location of the subscript.
+    static const QRegularExpression singleIndex(R"(^([^_^]+)_\{([^{}]+)\}([^_^]*)$)");
+    for (int i=0;i<page.words.size();++i) {
+        if (stop.stop_requested()) return false;
+        const auto &word=page.words.at(i);
+        const auto &alt=word.alternative;
+        if (!alt.formula || alt.sourceTokens.size()!=1 || page.specialistSpan(i).isEmpty() ||
+            alt.text.size()>96 || !gray.rect().contains(word.bounds)) continue;
+        const auto m=singleIndex.match(alt.text);
+        if (!m.hasMatch()) continue;
+        auto candidate=word;
+        candidate.alternative={};
+        if (!editable(candidate)) continue;
+        matchOperand(candidate,gray,book,page.number);
+        if (candidate.scripts.size()!=1 || candidate.text==word.text) continue;
+        const auto &script=candidate.scripts.first();
+        if (script.position!=ScriptPosition::Subscript ||
+            core::unicodeMath(m.captured(1))!=candidate.text.left(script.start) ||
+            core::unicodeMath(m.captured(2))!=candidate.text.mid(script.start,script.length) ||
+            (m.captured(3).isEmpty() ? candidate.text.size()!=script.start+script.length :
+                core::unicodeMath(m.captured(3))!=candidate.text.mid(script.start+script.length))) continue;
+        page.words[i]=std::move(candidate);
+    }
     if (stop.stop_requested()) return false;
     for (int i=0; i<before.size(); ++i) {
         const auto &a=before[i], &b=page.words.at(i);

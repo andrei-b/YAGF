@@ -1491,48 +1491,6 @@ static std::expected<core::OcrPage, OcrError> recognizeBlocks(const QImage &imag
     return page;
 }
 
-static void acceptInlineReading(core::OcrPage &page, const SymbolCrop &crop, OcrWord reading,
-    const QVector<core::ImageRegion> &previous, QSet<int> &removed, bool unicode=false)
-{
-    auto &anchor = page.words[crop.words.first()];
-    if (crop.child>=0) {
-        page.imageRegions[crop.child].setShape(crop.shape);
-    } else {
-        core::ImageRegion child;
-        child.setShape(crop.shape);
-        child.language = page.imageRegions[crop.parent].language;
-        child.content = "math";
-        child.detectedLabel = "inline_script";
-        child.autoDetected = true;
-        const auto old = std::ranges::find_if(previous,[&](const auto &r) {
-            return r.autoDetected && r.detectedLabel==child.detectedLabel && r.shape()==crop.shape;
-        });
-        child.id = old==previous.end() ? QUuid::createUuid().toString(QUuid::WithoutBraces) : old->id;
-        page.imageRegions.append(child);
-    }
-    reading.id = anchor.id;
-    reading.block = anchor.block;
-    reading.line = anchor.line;
-    reading.paragraph = anchor.paragraph;
-    reading.sourceWordIds.clear();
-    for (int j : crop.words) {
-        reading.sourceWordIds += page.words[j].sourceWordIds;
-        if (j!=crop.words.first()) removed.insert(j);
-    }
-    reading.sourceBoxes.clear();
-    for (auto part : crop.shape) reading.sourceBoxes.append(part);
-    if (!crop.symbol.suffix.isEmpty() && reading.text.endsWith(crop.symbol.suffix)) reading.text.chop(1);
-    reading.originalText = reading.text = "\\(" + reading.text + "\\)" + crop.symbol.suffix;
-    if (unicode) {
-        const auto converted=core::unicodeFormulaText(reading.text);
-        if (converted.converted) {
-            reading.latexText=reading.text;
-            reading.text=converted.text;
-        }
-    }
-    anchor = std::move(reading);
-}
-
 // Compare candidates only after all the crops have returned. Repeated
 // readings of one crop are not independent dictionary examples.
 static std::optional<OcrWord> choosePattern(const core::OcrPage &page, const SymbolCrop &crop,

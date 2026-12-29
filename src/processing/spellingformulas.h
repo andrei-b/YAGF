@@ -3,6 +3,7 @@
 #include "iocrengine.h"
 
 namespace yagf::processing {
+struct BookSubscripts;
 struct SpellingCandidate {
     int index;
     QString language;
@@ -14,10 +15,12 @@ struct SpellingCandidate {
 // Check every text element locally, even when no formula service is installed.
 QVector<SpellingCandidate> spellingCandidates(const core::OcrPage &page, const QImage &image,
     const QString &fallbackLanguage, std::stop_token stop);
-// Dictionary misses are candidates, not proof of mathematics. Keep native OCR
-// and attach math readings for source-linked review and explicit acceptance.
+// Retry suspicious text in context. Only structurally confirmed expressions
+// can replace OCR automatically. Dictionary misses alone remain alternatives.
 std::expected<QStringList, OcrError> collectSpellingFormulaReadings(
-    core::OcrPage &page, const QImage &image, std::stop_token stop, OcrProgress progress = {}, IOcrEngine *formulaProvider = nullptr, const OcrOptions &context = {});
+    core::OcrPage &page, const QImage &image, std::stop_token stop, OcrProgress progress = {},
+    IOcrEngine *formulaProvider = nullptr, const OcrOptions &context = {},
+    const BookSubscripts *dictionary = nullptr, const QRegion &protectedWords = {});
 // Retry unreviewed formula crops as prose. Only dictionary-supported text is
 // offered; the formula remains intact until the alternative is accepted.
 std::expected<QStringList, OcrError> collectFormulaTextReadings(

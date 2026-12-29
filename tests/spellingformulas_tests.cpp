@@ -1,4 +1,5 @@
 #include "spellingformulas.h"
+#include "nestedformula.h"
 #include "documentprocessor.h"
 #include "spellchecker.h"
 #include "verificationqueue.h"
@@ -332,9 +333,185 @@ private slots:
         auto p = page({word("H1(E)",10),word("$",55),word("H1(L)",100)},"eng");
         response("\\cong");
         QVERIFY(processing::collectSpellingFormulaReadings(p,image(p),{}));
-        QCOMPARE(crops().size(),1);
+        // Outside a math block the two indexed calls are also checked,
+        // without attaching them to the currency sign's alternative.
+        QCOMPARE(crops().size(),3);
+        QCOMPARE(p.specialistSpan(1),QVector<int>{1});
         QCOMPARE(p.words[1].alternative.text,"\\cong");
         QCOMPARE(p.words[1].text,"$");
+    }
+
+    void mixedLettersAndDigitsBypassSpellingWithoutGuessingScripts()
+    {
+        auto p=page({word("3E",5),word("x2",50),word("7(Z)",95),word("α٣,",140),
+                     word("AB12",185),word("р3",230),word("x1y2",275)},"zz_ZZ");
+        const auto scan=image(p);
+        const auto checks=processing::spellingCandidates(p,scan,{},{});
+        QCOMPARE(checks.size(),p.words.size());
+        for (const auto &check : checks) {
+            QVERIFY(!check.misspelled);
+            QVERIFY(check.mathNotation);
+        }
+        p.words[2].reviewed=true;
+        p.words[3].text="edited";
+        p.imageRegions={{"mixed",scan.rect(),{},false,"mixed"},
+                        {"manual",p.words[4].bounds,{},false,"math"}};
+        response("\\partial E");
+        QVERIFY(processing::collectSpellingFormulaReadings(p,scan,{}, {},nullptr,{},nullptr,p.words[5].bounds));
+        QCOMPARE(crops().size(),3);
+        QCOMPARE(p.words[0].text,"3E");
+        QCOMPARE(p.words[0].alternative.text,"\\partial E");
+        QCOMPARE(p.specialistSpan(0),QVector<int>{0});
+        QCOMPARE(p.words[1].text,"x2");
+        QCOMPARE(p.specialistSpan(1),QVector<int>{1});
+        for (int i=2;i<=5;++i) QVERIFY(p.words[i].alternative.text.isEmpty());
+        QCOMPARE(p.specialistSpan(6),QVector<int>{6});
+    }
+
+    void onlyUnmarkedDigitsTriggerAnotherReading()
+    {
+        auto p=page({word("H2(Eγ)",5),word("x2",50)},"zz_ZZ");
+        p.words[0].scripts={{4,1,{.75,.55,.15,.4}}};
+        p.words[1].scripts={{1,1,{.55,.55,.4,.4}}};
+        const auto checks=processing::spellingCandidates(p,image(p),{},{});
+        QCOMPARE(checks.size(),1);
+        QCOMPARE(checks.first().index,0);
+        p.imageRegions={{"mixed",image(p).rect(),{},false,"mixed"}};
+        response("H_{2}(E_{\\gamma})");
+        QVERIFY(processing::collectSpellingFormulaReadings(p,image(p),{}));
+        QCOMPARE(crops().size(),1);
+        QCOMPARE(p.words[0].text,"\\(H_{2}(E_{\\gamma})\\)");
+        QCOMPARE(p.words[1].htmlText(),"x<sub>2</sub>");
+    }
+
+    void failedDisplayWithTextFallbackGetsAnAlternativeWithoutAnotherBlock()
+    {
+        auto p=page({word("H2(Eγ)",5),word("x2",50)},"zz_ZZ");
+        p.words[0].scripts={{4,1,{.75,.55,.15,.4}}};
+        p.imageRegions={{"display",image(p).rect(),{},false,"math",true,"display_formula"},
+                        {"manual",p.words[1].bounds,{},false,"math"}};
+        response("H_{2}(E_{\\gamma})");
+        QVERIFY(processing::collectSpellingFormulaReadings(p,image(p),{}));
+        QCOMPARE(crops().size(),1);
+        QCOMPARE(p.words[0].alternative.text,"H_{2}(E_{\\gamma})");
+        QCOMPARE(p.words[0].htmlText(),"H2(E<sub>γ</sub>)");
+        QVERIFY(p.words[1].alternative.text.isEmpty());
+        QCOMPARE(p.imageRegions.size(),2);
+    }
+
+    void mixedProductAndRelationAreRetriedTogether()
+    {
+        auto p=page({word("Hello",5),word("x1y2",50),word("=",95),word("z3,",140),word("world",185)},"zz_ZZ");
+        p.imageRegions={{"mixed",image(p).rect(),{},false,"mixed"}};
+        response("x_{1}y_{2}=z_{3}");
+        QVERIFY(processing::collectSpellingFormulaReadings(p,image(p),{}));
+        QCOMPARE(crops().size(),1);
+        QCOMPARE(p.words.size(),3);
+        QCOMPARE(p.words[1].text,"\\(x_{1}y_{2}=z_{3}\\),");
+    }
+
+    void ordinaryNumbersAreNotFormulaHints()
+    {
+        auto p=page({word("3D",5),word("ISO9001,",50),word("21st",95),word("12kg",140),
+                     word("v1.2",185),word("3-manifold",230),word("p.75",275),word("2026",320)},"zz_ZZ");
+        p.imageRegions={{"mixed",image(p).rect(),{},false,"mixed"}};
+        QVERIFY(processing::spellingCandidates(p,image(p),{},{}).isEmpty());
+        QVERIFY(processing::collectSpellingFormulaReadings(p,image(p),{}));
+        QVERIFY(crops().isEmpty());
+    }
+
+    void finalReadingChecksBothSidesAndPreservesSourceLinks()
+    {
+        auto p=page({word("Hello",5),word("H1(E)",55),word("¥",100),word("H1(L),",145),
+                     word("world",194)},"zz_ZZ");
+        const auto scan=image(p);
+        p.imageRegions={{"text",scan.rect(),{},false,"mixed"}};
+        const auto before=p;
+        response("H_{1}(E)\\cong H_{1}(L),");
+        QVERIFY(processing::collectSpellingFormulaReadings(p,scan,{}));
+        QCOMPARE(crops().size(),1);
+        QCOMPARE(p.words.size(),3);
+        QCOMPARE(p.words[0].text,"Hello");
+        QCOMPARE(p.words[2].text,"world");
+        QCOMPARE(p.words[1].text,"\\(H_{1}(E)\\cong H_{1}(L)\\),");
+        QCOMPARE(p.words[1].id,before.words[1].id);
+        QVERIFY(p.words[1].layoutBlock);
+        QCOMPARE(p.words[1].sourceWordIds,before.words[1].sourceWordIds+before.words[2].sourceWordIds+
+                                            before.words[3].sourceWordIds);
+        QCOMPARE(p.imageRegions.size(),2);
+        QVERIFY(core::containsFormula(p.imageRegions[0],p.imageRegions[1]));
+        QFile::remove(temporary.filePath("crops.json"));
+        QVERIFY(processing::collectSpellingFormulaReadings(p,scan,{}));
+        QVERIFY(crops().isEmpty());
+        QCOMPARE(p.words.size(),3);
+    }
+
+    void retryKeepsChangedOperandsAndMisspellingsForReview()
+    {
+        auto p=page({word("x2",5),word("=",50),word("y1",95),word("qzxqzxqzx",152)},"eng");
+        p.imageRegions={{"mixed",image(p).rect(),{},false,"mixed"}};
+        response("y_{1}=x_{2}");
+        QVERIFY(processing::collectSpellingFormulaReadings(p,image(p),{}));
+        QCOMPARE(crops().size(),2);
+        QCOMPARE(p.words.size(),4);
+        QCOMPARE(p.specialistSpan(0),(QVector<int>{0,1,2}));
+        QCOMPARE(p.specialistSpan(3),(QVector<int>{3}));
+        QCOMPARE(p.imageRegions.size(),1);
+        QCOMPARE(p.words[0].text,"x2");
+        QCOMPARE(p.words[3].text,"qzxqzxqzx");
+    }
+
+    void finalReadingRecoversMissingArgumentAndProtectsOtherBlocks()
+    {
+        auto p=page({word("Ker()",5),word("=",49),word("Ker()",5,42,2),word("Ker()",5,74,3),
+                     word("Ker()",5,106,4),word("Ker()",5,138,5)},"zz_ZZ");
+        p.imageRegions={{"mixed",{0,0,180,90},{},false,"mixed"},
+                        {"manual",{0,100,180,25},{},false,"text"},
+                        {"picture",{0,130,180,29},{},true,"picture"}};
+        p.words[2].reviewed=true;
+        p.words[3].alternative={"existing","other",{"Ker()"},false};
+        response("\\operatorname{Ker}(\\gamma)");
+        QVERIFY(processing::collectSpellingFormulaReadings(p,image(p),{}));
+        QCOMPARE(crops().size(),1);
+        QCOMPARE(p.words[0].text,"\\(\\operatorname{Ker}(\\gamma)\\)");
+        QCOMPARE(p.words[1].text,"=");
+        for (int i=2;i<p.words.size();++i) QCOMPARE(p.words[i].text,"Ker()");
+        QCOMPARE(p.words[3].alternative.engine,"existing");
+    }
+
+    void failedAutomaticWindowIsRetriedWhole()
+    {
+        auto p=page({word("H1(E)",10),word("=",55),word("H1(X)",100)},"zz_ZZ");
+        const auto scan=image(p);
+        p.imageRegions={{"mixed",scan.rect(),{},false,"mixed"},
+                        {"attempt",{7,7,136,18},{},false,"math",true,"inline_formula_scan"}};
+        response("H_{1}(E)=H_{1}(X)");
+        auto guarded=p;
+        QVERIFY(processing::collectSpellingFormulaReadings(guarded,scan,{}, {},nullptr,{},nullptr,
+                                                          p.words[2].bounds));
+        QVERIFY(crops().isEmpty());
+        QVERIFY(processing::collectSpellingFormulaReadings(p,scan,{}));
+        QCOMPARE(crops().size(),1);
+        QCOMPARE(p.words.size(),1);
+        QCOMPARE(p.words.first().text,"\\(H_{1}(E)=H_{1}(X)\\)");
+        QCOMPARE(p.imageRegions.size(),2);
+        QCOMPARE(p.imageRegions.last().id,"attempt");
+        QCOMPARE(p.imageRegions.last().bounds,p.words.first().bounds);
+    }
+
+    void operatorRequiresIndependentAgreement()
+    {
+        response("\\mathrm{Ker}\\gamma");
+        auto p=page({word("Kery",5),word("Kery",5,40,2)},"zz_ZZ");
+        p.imageRegions={{"mixed",image(p).rect(),{},false,"mixed"}};
+        auto single=p;
+        single.words[1].reviewed=true;
+        QVERIFY(processing::collectSpellingFormulaReadings(single,image(single),{}));
+        QCOMPARE(single.words[0].text,"Kery");
+        QVERIFY(single.words[0].alternative.formula);
+        QVERIFY(processing::collectSpellingFormulaReadings(p,image(p),{}));
+        QCOMPARE(crops().size(),2);
+        for (const auto &w : p.words) QCOMPARE(w.text,"\\(\\operatorname{Ker}\\gamma\\)");
     }
 
     void shortAssignmentsBypassDictionaryIdentifierExclusions()

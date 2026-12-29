@@ -38,4 +38,8 @@ struct SymbolCrop {
 QVector<SymbolCrop> inlineSymbolCrops(const QImage &gray, const core::OcrPage &page, std::stop_token stop);
 QVector<SymbolCrop> inlinePatternCrops(const QImage &gray, const core::OcrPage &page, std::stop_token stop);
 bool preferSymbolReading(const SymbolCrop &crop, const core::OcrPage &page, const core::OcrWord &reading);
+// Preserve the anchor and source links. Remove the absorbed words only
+// after all candidates from this reading have been evaluated.
+void acceptInlineReading(core::OcrPage &page, const SymbolCrop &crop, core::OcrWord reading,
+    const QVector<core::ImageRegion> &previous, QSet<int> &removed, bool unicode=false);
 }

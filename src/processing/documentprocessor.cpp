@@ -814,8 +814,9 @@ void DocumentProcessor::startOcrImage(const QString &path, const QImage &image,
             if (result.outcome && !tableService && !rawOutput && !splitOnly) {
                 if (!smart) refinePageSymbols(page,input,token,&subscripts);
                 if (batch) result.scanHash=scanHash(input);
+                auto retries = collectSpellingFormulaReadings(page, input, token,options.progress,formulaRecognizer.get(),
+                    options,&subscripts,protectedWords);
                 if (region.isEmpty() && selected.isEmpty()) result.subscripts=std::move(subscripts);
-                auto retries = collectSpellingFormulaReadings(page, input, token,options.progress,formulaRecognizer.get(),options);
                 if (!retries) result.outcome = std::unexpected(retries.error());
                 else result.warnings += *retries;
             }

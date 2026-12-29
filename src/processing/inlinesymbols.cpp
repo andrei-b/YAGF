@@ -4,6 +4,7 @@
 #include "nestedformula.h"
 
 #include <QRegularExpression>
+#include <QUuid>
 #include <algorithm>
 
 namespace yagf::processing {
@@ -439,7 +440,32 @@ bool confirmsPattern(const SymbolCrop &crop, const core::OcrPage &page, QString 
     };
     auto expected = normalize(native);
     auto actual = normalize(*visible);
+    // A dotted list can be transcribed as three separate multiplication
+    // dots. Keep both delimiters and the variables on either side.
+    actual.replace(",···,",",...,");
+    expected.replace("-..,",",...,");
+    // A triangular capital in an indexed call is ambiguous. Only transfer
+    // the base when the same indexed Greek letter occurs in a prior formula.
+    static const QRegularExpression delta(R"(^\\Delta_\{[a-zA-Z0-9]\}\()");
+    const auto indexed=delta.match(after);
+    if (indexed.hasMatch() && expected.startsWith('A') && actual.startsWith(u'Δ') &&
+        expected.mid(1)==actual.mid(1) && std::ranges::any_of(page.words,[&](const auto &w) {
+            return w.layoutBlock && core::formulaSourceText(w).contains(indexed.captured(0));
+        })) return true;
     if (expected==actual) return true;
+    // A currency sign surrounded by operands can be a damaged relation.
+    // Require the rest of the expression to match on both sides.
+    static const QRegularExpression suspect(R"([\p{Sc}©®@])");
+    const auto sign=suspect.match(expected);
+    if (sign.hasMatch() && sign.capturedStart()>0 && sign.capturedEnd()<expected.size() &&
+        expected.size()==actual.size() &&
+        QStringLiteral("∈∉⊂⊆∪∩≅≈≡≠≤≥→⊗⊕").contains(actual[sign.capturedStart()])) {
+        expected[sign.capturedStart()]=actual[sign.capturedStart()];
+        return expected==actual;
+    }
+    if (expected.endsWith("()") && actual.size()==expected.size()+1 &&
+        actual.startsWith(expected.chopped(1)) && actual.endsWith(')') &&
+        actual[actual.size()-2].isLetter() && after.contains('\\')) return true;
     if (!after.contains('_')) return false;
     // OCR often turns a lowered character into punctuation. Only allow
     // a single replacement in that slot, not a rewritten expression.
@@ -625,6 +651,52 @@ QVector<SymbolCrop> inlineSymbolCrops(const QImage &gray, const core::OcrPage &p
         i=last;
     }
     return crops;
+}
+
+void acceptInlineReading(core::OcrPage &page, const SymbolCrop &crop, OcrWord reading,
+    const QVector<core::ImageRegion> &previous, QSet<int> &removed, bool unicode)
+{
+    auto &anchor = page.words[crop.words.first()];
+    if (crop.child>=0) {
+        page.imageRegions[crop.child].setShape(crop.shape);
+    } else {
+        core::ImageRegion child;
+        child.setShape(crop.shape);
+        if (crop.parent>=0) {
+            auto &parent=page.imageRegions[crop.parent];
+            parent.content="mixed";
+            child.language=parent.language;
+        }
+        child.content = "math";
+        child.detectedLabel = crop.parent>=0 ? "inline_script" : "inline_formula";
+        child.autoDetected = true;
+        const auto old = std::ranges::find_if(previous,[&](const auto &r) {
+            return r.autoDetected && r.detectedLabel==child.detectedLabel && r.shape()==crop.shape;
+        });
+        child.id = old==previous.end() ? QUuid::createUuid().toString(QUuid::WithoutBraces) : old->id;
+        page.imageRegions.append(child);
+    }
+    reading.id = anchor.id;
+    reading.block = anchor.block;
+    reading.line = anchor.line;
+    reading.paragraph = anchor.paragraph;
+    reading.sourceWordIds.clear();
+    for (int j : crop.words) {
+        reading.sourceWordIds += page.words[j].sourceWordIds;
+        if (j!=crop.words.first()) removed.insert(j);
+    }
+    reading.sourceBoxes.clear();
+    for (auto part : crop.shape) reading.sourceBoxes.append(part);
+    if (!crop.symbol.suffix.isEmpty() && reading.text.endsWith(crop.symbol.suffix)) reading.text.chop(1);
+    reading.originalText = reading.text = "\\(" + reading.text + "\\)" + crop.symbol.suffix;
+    if (unicode) {
+        const auto converted=core::unicodeFormulaText(reading.text);
+        if (converted.converted) {
+            reading.latexText=reading.text;
+            reading.text=converted.text;
+        }
+    }
+    anchor = std::move(reading);
 }
 
 bool preferSymbolReading(const SymbolCrop &crop, const core::OcrPage &page, const OcrWord &reading)

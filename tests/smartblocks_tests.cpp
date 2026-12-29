@@ -333,6 +333,14 @@ private slots:
         processing::refinePageSymbols(target,image,{},&book);
         QCOMPARE(w.text,"7");
         w.reviewed=false;
+        auto pending=target;
+        pending.words[0].alternative={"formula","\\pi_{2}",{"7"},true};
+        QVERIFY(!processing::revisitSubscripts(pending,image,book));
+        QCOMPARE(pending.words[0].alternative.text,"\\pi_{2}");
+        pending.words[0].alternative.text="\\pi_{1}";
+        QVERIFY(processing::revisitSubscripts(pending,image,book));
+        QCOMPARE(pending.words[0].htmlText(),"π<sub>1</sub>");
+        QVERIFY(pending.words[0].alternative.text.isEmpty());
         processing::refinePageSymbols(target,image,{},&book);
         QCOMPARE(w.htmlText(),"π<sub>1</sub>");
         QCOMPARE(w.scripts.first().imageBox(w.bounds).toRect(),QRect(27,20,6,10));
@@ -807,6 +815,13 @@ private slots:
         for (int i=0;i<3;++i) QVERIFY(windows[0].contains(raw.words[i].bounds.center()));
         QVERIFY(!windows[0].intersects(windows[1]));
         QVERIFY(windows[1].contains(raw.words[3].bounds.center()));
+    }
+
+    void pageScanIgnoresOrdinaryNumberedLabels()
+    {
+        const auto raw=reading({word(1,1,{8,12,60,16},"ISO9001"),word(1,1,{75,12,23,16},"3D"),
+                                word(1,1,{107,12,36,16},"v1.2")},{160,48});
+        QVERIFY(processing::pageFormulaWindows(scan(raw),raw.words).isEmpty());
     }
 
     void pageScanRejectsIncompleteRelations()
