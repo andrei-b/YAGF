@@ -14,6 +14,7 @@ namespace yagf::processing {
 using core::RecognitionResult;
 using OcrProgress = std::function<void(const QString &, int, int)>;
 class RecognitionRecorder;
+struct BookSubscripts;
 
 struct EngineCapabilities {
     bool supportsRegions = false;
@@ -43,6 +44,7 @@ struct OcrOptions {
     core::CoordinatePipeline historyCoordinates;
     bool historyNativeCall=false;
     bool refineInlineScripts = true;
+    std::shared_ptr<const BookSubscripts> inlineBook;
 };
 
 struct OcrError {

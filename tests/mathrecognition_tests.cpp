@@ -2,6 +2,7 @@
 #include "documentprocessor.h"
 #include "pdfexporter.h"
 #include "mathocrengine.h"
+#include "pagesymbols.h"
 #include "recognitionrecorder.h"
 #include "formulasamples.h"
 #include "smartblocks.h"
@@ -148,6 +149,54 @@ private slots:
         QVERIFY(sample["verified"].toBool());
         const auto png=QByteArray::fromBase64(sample["png_base64"].toString().toLatin1());
         QCOMPARE(QImage::fromData(png).size(),scans[0].size());
+    }
+
+    void fastImrUsesIndependentBookPairsOnce()
+    {
+        const auto oldPython = qgetenv("YAGF_FASTIMR_PYTHON");
+        const auto restore = qScopeGuard([&] {
+            if (oldPython.isNull()) qunsetenv("YAGF_FASTIMR_PYTHON");
+            else qputenv("YAGF_FASTIMR_PYTHON", oldPython);
+        });
+        QFile runner(temporary.filePath("book-reader"));
+        QVERIFY(runner.open(QIODevice::WriteOnly));
+        runner.write("#!/bin/sh\n"
+                     "while [ \"$#\" -gt 1 ]; do\n"
+                     "    if [ \"$1\" = \"--book-pairs\" ]; then\n"
+                     "        grep -Fq '\"0\":\"S^3\"' \"$2\" || exit 2\n"
+                     "        echo '[{\"box\":[10,10,23,20],\"text\":\"S^{3}\",\"confidence\":0.62,\"mode\":\"inline-book\"}]'\n"
+                     "        exit 0\n"
+                     "    fi\n"
+                     "    shift\n"
+                     "done\n"
+                     "exit 1\n");
+        runner.close();
+        QVERIFY(runner.setPermissions(QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner));
+        qputenv("YAGF_FASTIMR_PYTHON", QFile::encodeName(runner.fileName()));
+        QImage scan(48, 40, QImage::Format_Grayscale8);
+        scan.fill(Qt::white);
+        QPainter ink(&scan);
+        ink.fillRect(10,14,15,16,Qt::black);
+        ink.fillRect(27,10,6,10,Qt::black);
+        ink.end();
+        const QRect bounds(10,10,23,20);
+        core::OcrWord word;
+        word.layoutBlock = word.reviewed = true;
+        word.bounds = bounds;
+        word.text = word.originalText = "S^{3}";
+        auto dictionary = std::make_shared<processing::BookSubscripts>();
+        processing::learnReviewedPairs(*dictionary, 1, scan, {word});
+        QCOMPARE(dictionary->powers.size(), 1);
+        processing::OcrOptions settings;
+        settings.pageNumber = 2;
+        settings.inlineBook = dictionary;
+        processing::MathOcrEngine engine(processing::MathOcrEngine::Backend::FastIMRInline);
+        auto result = engine.recognizeBoxes(scan, settings, {}, {bounds});
+        QVERIFY2(result, qPrintable(result ? QString() : result.error().message));
+        QCOMPARE(result->words.size(), 1);
+        QCOMPARE(result->words.first().readingEngine, "fastimr-book");
+        processing::refinePageSymbols(*result, scan, {}, dictionary.get());
+        QCOMPARE(dictionary->powers.size(), 1);
     }
 
     void fastImrReadsInlineScripts()

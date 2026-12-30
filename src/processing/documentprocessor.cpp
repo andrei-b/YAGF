@@ -506,6 +506,15 @@ void DocumentProcessor::startOcrImage(const QString &path, const QImage &image,
     const bool localText = engine->id() == "tesseract";
     const bool rawOutput = !tableService && localText && book && book->useRawOcrOutput;
     options.refineInlineScripts = !rawOutput && !splitOnly;
+    if (options.refineInlineScripts && (!bookSubscripts.examples.isEmpty() || !bookSubscripts.powers.isEmpty())) {
+        // Freeze independent evidence before starting any parallel reading.
+        // Even a cropped or rescaled rerun must never confirm its own page.
+        auto refs = std::make_shared<BookSubscripts>();
+        const auto otherPage = [&](const auto &ref) { return ref.page != options.pageNumber; };
+        std::ranges::copy_if(bookSubscripts.examples, std::back_inserter(refs->examples), otherPage);
+        std::ranges::copy_if(bookSubscripts.powers, std::back_inserter(refs->powers), otherPage);
+        options.inlineBook = std::move(refs);
+    }
     const auto layoutService=pageLayoutService;
     const bool automaticLayout=layoutService && localText && !rawOutput && !splitOnly && selected.isEmpty() && region.isEmpty();
     QSet<QString> deferredCompanions;

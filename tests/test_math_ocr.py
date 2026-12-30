@@ -1,7 +1,7 @@
 import importlib.util
 from pathlib import Path
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 import tempfile
 import time
 import signal
@@ -71,6 +71,123 @@ class FastImrFallbackTests(unittest.TestCase):
         self.assertEqual(results[1]["text"], r"S\longrightarrow S")
         self.assertEqual(results[1]["mode"], "rapid-latex-ocr")
         self.assertNotIn("text", results[2])
+
+    def test_complete_compact_notation_can_use_wider_crops(self):
+        image = Image.new("L", (90, 24), 0)
+
+        def accepted(text, confidence=.89, math=.99, crop=image):
+            reading = SimpleNamespace(latex=text, confidence=confidence, math_score=math)
+            return fastimr_ocr.compact_notation(reading, crop)
+
+        for text in ("H(t)", "g^{q}(X)", "SU(2)", "F(x_{n},y)", "P,Q,R", "x_{a},z_{i}"):
+            self.assertTrue(accepted(text), text)
+        for text in ("word", "S-S", "a+", "H(t", "f(x,)", "(x)", "x,y,", "a,b,c,d", "GL"):
+            self.assertFalse(accepted(text), text)
+        self.assertFalse(accepted("H(t)", confidence=.75))
+        self.assertFalse(accepted("H(t)", math=.94))
+        self.assertFalse(accepted("H(t)", crop=Image.new("L", (135, 24), 0)))
+
+        # A tall isolated first glyph contradicts an x-height reading.
+        separated = image.copy()
+        separated.paste(255, (16, 0, 20, 24))
+        self.assertFalse(accepted("o(t)", crop=separated))
+        separated.paste(255, (0, 0, 16, 10))
+        self.assertTrue(accepted("o(t)", crop=separated))
+
+    def test_inline_local_retry_keeps_confirmed_math_alphabet(self):
+        image = Image.new("L", (240, 24), 0)
+        boxes = [(x, 0, x+60, 24) for x in range(0, 240, 60)]
+        answers = [SimpleNamespace(latex=text, confidence=.89, math_score=.99)
+                   for text in ("F(x)", "so(3)", "H(t)", "g_{i}(z)")]
+        readers = {"inline": SimpleNamespace(recognize_many=lambda crops: answers)}
+        fallback = [{"text": r"\mathbb{F}(x)"}, {"text": r"{\mathfrak{s o}}(3)"},
+                    {"text": r"\mathcal{N}(t)"}, {"error": "uncertain"}]
+        with patch.dict(sys.modules, {"math_ocr": math_ocr}), patch.object(
+            math_ocr, "recognize", return_value=fallback
+        ):
+            results = fastimr_ocr.recognize(readers, image, boxes, time.monotonic()+10, "page.png")
+        self.assertEqual([r["text"] for r in results],
+                         [r"\mathbb{F}(x)", r"{\mathfrak{s o}}(3)", "H(t)", "g_{i}(z)"])
+        self.assertEqual([r["mode"] for r in results], ["rapid-latex-ocr"]*2+["inline"]*2)
+        self.assertNotIn("error", results[-1])
+        self.assertNotIn("confidence", results[0])
+        self.assertEqual(results[-1]["confidence"], .89)
+        direct = fastimr_ocr.recognize(readers, image, boxes, time.monotonic()+10)
+        self.assertEqual([r["text"] for r in direct], [x.latex for x in answers])
+
+    def test_book_pairs_only_resolve_an_actual_uncertain_candidate(self):
+        def answer(text, score):
+            return SimpleNamespace(latex=text, confidence=score)
+        weak = SimpleNamespace(latex="H_{l}", confidence=.60, math_score=.99,
+                               alternatives=(answer("H_{1}", .56),))
+        self.assertIsNone(fastimr_ocr.book_choice(weak, "H^1"))
+        self.assertIsNone(fastimr_ocr.book_choice(weak, "H_7"))
+        self.assertIsNone(fastimr_ocr.book_choice(weak, "?_1"))
+        image = Image.new("L", (330, 10), 0)
+        boxes = [(x, 0, x+10, 10) for x in range(0, 330, 10)]
+        reader = SimpleNamespace(recognize_many=lambda crops: [weak for _ in crops])
+        results = fastimr_ocr.recognize({"inline": reader}, image, boxes, time.monotonic()+10,
+                                        book_pairs={"32": "H_1"})
+        self.assertTrue(all("error" in r for r in results[:-1]))
+        self.assertEqual(results[-1]["text"], "H_{1}")
+        self.assertEqual(results[-1]["mode"], "inline-book")
+        self.assertEqual(results[-1]["confidence"], .56)
+        weak.confidence = .95
+        self.assertIsNone(fastimr_ocr.book_choice(weak, "H_1"))
+        weak.confidence, weak.math_score = .60, .95
+        self.assertIsNone(fastimr_ocr.book_choice(weak, "H_1"))
+
+    def test_spatial_retry_is_lazy_bounded_and_requires_agreement(self):
+        image = Image.new("L", (24, 20), 0)
+        proposal = SimpleNamespace(latex="Z_{p}", math_score=.99, confidence=.62, alternatives=())
+        factory = Mock()
+        reader = factory.return_value
+        reader.recognize.side_effect = [
+            SimpleNamespace(latex="Z_{q}", confidence=.99),
+            SimpleNamespace(latex="Z_{p}", confidence=.52),
+            SimpleNamespace(latex=r"\mathbb{Z}_{p}", confidence=.97)]
+        retry = fastimr_ocr.SpatialRetry(factory)
+        deadline = time.monotonic()+30
+        self.assertIsNone(retry.check(proposal, image, time.monotonic()+1))
+        for text in ("word", "S-S", "x(", "X^{"):
+            rejected = SimpleNamespace(latex=text, math_score=.99, confidence=.60, alternatives=())
+            self.assertIsNone(retry.check(rejected, image, deadline))
+        self.assertIsNone(retry.check(proposal, image, deadline, "Z _{p}"))
+        factory.assert_not_called()
+        self.assertIsNone(retry.check(proposal, image, deadline))
+        self.assertIsNone(retry.check(proposal, image, deadline))
+        self.assertEqual(retry.check(proposal, image, deadline).latex, r"\mathbb{Z}_{p}")
+        self.assertIsNone(retry.check(proposal, image, deadline))
+        factory.assert_called_once_with(mode="spatial", single_pass=True)
+        self.assertEqual(reader.recognize.call_count, 3)
+
+    def test_missing_spatial_weights_still_allow_local_fallback(self):
+        image = Image.new("L", (40, 20), 0)
+        proposal = SimpleNamespace(latex="Z_{p}", math_score=.99, confidence=.60, alternatives=())
+        readers = {"inline": SimpleNamespace(recognize_many=lambda crops: [proposal, proposal])}
+        factory = Mock(side_effect=FileNotFoundError("missing decoder"))
+        boxes = [(0, 0, 20, 20), (20, 0, 40, 20)]
+        with patch.dict(sys.modules, {"math_ocr": math_ocr}), patch.object(
+            math_ocr, "recognize", return_value=[{"text": "Z_{p}"}, {"text": "Y_{p}"}]
+        ):
+            results = fastimr_ocr.recognize(readers, image, boxes, time.monotonic()+30, "page.png",
+                                            spatial=fastimr_ocr.SpatialRetry(factory))
+        self.assertEqual([r["mode"] for r in results], ["rapid-latex-ocr"]*2)
+        factory.assert_called_once()
+
+    def test_glyph_verification_precedes_retry_and_skips_spelling(self):
+        image = Image.new("L", (32, 24), 0)
+        proposal = SimpleNamespace(latex=r"\Theta _{1}", confidence=.98, math_score=.99,
+                                   alternatives=[SimpleNamespace(latex="S_{1}", confidence=.76)])
+        reader = SimpleNamespace(recognize_many=lambda crops: [proposal])
+        verifier = Mock()
+        verifier.check.return_value = (r"\mathfrak{S}_{1}", .96)
+        for mode, text in [("inline", r"\mathfrak{S}_{1}"), ("expression", proposal.latex)]:
+            answer, = fastimr_ocr.recognize({mode: reader}, image, [(0, 0, 32, 24)], time.monotonic()+30,
+                                             verifier=verifier)
+            self.assertEqual(answer["text"], text)
+        self.assertEqual(verifier.check.call_count, 1)
+        self.assertEqual(verifier.check.call_args.args[-1], ["S_{1}"])
 
     def test_only_retry_uncertain_or_unread_ink(self):
         image = Image.new("L", (80, 20), 0)

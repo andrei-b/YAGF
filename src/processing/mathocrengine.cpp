@@ -1,4 +1,5 @@
 #include "mathocrengine.h"
+#include "pagesymbols.h"
 #include "recognitionrecorder.h"
 
 #include <algorithm>
@@ -267,6 +268,24 @@ std::expected<core::OcrPage, OcrError> MathOcrEngine::recognizeBoxes(
     else if (fastImr) {
         if (auto result = prepareScript("math_ocr.py"); !result) return std::unexpected(result.error());
         arguments << "--local-fallback";
+        if (inlineOnly && options.inlineBook && !boxes.isEmpty()) {
+            const auto gray = image.convertToFormat(QImage::Format_Grayscale8);
+            QJsonObject hints;
+            for (qsizetype i = 0; i < boxes.size(); ++i) {
+                if (stop.stop_requested()) return std::unexpected(OcrError{{}, true});
+                const auto box = boxes[i];
+                if (box.width() > 3 * box.height()) continue;
+                const auto pair = bookPairCandidate(gray, box, {}, options.pageNumber, *options.inlineBook);
+                if (!pair.isEmpty()) hints.insert(QString::number(i), pair);
+            }
+            if (!hints.isEmpty()) {
+                QFile file(temporary.filePath("pairs.json"));
+                const auto data = QJsonDocument(hints).toJson(QJsonDocument::Compact);
+                if (!file.open(QIODevice::WriteOnly) || file.write(data) != data.size() || !file.flush())
+                    return std::unexpected(OcrError{QStringLiteral("Could not prepare book script hints.")});
+                arguments << "--book-pairs" << file.fileName();
+            }
+        }
     }
     if (!fastImr) arguments << "--crop-timeout" << QString::number(cropTimeout);
     QByteArray diagnostics,progressBytes;
@@ -365,6 +384,7 @@ std::expected<core::OcrPage, OcrError> MathOcrEngine::recognizeBoxes(
             if (!(score >= 0 && score <= 1))
                 return std::unexpected(OcrError{QStringLiteral("Invalid FastIMR confidence.")});
             word.confidence = 100 * score;
+            if (entry["mode"].toString()=="inline-book") word.readingEngine = "fastimr-book";
             word.geometryInferred = true;
         }
         page.words.append(std::move(word));

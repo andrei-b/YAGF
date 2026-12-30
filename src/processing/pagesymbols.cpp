@@ -494,7 +494,7 @@ const QRegularExpression &boundIndexPattern()
 
 void collectExamples(BookSubscripts &book, const QImage &gray, const OcrWord &word, int page)
 {
-    if (!word.reviewed && word.readingEngine==inlineMathEngine) return;
+    if (!word.reviewed && (word.readingEngine==inlineMathEngine || word.readingEngine=="fastimr-book")) return;
     if (!word.layoutBlock && word.latexText.isEmpty()) {
         // Only a human-confirmed transcription can seed the dictionary
         // from plain text. Machine-repaired words must not teach later pages.
@@ -1360,7 +1360,7 @@ void refinePageSymbols(core::OcrPage &page, const QImage &image, std::stop_token
     bool congruence = false;
     for (const auto &word : std::as_const(page.words)) {
         if (stop.stop_requested()) return;
-        if (!word.reviewed && word.readingEngine==inlineMathEngine) continue;
+        if (!word.reviewed && (word.readingEngine==inlineMathEngine || word.readingEngine=="fastimr-book")) continue;
         if (!word.layoutBlock && word.latexText.isEmpty()) {
             learnNativePower(gray,word,powers);
             const auto scripts = word.inlineScripts();

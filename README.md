@@ -142,14 +142,14 @@ for AirScan discovery, `sane-airscan`; DjVu uses `djvulibre-bin`; PDF/A uses
 
 ### FastIMR for printed equations
 
-For the inline expression reader, install [FastIMR 0.5.1](https://github.com/andrei-b/fastimr/tree/28c45cbe2b75aaed4069c058dd080d6ed2c14cd3)
+For the inline expression reader, install [FastIMR 0.5.1](https://github.com/andrei-b/fastimr/tree/b3a119e782ffa6dd935bc196bfd05a1f24c6068f)
 in the local math OCR environment.
 
 ```sh
 math_env="${XDG_DATA_HOME:-$HOME/.local/share}/yagf2/math-ocr/venv"
 test -x "$math_env/bin/python" || python3 -m venv "$math_env"
 "$math_env/bin/python" -m pip install --upgrade \
-  "https://github.com/andrei-b/fastimr/archive/28c45cbe2b75aaed4069c058dd080d6ed2c14cd3.zip"
+  "https://github.com/andrei-b/fastimr/archive/b3a119e782ffa6dd935bc196bfd05a1f24c6068f.zip"
 ```
 
 FastIMR 0.5.0 also works. It uses its scientific reader for longer inline expressions.
@@ -164,13 +164,29 @@ that support formula recognition.
   OCR. It works without FastIMR.
 - **FastIMR 0.5.1 · Inline** reads expressions such as arrows and products
   and uses a separate reader for short scripts. YAGF checks script
-  suggestions against other text in the book. Unresolved formula crops
-  can retry with local Rapid LaTeX OCR. Spelling checks skip that retry.
+  suggestions against other text in the book. It also accepts high-confidence
+  short calls and variable lists such as `F(x)` and `Y,Z,V` on wider crops.
+  Local Rapid LaTeX OCR can retry unresolved crops and preserve mathematical
+  alphabets such as Fraktur when both readers agree on the characters in
+  these calls and lists. Spelling checks skip that retry.
+  For uncertain scripts, the book dictionary can confirm a candidate using
+  one reviewed example or two independent matches on other pages. These
+  corrections do not train the dictionary.
 - **FastIMR 0.5.1 · Full formulas** checks the layout for multiple lines,
   fractions and matrices first. The expression reader handles arrows,
   blackboard-bold letters and indexed operators. Scientific and ordinary
   line readers handle the remaining equations. Unresolved crops with ink
   can retry locally with Rapid LaTeX OCR if installed in the same environment.
+
+Recent FastIMR source builds include a small glyph classifier for Fraktur,
+blackboard bold and calligraphic letters. It also checks the shape of
+short operators and dotted exponents. Earlier wheels still work without it.
+When the optional FastIMR spatial weights and tokenizer are already installed,
+YAGF can check up to three uncertain inline readings per helper call after
+local fallback. A 2D result must agree with a complete candidate. The model
+loads on demand and can add several seconds. Set
+`YAGF_FASTIMR_SPATIAL_RETRY=0` to skip this step. No model is
+downloaded during recognition.
 
 For a Jetson setup, choose a local inline model and your Jetson formula
 service for standalone equations. Selecting a remote inline service also sends
