@@ -42,6 +42,8 @@ int main(int argc,char **argv)
            data.contains("\\geqslant ") && data.contains("\\leqslant "));
     const auto aligned = processing::detail::safeLatexMath(R"(\begin{array}[t]{|r c|}1&2\end{array})");
     assert(aligned && aligned->contains(R"(\begin{array}[t]{|rc|})"));
+    assert(processing::detail::safeLatexMath(R"(\mathscr{L}(1)\ltimes X\xrightarrow[i]{f}Y)"));
+    assert(!processing::detail::safeLatexMath(R"(\xrightarrow{\input{file}})"));
     for (const auto *invalid : {R"(\begin{array}{||}x\end{array})", R"(\begin{array}x\end{array})",
                                 R"(\begin{array}{\alpha}x\end{array})", R"(\begin{array}{c}x\end{matrix})"})
         assert(!processing::detail::safeLatexMath(invalid));

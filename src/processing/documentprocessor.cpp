@@ -264,8 +264,8 @@ std::expected<void, QString> DocumentProcessor::setFormulaReaders(OcrService ser
 {
     if (isBusy()) return std::unexpected(QStringLiteral("Wait for recognition to finish before changing the formula engine."));
     if (!service.supportsFormulas()) return std::unexpected(QStringLiteral("This OCR service does not advertise formula recognition."));
-    // The original setup uses Rapid for mixed crops and the bundled reader
-    // for script refinement. An explicit selection replaces both passes.
+    // The original setup uses local OCR for mixed crops. Both that setup and
+    // FastIMR retain the separate book-aware pass for short scripts.
     auto nextInline = makeInlineFormulaEngine(inText.value_or(localFormulaService()));
     if (!nextInline) return std::unexpected(nextInline.error());
     if (service.provider=="rapid-latex-ocr") formulaRecognizer.reset();
@@ -843,7 +843,8 @@ void DocumentProcessor::startOcrImage(const QString &path, const QImage &image,
                 learnReviewedPairs(subscripts,page.number,input,reviewed,token);
                 if (batch) result.scan.hash=scanHash(input);
                 auto retries = collectSpellingFormulaReadings(page, input, token, options.progress, inlineRecognizer.get(),
-                    options, &subscripts, protectedWords.translated(-result.offset), batch ? &result.scan.pairs : nullptr, !selectedInlineService);
+                    options, &subscripts, protectedWords.translated(-result.offset), batch ? &result.scan.pairs : nullptr,
+                    !selectedInlineService || selectedInlineService->provider=="fastimr");
                 if (region.isEmpty() && selected.isEmpty()) result.subscripts=std::move(subscripts);
                 if (!retries) result.outcome = std::unexpected(retries.error());
                 else result.warnings += *retries;

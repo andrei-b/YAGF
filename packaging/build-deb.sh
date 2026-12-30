@@ -44,8 +44,8 @@ cmake -S "${project_dir}" -B "${build_dir}" -G Ninja \
     -DCMAKE_INSTALL_RPATH= -DCMAKE_INSTALL_RPATH_USE_LINK_PATH=OFF \
     -DCMAKE_SKIP_INSTALL_RPATH=ON "$@"
 cmake --build "${build_dir}" --parallel "${CMAKE_BUILD_PARALLEL_LEVEL:-4}"
-version="$(sed -n 's/^CMAKE_PROJECT_VERSION:STATIC=//p' "${build_dir}/CMakeCache.txt")"
-if [[ ! "${version}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+version="$(sed -n 's/^YAGF_DEB_VERSION:INTERNAL=//p' "${build_dir}/CMakeCache.txt")"
+if [[ ! "${version}" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?(~beta)?$ ]]; then
     echo "Cannot determine the CMake project version" >&2
     exit 1
 fi

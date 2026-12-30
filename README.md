@@ -1,4 +1,4 @@
-# YAGF 2
+# YAGF 3.0b
 
 **AI-assisted OCR, mathematical formula recognition, and document review for Linux.**
 
@@ -92,11 +92,12 @@ git clone https://github.com/andrei-b/YAGF.git
 cd YAGF
 ./packaging/install-build-deps-ubuntu.sh
 ./packaging/build-deb.sh
-sudo apt install ./dist/yagf2_2.2.0-1_amd64.deb
+sudo apt install ./dist/yagf2_3.0~beta-1_amd64.deb
 ```
 
 The builder detects the version and native architecture. The example filename is
-for version 2.2.0 on amd64; arm64 builds produce an arm64 package. The package
+for YAGF 3.0b on amd64. Debian uses `3.0~beta` so the final 3.0 release will
+sort after the beta. On arm64, the builder produces an arm64 package. The package
 installs the GUI, benchmark CLI, documentation, and optional service templates.
 APT resolves the Qt/OpenCV libraries, Tesseract, and Poppler dependencies.
 
@@ -104,8 +105,8 @@ APT resolves the Qt/OpenCV libraries, Tesseract, and Poppler dependencies.
 
 ```sh
 ./packaging/build-appimage.sh
-chmod +x dist/YAGF-2.2.0-x86_64.AppImage
-./dist/YAGF-2.2.0-x86_64.AppImage
+chmod +x dist/YAGF-3.0b-x86_64.AppImage
+./dist/YAGF-3.0b-x86_64.AppImage
 ```
 
 AppImages can be built on x86-64 or AArch64 Linux. Qt and OpenCV are bundled;
@@ -141,13 +142,15 @@ for AirScan discovery, `sane-airscan`; DjVu uses `djvulibre-bin`; PDF/A uses
 
 ### FastIMR for printed equations
 
-Install [FastIMR 0.5](https://github.com/andrei-b/fastimr/tree/5d9787665b925d8c56d5d070c57dc2bd4f486dde)
-in the local math OCR environment from the tested source revision.
+For the inline expression reader, install [FastIMR 0.5.1](https://github.com/andrei-b/fastimr/tree/28c45cbe2b75aaed4069c058dd080d6ed2c14cd3)
+in the local math OCR environment.
 
 ```sh
 "$HOME/.local/share/yagf2/math-ocr/venv/bin/python" -m pip install \
-  "https://github.com/andrei-b/fastimr/archive/5d9787665b925d8c56d5d070c57dc2bd4f486dde.zip"
+  "https://github.com/andrei-b/fastimr/archive/28c45cbe2b75aaed4069c058dd080d6ed2c14cd3.zip"
 ```
+
+FastIMR 0.5.0 also works. It uses its scientific reader for longer inline expressions.
 
 For a separate environment, set `YAGF_FASTIMR_PYTHON` to the absolute path
 of its Python executable before launching YAGF. In **Tools → Recognition settings…**
@@ -157,10 +160,13 @@ that support formula recognition.
 
 - **Original inline reader** uses the bundled script reader and local formula
   OCR. It works without FastIMR.
-- **FastIMR 0.5 · Inline** reads short expressions such as a letter with an
-  index. It uses FastIMR's inline weights.
+- **FastIMR 0.5 · Inline** reads expressions such as arrows and products
+  and uses a separate reader for short scripts. YAGF checks script
+  suggestions against other text in the book. Unresolved formula crops
+  can retry with local Rapid LaTeX OCR. Spelling checks skip that retry.
 - **FastIMR 0.5 · Full formulas** tries multiline, display, scientific and
-  ordinary line recognition for standalone crops. Unresolved crops with ink
+  ordinary line recognition for standalone crops, followed by the expression
+  reader when available. Unresolved crops with ink
   can retry locally with Rapid LaTeX OCR if installed in the same environment.
 
 For a Jetson setup, choose a local inline model and your Jetson formula

@@ -21,6 +21,36 @@ spec.loader.exec_module(fastimr_ocr)
 
 
 class FastImrFallbackTests(unittest.TestCase):
+    def test_expression_before_script_and_no_double_vote_in_spelling(self):
+        create = lambda mode: mode
+        self.assertEqual(fastimr_ocr.readers_for(create, True),
+                         {"expression": "expression", "inline": "script"})
+        self.assertEqual(fastimr_ocr.readers_for(create, True, spelling=True),
+                         {"expression": "expression"})
+
+        def previous(mode):
+            if mode in ("expression", "script"):
+                raise ValueError("unsupported mode")
+            return mode
+        self.assertEqual(fastimr_ocr.readers_for(previous, True),
+                         {"scientific": "scientific", "inline": "inline"})
+
+    def test_weak_or_flattened_inline_predictions_retry_locally(self):
+        image = Image.new("L", (140, 20), 0)
+        boxes = [(0, 0, 20, 20), (20, 0, 100, 20), (100, 0, 140, 20)]
+        answers = [SimpleNamespace(latex=text, confidence=score, math_score=.99)
+                   for text,score in [("x^{2}",.85), ("S-S",.96), ("a_{i}",.45)]]
+        readers = {"inline": SimpleNamespace(recognize_many=lambda crops: answers)}
+        with patch.dict(sys.modules, {"math_ocr": math_ocr}), patch.object(
+            math_ocr, "recognize", return_value=[{"text":r"S\longrightarrow S"}, {"error":"uncertain"}]
+        ) as rapid:
+            results = fastimr_ocr.recognize(readers, image, boxes, time.monotonic()+10, "page.png")
+        self.assertEqual(rapid.call_args.args, ("page.png", boxes[1:]))
+        self.assertEqual(results[0]["text"], "x^{2}")
+        self.assertEqual(results[1]["text"], r"S\longrightarrow S")
+        self.assertEqual(results[1]["mode"], "rapid-latex-ocr")
+        self.assertNotIn("text", results[2])
+
     def test_only_retry_uncertain_or_unread_ink(self):
         image = Image.new("L", (80, 20), 0)
         image.paste(255, (20, 0, 40, 20))
@@ -50,6 +80,35 @@ class FastImrFallbackTests(unittest.TestCase):
 
 
 class MathInputTests(unittest.TestCase):
+    def test_wrapped_arrow_sequence_keeps_both_rows_and_edge_dots(self):
+        image = Image.new("L", (360, 60), 255)
+        draw = ImageDraw.Draw(image)
+        for offset, top in [(32, 2), (63, 34)]:
+            for x in (offset, offset+103):
+                draw.line((x, top+9, x+25, top+9), fill=0, width=2)
+                draw.polygon([(x+20, top+6), (x+26, top+9), (x+20, top+12)], fill=0)
+            for x in (offset+46, offset+62):
+                draw.rectangle((x, top, x+6, top+19), fill=0)
+        draw.rectangle((16, 34, 24, 53), fill=0)
+        for x in (3, 11, 19):
+            draw.rectangle((x, 10, x+2, 12), fill=0)
+            draw.rectangle((x+200, 42, x+202, 44), fill=0)
+        draw.rectangle((228, 50, 230, 52), fill=0)
+        first = r"\longrightarrow A\longrightarrow"
+        second = r"B\longrightarrow C\longrightarrow"
+        with patch.object(math_ocr, "formula_context", return_value=None), patch.object(
+            math_ocr, "decode_view", side_effect=[(first, None), (second+second, None), (second, None)]
+        ):
+            result = math_ocr.read_split_sequence(None, image)
+        self.assertEqual(result, r"\begin{gathered}\cdots " + first + r"\\" + second + r"\cdots.\end{gathered}")
+        with patch.object(math_ocr, "formula_context", return_value=None), patch.object(
+            math_ocr, "decode_view", return_value=(first, None)
+        ):
+            self.assertIsNone(math_ocr.read_split_sequence(None, image))
+        # A plain pair of rows without the continuation dots is not a sequence.
+        draw.rectangle((0, 0, 22, 18), fill=255)
+        self.assertIsNone(math_ocr.read_split_sequence(None, image))
+
     def test_distant_specks_do_not_widen_formula(self):
         image = Image.new("L", (120, 50), 255)
         draw = ImageDraw.Draw(image)

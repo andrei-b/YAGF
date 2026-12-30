@@ -15,7 +15,7 @@ not cross-compile.
 ./packaging/install-build-deps-ubuntu.sh --print  # Inspect prerequisites
 ./packaging/install-build-deps-ubuntu.sh
 ./packaging/build-deb.sh
-sudo apt install ./dist/yagf2_2.2.0-1_amd64.deb
+sudo apt install ./dist/yagf2_3.0~beta-1_amd64.deb
 ```
 
 `build-deb.sh` performs a Release build, uses CPack and `dpkg-shlibdeps` to derive

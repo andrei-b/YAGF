@@ -22,6 +22,8 @@ const QHash<QString, QString> &symbols()
             {"sum","∑"},{"prod","∏"},{"coprod","∐"},{"int","∫"},{"iint","∬"},{"iiint","∭"},{"oint","∮"},{"bigcup","⋃"},{"bigcap","⋂"},
             {"to","→"},{"mapsto","↦"},{"gets","←"},{"rightarrow","→"},{"leftarrow","←"},{"leftrightarrow","↔"},{"Rightarrow","⇒"},{"Leftarrow","⇐"},{"Leftrightarrow","⇔"},{"implies","⇒"},{"iff","⇔"},
             {"longrightarrow","⟶"},{"longleftarrow","⟵"},{"longleftrightarrow","⟷"},{"uparrow","↑"},{"downarrow","↓"},
+            {"Longrightarrow","⟹"},{"Longleftarrow","⟸"},{"Longleftrightarrow","⟺"},{"rightrightarrows","⇉"},
+            {"ltimes","⋉"},{"rtimes","⋊"},{"bigvee","⋁"},{"bigwedge","⋀"},{"Box","□"},{"digamma","ϝ"},
             {"langle","⟨"},{"rangle","⟩"},{"lvert","|"},{"rvert","|"},{"vert","|"},{"lVert","‖"},{"rVert","‖"},{"Vert","‖"},{"lceil","⌈"},{"rceil","⌉"},{"lfloor","⌊"},{"rfloor","⌋"},
             {"perp","⊥"},{"parallel","∥"},{"mid","∣"},{"colon",":"},{"oplus","⊕"},{"otimes","⊗"},{"prime","′"},{"Re","ℜ"},{"Im","ℑ"},{"aleph","ℵ"},{"angle","∠"},{"degree","°"},
             {"dots","…"},{"ldots","…"},{"cdots","⋯"},{"vdots","⋮"},{"ddots","⋱"},{"quad","\u2003"},{"qquad","\u2003\u2003"},{"enspace","\u2002"},{"thinspace","\u2009"},
@@ -200,6 +202,7 @@ private:
         }
         if (name=="text" || name=="textrm" || name=="textnormal" || name=="textbf" || name=="textit" || name=="operatorname") return literal();
         if (name=="mathrm" || name=="mathsf" || name=="mathtt" || name=="mathop") return argument();
+        if (name=="mathscr") return styled(argument(),"mathcal");
         if (name=="mathfrak" || name=="mathbb" || name=="mathcal" || name=="mathbf" || name=="boldsymbol" || name=="mathit") return styled(argument(),name);
         if (name=="pmod") return " (mod "+argument()+')';
         if (name=="not") {
@@ -210,6 +213,12 @@ private:
         static const QHash<QString,char16_t> accents{{"hat",0x0302},{"widehat",0x0302},{"bar",0x0305},{"overline",0x0305},{"underline",0x0332},{"vec",0x20d7},{"dot",0x0307},{"ddot",0x0308},{"tilde",0x0303},{"widetilde",0x0303}};
         if (accents.contains(name)) {
             QString out; for (const auto code:argument().toUcs4()) { const char32_t value=code; out+=QString::fromUcs4(&value,1); if (!QChar::isSpace(value)) out+=accents.value(name); } return out;
+        }
+        if (name=="xrightarrow" || name=="xleftarrow") {
+            QString below;
+            if (position<source.size() && source[position]=='[') { ++position; below=sequence(']'); }
+            const auto above=argument();
+            return QString(name=="xrightarrow" ? "⟶" : "⟵")+script(below,false)+script(above,true);
         }
         if (name=="overset" || name=="stackrel" || name=="underset") { const auto annotation=argument(),body=argument(); return body+script(annotation,name!="underset"); }
         if (name=="substack") return '('+argument().replace('\n',';')+')';

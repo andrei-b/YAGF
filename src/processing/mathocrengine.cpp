@@ -237,7 +237,8 @@ std::expected<core::OcrPage, OcrError> MathOcrEngine::recognizeBoxes(
     }
     arguments << "--time-budget" << QString::number(std::max(1,timeBudgetMs)/1000.0);
     if (inlineOnly) arguments << "--inline";
-    else if (fastImr && options.historyRole != "spelling-formula") {
+    if (fastImr && options.historyRole == "spelling-formula") arguments << "--spelling";
+    else if (fastImr) {
         if (auto result = prepareScript("math_ocr.py"); !result) return std::unexpected(result.error());
         arguments << "--local-fallback";
     }

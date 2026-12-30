@@ -161,6 +161,12 @@ private slots:
         QCOMPARE(result->formulas.size(),1);
         QCOMPARE(result->formulas.first().latex,"x^{2}");
         QCOMPARE(result->structuredOutput["results"].toArray().first().toObject()["mode"].toString(),"inline");
+        QImage arrow(QStringLiteral(MATH_FIXTURE_DIR "/fastimr-arrow.png"));
+        QVERIFY(!arrow.isNull());
+        const auto relation=engine.recognizeResult(arrow,{},{});
+        QVERIFY2(relation,qPrintable(relation ? QString() : relation.error().message));
+        QCOMPARE(relation->formulas.size(),1);
+        QCOMPARE(relation->formulas.first().latex,R"(A\longrightarrow B)");
     }
 
     void fastImrReadsMixedCrops()

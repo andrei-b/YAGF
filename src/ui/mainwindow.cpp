@@ -2215,7 +2215,7 @@ void MainWindow::showError(const QString &message)
 {
     finishProjectLoading();
     status->setText(message);
-    QMessageBox::warning(this, tr("YAGF 2"), message);
+    QMessageBox::warning(this, QApplication::applicationDisplayName(), message);
 }
 
 void MainWindow::newProject()
@@ -2928,7 +2928,7 @@ void MainWindow::finishInterruptedRecognition()
 void MainWindow::updateTitle()
 {
     const QString name = projectPath.isEmpty() ? tr("Untitled") : QFileInfo(projectPath).fileName();
-    setWindowTitle(tr("YAGF 2 — %1%2").arg(name, dirty ? QStringLiteral(" *") : QString()));
+    setWindowTitle(tr("YAGF %1 — %2%3").arg(QStringLiteral(YAGF_VERSION), name, dirty ? QStringLiteral(" *") : QString()));
 }
 
 void MainWindow::closeEvent(QCloseEvent *event)
@@ -3764,7 +3764,8 @@ void MainWindow::showDocument()
         recognizedPage->setPage(nullptr);
         return;
     }
-    recognizedPage->setPage(page);
+    recognizedPage->setPage(page, page && displayedPreprocessing == page->preprocessing
+                                  ? displayedPageImage() : QImage{});
     formattedPdfAction->setEnabled(!processor.isBusy() && !exportBusy && document.wordCount() > 0);
     nextSpecialistAction->setEnabled(!processor.isBusy() && !exportBusy && !imagePath.isEmpty() &&
         page && !page->words.isEmpty());

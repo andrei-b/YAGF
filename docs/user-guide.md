@@ -61,6 +61,8 @@ Under **Tools → Recognition settings… → Formula recognition**, choose two 
 
 To use the original setup, choose **Original inline reader** and the standalone reader you used before. For [local FastIMR recognition](../README.md#fastimr-for-printed-equations), choose FastIMR in both lists. To send only standalone formula requests to a Jetson, choose a local inline reader and the Jetson service for standalone formulas. Other remote features such as text OCR have their own settings. A remote inline reader receives crops of suspected formulas, which can include ordinary words.
 
+With **FastIMR 0.5 · Inline**, YAGF checks short scripts against other text in the book. FastIMR 0.5.1 also reads longer expressions such as arrows and products at several image sizes. Unresolved formulas can retry locally with Rapid LaTeX OCR, which may take a few extra seconds. Spelling checks skip that retry. For a missed expression, select just the formula and choose **Mark as inline formula**.
+
 Draw a **Math** block around a printed equation, a bracketed matrix or a system of equations. Leave out surrounding prose and equation numbers. For a system, keep one equals sign per row and leave clear space between rows. Select the block and click **Recognize**.
 
 Full formulas tries multiple FastIMR readers and can retry unresolved crops with Rapid LaTeX OCR locally. Check the result against the scan, especially small fraction bars, similar letters, scripts and matrix entries. A high score can still accompany an incorrect result.
@@ -246,6 +248,8 @@ Open [the two-equation example](../examples/math-review/equations.yagf.json) and
 Recognition reports its current stage and formula counts in the status bar. Automatic formula passes have a 30-second budget and a five-second limit per crop; completed readings are retained and remaining candidates keep the native OCR text. Explicit **Math only** recognition permits longer passes. **Cancel** stops the active recognizer. Choose **Tools → Recognition → Use raw OCR output** for local Tesseract text without automatic formula checks.
 
 Select an equation in the word list and click **Edit formula…** above the recognized text. Edit its LaTeX and watch the preview update. If several equations are selected, choose the one you want. **Save** applies the correction to its original position, including inline equations within prose. **Edit → Undo** reverses it. The live preview uses the optional `pdflatex` and `pdftoppm` programs. You can edit and save the source with either tool absent.
+
+When **Page layout** cannot display an unreviewed formula as typeset math or Unicode, it can show the original scan if the formula has its own box. Hover over the image to identify a scan. Search and plain-text copy still use the OCR reading. Check the source in **Edit formula…** before exporting. Opening a saved project leaves existing readings unchanged.
 
 Use **Reread with AI…** in the formula editor when a subscript, superscript, or another symbol is hard to read. The dialog shows the marked crop, the LaTeX draft, and adjacent recognized text and formulas. Enter a vision model's chat-completions endpoint and model name, then click **Ask AI for readings** to send that evidence. Choose a suggestion, check its preview against the scan, and save it if it matches. During inline recognition, **Read crop with AI…** opens the same review for the selected expression. **Recognize crop** opens the formula editor with the specialist's draft first.
 

@@ -625,6 +625,39 @@ static void testRecognizedPageView()
     view.setPage(&page);
     view.setPage(nullptr);
     assert(view.toPlainText().isEmpty());
+    // An unsupported, unedited equation uses its own scan, even without TeX.
+    // Search and plain-text copy must still expose the original OCR.
+    const auto broken = QStringLiteral(R"(\int_{\large{\it E x t}}_{R}^{n}(M,N))");
+    page.words = {{1,1,1,1,{20,10,160,20},broken,broken},
+                  {1,2,1,1,{20,60,160,20},broken,broken}};
+    page.rebuildHierarchy();
+    for (auto &region : page.regions) region.type = "equation";
+    QImage scan(page.width, page.height, QImage::Format_RGB32);
+    scan.fill(Qt::white);
+    QPainter painter(&scan);
+    painter.fillRect(page.words.first().bounds, Qt::red);
+    painter.fillRect(page.words.last().bounds, Qt::blue);
+    painter.end();
+    view.setPage(&page, scan);
+    assert(view.toPlainText().count(QChar::ObjectReplacementCharacter) == 2);
+    const auto first = view.findText("E x t", 0, {});
+    const auto second = view.findText("E x t", first.selectionEnd(), {});
+    const auto color = [&](const QTextCursor &pos) {
+        const auto image = pos.charFormat().toImageFormat();
+        assert(image.isValid() && image.width() > 0);
+        return doc->resource(QTextDocument::ImageResource, image.name()).value<QImage>().pixelColor(0,0);
+    };
+    assert(color(first) == Qt::red && color(second) == Qt::blue);
+    view.selectAll();
+    view.copy();
+    assert(QApplication::clipboard()->text().count(broken) == 2);
+    assert(QApplication::clipboard()->mimeData()->html().count("data:image/png;base64,") == 2);
+    page.words.first().reviewed = true;
+    page.words.last().text = R"(\unknowncommand{edit})";
+    view.setPage(&page, scan);
+    assert(view.toPlainText().contains(broken) && view.toPlainText().contains("edit"));
+    view.setPage(&page, scan.scaled(60,40));
+    assert(!view.toPlainText().contains(QChar::ObjectReplacementCharacter));
     page.words = {{1,1,1,1,{20,10,75,25},"P2i−1,","P2i−1,"},
                   {1,1,1,1,{105,10,30,25},"R3","R3"},
                   {1,1,1,1,{145,10,50,25},"x2","edit"}};
@@ -837,7 +870,7 @@ static void testNewProject(const QTemporaryDir &directory, const QString &source
         reply.start(10);
     };
     const auto checkEmpty = [&] {
-        assert(window.windowTitle() == "YAGF 2 — Untitled");
+        assert(window.windowTitle() == "YAGF 3.0b — Untitled");
         assert(pages->count() == 0 && pageNumber->value() == 0 && words->count() == 0);
         assert(preview->scene()->items().isEmpty() && result->toPlainText().isEmpty());
         assert(!recognize->isEnabled() && !rawOutput->isChecked());

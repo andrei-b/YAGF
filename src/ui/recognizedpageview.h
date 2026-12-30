@@ -13,7 +13,7 @@ class RecognizedPageView final : public QTextEdit {
 public:
     explicit RecognizedPageView(QWidget *parent = nullptr);
     ~RecognizedPageView() override;
-    void setPage(const core::OcrPage *page);
+    void setPage(const core::OcrPage *page, const QImage &scan = {});
     QTextCursor findText(const QString &query, int from, QTextDocument::FindFlags flags) const;
 
 protected:

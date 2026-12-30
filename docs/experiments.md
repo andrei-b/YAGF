@@ -1,4 +1,4 @@
-# OCR experiments in YAGF 2.2
+# OCR experiments in YAGF 3.0b
 
 Open **Tools → Training & experiments → OCR experiments…**. The manager works on its own document snapshot; running OCR or verifying benchmark references does not replace project text, regions, or corrections.
 

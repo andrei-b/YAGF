@@ -188,7 +188,7 @@ public:
                                                      : tr("This model reports its languages. Additional languages depend on the service."));
         } else {
             QString message = !inText ? tr("Inline math uses the bundled reader and local formula OCR.")
-                : inText->provider=="fastimr" ? tr("FastIMR inline reads short expressions and scripts locally.")
+                : inText->provider=="fastimr" ? tr("FastIMR reads expressions and checks scripts against the book. Uncertain crops can retry locally with Rapid LaTeX OCR.")
                 : localOcrProvider(inText->provider) ? tr("Inline formulas run locally.")
                 : tr("Inline formulas and suspected math in text go to %1.").arg(inText->url.authority());
             if (s.provider=="fastimr") message += " " + tr("Standalone equations can retry locally with Rapid LaTeX OCR.");
@@ -209,7 +209,7 @@ public:
         const auto description = modelDetails(s);
         selector->setToolTip(modelChoice(s)+'\n'+description);
         details->setText(inText ? tr("Inline formulas — %1\nStandalone formulas — %2")
-            .arg(inText->provider=="fastimr" ? tr("Short expressions and scripts on this computer") : modelDetails(*inText),
+            .arg(inText->provider=="fastimr" ? tr("Expressions and book-assisted scripts on this computer") : modelDetails(*inText),
                  description) : description);
     }
 };

@@ -72,8 +72,8 @@ fi
 cmake -S "${project_dir}" -B "${build_dir}/qt6-build" -G Ninja \
     -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr -DBUILD_TESTING=OFF \
     -DCMAKE_INSTALL_RPATH_USE_LINK_PATH=ON -DCMAKE_SKIP_INSTALL_RPATH=OFF "$@"
-version="$(sed -n 's/^CMAKE_PROJECT_VERSION:STATIC=//p' "${build_dir}/qt6-build/CMakeCache.txt")"
-if [[ ! "${version}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+version="$(sed -n 's/^YAGF_VERSION:INTERNAL=//p' "${build_dir}/qt6-build/CMakeCache.txt")"
+if [[ ! "${version}" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?b?$ ]]; then
     echo "Cannot determine the CMake project version" >&2
     exit 1
 fi

@@ -39,6 +39,8 @@ int main(int argc,char **argv)
         {R"(\mathbb{R}\to\mathbb{C})","ℝ→ℂ"},
         {R"(\mathfrak{ACHIRZ})","𝔄ℭℌℑℜℨ"},
         {R"(\mathbf{x}+\mathcal{F})","𝐱+ℱ"},
+        {R"(\mathscr{L}(1)\ltimes X\Longrightarrow Y)","ℒ(1)⋉X⟹Y"},
+        {R"(A\xrightarrow[i]{n}B\xleftarrow{f}C)","A⟶ᵢⁿB⟵^(f)C"},
         {R"(\not\in A)","∉A"},
         {R"(\text{если }x\in A)","если x∈A"},
         {R"(\begin{pmatrix}a&b\\c&d\end{pmatrix})","(a\u2003b\nc\u2003d)"},

@@ -12,13 +12,13 @@ int main(int argc, char **argv)
     QApplication app(argc, argv);
     QApplication::setApplicationVersion(QStringLiteral(YAGF_VERSION));
     QApplication::setApplicationName(QStringLiteral("yagf2"));
-    QApplication::setApplicationDisplayName(QStringLiteral("YAGF 2"));
+    QApplication::setApplicationDisplayName(QStringLiteral("YAGF " YAGF_VERSION));
     QApplication::setDesktopFileName(QStringLiteral("io.github.andrei_b.YAGF"));
     QIcon icon(QStringLiteral(":/legacy/yagf-48.png"));
     icon.addFile(QStringLiteral(":/legacy/yagf.png"));
     QApplication::setWindowIcon(icon);
     QCommandLineParser parser;
-    parser.setApplicationDescription(QStringLiteral("YAGF 2 OCR studio"));
+    parser.setApplicationDescription(QApplication::applicationDisplayName() + QStringLiteral(" OCR studio"));
     parser.addHelpOption();
     parser.addVersionOption();
     parser.addOption({QStringLiteral("paddleocr-vl-url"),

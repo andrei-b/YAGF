@@ -1,5 +1,8 @@
 cmake_minimum_required(VERSION 3.21)
-project(yagf2 VERSION 2.2.0 LANGUAGES CXX)
+project(yagf2 VERSION 3.0 LANGUAGES CXX)
+# CMake project versions are numeric. Debian sorts '~beta' before the stable release.
+set(YAGF_VERSION "${PROJECT_VERSION}b" CACHE INTERNAL "Application and AppImage version")
+set(YAGF_DEB_VERSION "${PROJECT_VERSION}~beta" CACHE INTERNAL "Debian upstream version")
 include(GNUInstallDirs)
 
 set(CMAKE_CXX_STANDARD 23)
@@ -155,9 +158,12 @@ add_library(yagf_experiments STATIC src/experiments/experimentrunner.cpp src/exp
 target_link_libraries(yagf_experiments PUBLIC yagf_core yagf_ocr yagf_imaging yagf_export)
 target_include_directories(yagf_experiments PUBLIC src/experiments)
 
+set_property(SOURCE src/main.cpp src/experiments/main.cpp src/ui/mainwindow.cpp
+    src/export/pdfexporter.cpp src/export/detail/pdfformulas.cpp
+    APPEND PROPERTY COMPILE_DEFINITIONS YAGF_VERSION="${YAGF_VERSION}")
+
 qt_add_executable(yagf2-benchmark src/experiments/main.cpp)
 target_link_libraries(yagf2-benchmark PRIVATE yagf_experiments)
-target_compile_definitions(yagf2-benchmark PRIVATE YAGF_VERSION="${PROJECT_VERSION}")
 
 qt_add_executable(yagf2
     src/ui/blockminiaturelist.cpp src/ui/blockminiaturelist.h
@@ -177,7 +183,6 @@ target_sources(yagf2 PRIVATE src/ui/aipagelayoutdialog.cpp src/ui/aipagelayoutdi
 target_sources(yagf2 PRIVATE src/ui/reviewchat.cpp src/ui/aireviewdialog.cpp src/ui/aireviewdialog.h)
 target_sources(yagf2 PRIVATE src/ui/spellhighlighter.cpp src/ui/spellhighlighter.h)
 target_sources(yagf2 PRIVATE src/ui/symbolrulesdialog.cpp src/ui/symbolrulesdialog.h)
-target_compile_definitions(yagf2 PRIVATE YAGF_VERSION="${PROJECT_VERSION}")
 target_link_libraries(yagf2 PRIVATE yagf_intelligence yagf_experiments yagf_core yagf_processing yagf_export Qt6::Widgets Qt6::Concurrent Qt6::Network)
 
 install(TARGETS yagf2 yagf2-benchmark RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})

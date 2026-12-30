@@ -24,7 +24,8 @@ with open(os.environ['YAGF_TEST_CALLS'], 'a') as out:
 if name == 'cmake':
     if '-B' in sys.argv:
         build = Path(sys.argv[sys.argv.index('-B')+1]); build.mkdir(parents=True,exist_ok=True)
-        (build/'CMakeCache.txt').write_text('CMAKE_PROJECT_VERSION:STATIC=9.8.7\n')
+        (build/'CMakeCache.txt').write_text(
+            'CMAKE_PROJECT_VERSION:STATIC=9.8\nYAGF_VERSION:INTERNAL=9.8b\nYAGF_DEB_VERSION:INTERNAL=9.8~beta\n')
     elif '--install' in sys.argv:
         root = Path(os.environ['DESTDIR'])/'usr'
         (root/'share/doc/yagf2').mkdir(parents=True)
@@ -37,10 +38,10 @@ elif name == 'cpack' and not os.environ.get('YAGF_TEST_NO_OUTPUT'):
     output = Path(sys.argv[sys.argv.index('-B')+1])
     fixture = output/'fixture'; (fixture/'DEBIAN').mkdir(parents=True)
     arch = subprocess.check_output(['dpkg','--print-architecture'],text=True).strip()
-    (fixture/'DEBIAN/control').write_text('Package: yagf2\nVersion: 9.8.7-1\nArchitecture: '+arch+'\nMaintainer: Test builder\nDescription: package fixture\n')
+    (fixture/'DEBIAN/control').write_text('Package: yagf2\nVersion: 9.8~beta-1\nArchitecture: '+arch+'\nMaintainer: Test builder\nDescription: package fixture\n')
     (fixture/'usr/bin').mkdir(parents=True)
     (fixture/'usr/bin/yagf2').write_text('package fixture')
-    subprocess.run(['dpkg-deb','--build','--root-owner-group',str(fixture),str(output/('yagf2_9.8.7-1_'+arch+'.deb'))],check=True,stdout=subprocess.DEVNULL)
+    subprocess.run(['dpkg-deb','--build','--root-owner-group',str(fixture),str(output/('yagf2_9.8~beta-1_'+arch+'.deb'))],check=True,stdout=subprocess.DEVNULL)
 '''
 
 
@@ -62,7 +63,7 @@ class PackagingTests(unittest.TestCase):
                         LINUXDEPLOY=str(tools/'linuxdeploy'), LINUXDEPLOY_QT_PLUGIN=str(tools/'qt-plugin'),
                         YAGF_APPIMAGE_BUILD_DIR=str(self.build), YAGF_DIST_DIR=str(self.dist),
                         YAGF_TEST_CALLS=str(self.calls), CMAKE_BUILD_PARALLEL_LEVEL='2')
-        self.artifact = self.dist/f'YAGF-9.8.7-{platform.machine()}.AppImage'
+        self.artifact = self.dist/f'YAGF-9.8b-{platform.machine()}.AppImage'
 
     def run_builder(self, *args):
         return subprocess.run(['bash', str(self.script), *args], env=self.env,
@@ -91,7 +92,7 @@ class PackagingTests(unittest.TestCase):
         self.assertIn(str(self.build/'YAGF.AppDir/usr/bin/yagf2'), deploy)
         self.assertIn(str(self.build/'YAGF.AppDir/usr/bin/yagf2-benchmark'), deploy)
         info = (self.build/'YAGF.AppDir/usr/share/doc/yagf2/build-info.txt').read_text()
-        self.assertIn('YAGF 9.8.7', info)
+        self.assertIn('YAGF 9.8b', info)
 
     def test_missing_output_does_not_publish_an_unrelated_image(self):
         self.build.mkdir()
@@ -120,13 +121,13 @@ class DebPackagingTests(unittest.TestCase):
         PackagingTests.setUp(self)
         self.env['YAGF_DEB_BUILD_DIR'] = str(self.build)
         arch = subprocess.check_output(['dpkg','--print-architecture'],text=True).strip()
-        self.artifact = self.dist/f'yagf2_9.8.7-1_{arch}.deb'
+        self.artifact = self.dist/f'yagf2_9.8~beta-1_{arch}.deb'
 
     def test_native_deb_and_checksum_are_published(self):
         result = self.run_builder('-DOpenCV_DIR=/opt/example-opencv')
         self.assertEqual(result.returncode, 0, result.stdout+result.stderr)
         version = subprocess.check_output(['dpkg-deb','--field',str(self.artifact),'Version'],text=True).strip()
-        self.assertEqual(version, '9.8.7-1')
+        self.assertEqual(version, '9.8~beta-1')
         digest, name = Path(str(self.artifact)+'.sha256').read_text().split()
         self.assertEqual(digest, hashlib.sha256(self.artifact.read_bytes()).hexdigest())
         self.assertEqual(name, self.artifact.name)

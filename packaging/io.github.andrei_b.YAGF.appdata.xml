@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <component type="desktop-application">
   <id>io.github.andrei_b.YAGF</id>
-  <name>YAGF 2</name>
+  <name>YAGF 3.0b</name>
   <summary>Local OCR studio for scanned documents</summary>
   <metadata_license>CC0-1.0</metadata_license>
   <project_license>GPL-3.0-or-later</project_license>
@@ -16,6 +16,11 @@
   </description>
   <launchable type="desktop-id">io.github.andrei_b.YAGF.desktop</launchable>
   <releases>
+    <release version="3.0b" date="2026-12-30" type="development">
+      <description>
+        <p>Choose separate readers for inline and standalone formulas, including FastIMR 0.5. Optionally save corrected formula crops locally for training.</p>
+      </description>
+    </release>
     <release version="2.2.0" date="2026-11-19">
       <description>
         <p>Compare OCR pipelines on verified calibration and held-out pages, inspect saved readings and resource measurements, and run reproducible desktop or Jetson benchmarks. Improve photographed scans with orientation correction and adaptive binarization.</p>

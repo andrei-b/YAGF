@@ -22,6 +22,11 @@ constexpr int formulaIndex = QTextFormat::UserProperty + 1;
 constexpr int columnShare = formulaIndex + 1;
 constexpr int naturalWidth = columnShare + 1;
 
+QString formulaSource(const QTextCharFormat &style)
+{
+    return style.isImageFormat() ? style.stringProperty(QTextFormat::ImageAltText) : style.toolTip();
+}
+
 struct Passage {
     QRect bounds;
     QVector<QVector<const OcrWord *>> lines;
@@ -56,20 +61,45 @@ struct PageWriter {
     QVector<FormulaKey> formulas;
     QHash<FormulaKey, int> ids;
     int gutter;
+    QImage scan;
+    QVector<QImage> &images;
+    qreal scale;
 
-    void math(QTextCursor &cursor, const QString &source, bool display, QTextCharFormat style, qreal share)
+    void math(QTextCursor &cursor, const QString &source, bool display, QTextCharFormat style, qreal share,
+              const OcrWord *wholeWord = nullptr)
     {
         const FormulaKey key{source, display};
+        const auto fallback = core::unicodeMath(source);
+        // A failed conversion can expose a whole paragraph of raw commands.
+        // Use the original pixels only for an unedited, individually located
+        // expression. Identical OCR strings can refer to different scans.
+        if (!fallback && wholeWord && !wholeWord->reviewed && scan.rect().contains(wholeWord->bounds)
+            && wholeWord->bounds.isValid() && core::formulaSourceText(*wholeWord) == wholeWord->originalText) {
+            const int id = formulas.size();
+            formulas.append(key);
+            images.append(scan.copy(wholeWord->bounds));
+            QTextImageFormat format;
+            format.setName(QStringLiteral("yagf-scan:/%1").arg(id));
+            format.setProperty(QTextFormat::ImageAltText, source);
+            format.setToolTip(RecognizedPageView::tr("Original scan. Check the reading in Edit formula…"));
+            format.setVerticalAlignment(QTextCharFormat::AlignMiddle);
+            format.setProperty(formulaIndex, id);
+            format.setProperty(columnShare, share);
+            format.setProperty(naturalWidth, images.last().width() * scale);
+            format.setFontPointSize(style.fontPointSize());
+            cursor.insertImage(format);
+            return;
+        }
         if (!ids.contains(key)) {
             ids.insert(key, formulas.size());
             formulas.append(key);
+            images.append(QImage{});
         }
         style.setProperty(formulaIndex, ids.value(key));
         style.setProperty(columnShare, share);
         style.setToolTip(source);
         // Keep a multiline formula in one fragment so rendering replaces it once.
-        auto fallback = core::unicodeMath(source).value_or(source);
-        cursor.insertText(fallback.replace('\n', QChar::LineSeparator), style);
+        cursor.insertText(fallback.value_or(source).replace('\n', QChar::LineSeparator), style);
     }
 
     QTextCharFormat wordStyle(const OcrWord &word)
@@ -103,7 +133,8 @@ struct PageWriter {
                 const QString line = parts.join(' ').trimmed();
                 const auto spans = core::mathTextSpans(line);
                 if (spans.isEmpty() || (spans.size() == 1 && spans.first().length == line.size())) {
-                    math(cursor, spans.isEmpty() ? line : spans.first().source, true, wordStyle(*p.lines[i].first()), share);
+                    math(cursor, spans.isEmpty() ? line : spans.first().source, true, wordStyle(*p.lines[i].first()),
+                         share, p.lines[i].size() == 1 ? p.lines[i].first() : nullptr);
                     continue;
                 }
             }
@@ -131,7 +162,7 @@ struct PageWriter {
                 for (const auto &span : core::mathTextSpans(text)) {
                     insertProse(span.start);
                     if (span.display && !cursor.atBlockStart()) cursor.insertBlock(block);
-                    math(cursor, span.source, span.display, style, share);
+                    math(cursor, span.source, span.display, style, share, span.length == text.size() ? word : nullptr);
                     pos = span.start + span.length;
                     if (span.display) {
                         if (pos == text.size()) afterDisplay = true;
@@ -229,7 +260,7 @@ RecognizedPageView::~RecognizedPageView()
     if (cancellation) cancellation->store(true);
 }
 
-void RecognizedPageView::setPage(const core::OcrPage *page)
+void RecognizedPageView::setPage(const core::OcrPage *page, const QImage &scan)
 {
     if (cancellation) cancellation->store(true);
     formulaImages.clear();
@@ -256,15 +287,17 @@ void RecognizedPageView::setPage(const core::OcrPage *page)
     }
     Group all;
     for (const auto &p : passages) all.append(&p);
-    PageWriter writer{{}, {}, std::max(1, page->width / 100)};
+    PageWriter writer{{}, {}, std::max(1, page->width / 100),
+                      scan.size() == QSize(page->width, page->height) ? scan : QImage{},
+                      formulaImages, qreal(logicalDpiX()) / (page->renderDpi > 0 ? page->renderDpi : 150)};
     QTextCursor cursor(document());
     writer.write(cursor, all);
     moveCursor(QTextCursor::Start);
+    sizeFormulaImages();
     if (writer.formulas.isEmpty() || QStandardPaths::findExecutable("pdflatex").isEmpty() ||
         QStandardPaths::findExecutable("pdftoppm").isEmpty()) return;
 
     auto cancel = cancellation = std::make_shared<std::atomic_bool>(false);
-    formulaImages.resize(writer.formulas.size());
     auto *watcher = new QFutureWatcher<QImage>(this);
     connect(watcher, &QFutureWatcher<QImage>::finished, watcher, &QObject::deleteLater);
     connect(watcher, &QFutureWatcher<QImage>::resultReadyAt, this, [this, watcher, cancel](int id) {
@@ -274,11 +307,11 @@ void RecognizedPageView::setPage(const core::OcrPage *page)
         formulaImages[id] = image;
         int occurrence = 0;
         visitFormulas(document(), [&](QTextCursor &pos, const QTextCharFormat &style) {
-            if (style.intProperty(formulaIndex) != id || style.isImageFormat()) return;
+            if (style.intProperty(formulaIndex) != id) return;
             QTextImageFormat format;
             format.setName(QStringLiteral("yagf-math:/%1/%2").arg(id).arg(occurrence++));
-            format.setProperty(QTextFormat::ImageAltText, style.toolTip());
-            format.setToolTip(style.toolTip());
+            format.setProperty(QTextFormat::ImageAltText, formulaSource(style));
+            format.setToolTip(formulaSource(style));
             format.setVerticalAlignment(QTextCharFormat::AlignMiddle);
             format.setProperty(formulaIndex, id);
             format.setProperty(columnShare, style.doubleProperty(columnShare));
@@ -309,7 +342,7 @@ QTextCursor RecognizedPageView::findText(const QString &query, int from, QTextDo
         if (backwards) {
             if (pos.selectionEnd() > from || (!match.isNull() && pos.selectionEnd() <= match.selectionEnd())) return;
         } else if (pos.selectionStart() < from || (!match.isNull() && pos.selectionStart() >= match.selectionStart())) return;
-        const auto source = style.toolTip();
+        const auto source = formulaSource(style);
         if (source.contains(query, Qt::CaseInsensitive) ||
             (style.isImageFormat() && core::unicodeMath(source).value_or(QString()).contains(query, Qt::CaseInsensitive)))
             match = pos;
@@ -366,7 +399,7 @@ QMimeData *RecognizedPageView::createMimeDataFromSelection() const
     });
     mime->setHtml(copy.toHtml());
     visitFormulas(&copy, [](QTextCursor &cursor, const QTextCharFormat &style) {
-        if (style.isImageFormat()) cursor.insertText(style.toolTip(), QTextCharFormat{});
+        if (style.isImageFormat()) cursor.insertText(formulaSource(style), QTextCharFormat{});
     });
     mime->setText(copy.toPlainText());
     return mime;

@@ -137,8 +137,11 @@ public:
         if (!display && (!warnings || display.error().cancelled)) return std::unexpected(display.error());
         if (display) page = std::move(*display);
         else warnings->append(display.error().message);
+        // A slow display pass can consume the whole automatic-page budget.
+        // Give the independent inline reader its own bounded opportunity.
+        const int remaining = std::max(0,budget-int(timer.elapsed()));
         auto lines = read(inText,image,options,token,inlineBoxes,warnings,
-                          std::max(0,budget-int(timer.elapsed())),masks);
+                          std::max(remaining,std::min(budget,30000)),masks);
         if (!lines) {
             if (!warnings || lines.error().cancelled) return std::unexpected(lines.error());
             warnings->append(lines.error().message);

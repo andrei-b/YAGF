@@ -3,10 +3,45 @@
 import argparse
 import json
 from pathlib import Path
+import re
 import sys
 import time
 
 from PIL import Image, ImageOps
+
+
+def readers_for(reader, inline, spelling=False):
+    """Keep the book-aware script pass independent of spelling proposals."""
+    try:
+        expressions = reader(mode="expression")
+    except ValueError:
+        # FastIMR 0.5.0 has neither the expression nor the script mode.
+        expressions = None
+    if not inline:
+        readers = {mode: reader(mode=mode) for mode in ("multiline", "display", "scientific", "line")}
+        if expressions:
+            readers["expression"] = expressions
+        return readers
+    readers = ({"expression": expressions} if expressions else
+               {"scientific": reader(mode="scientific")})
+    if not spelling:
+        readers["inline"] = reader(mode="script" if expressions else "inline")
+    return readers
+
+
+PAIR = re.compile(r"(?:[a-zA-Z0-9]|\\[a-zA-Z]+)\s*[_^]\{(?:[a-zA-Z0-9]|\\[a-zA-Z]+)\}[.,]?")
+
+
+def trusted_script(reading, crop):
+    # A math score describes the crop, not the correctness of its transcription.
+    # A short-script network can read an entire arrow as a minus sign.
+    if crop.width > 3 * crop.height or reading.math_score < .90:
+        return False
+    text = reading.latex
+    if PAIR.fullmatch(text):
+        return reading.confidence >= .70
+    return (crop.width <= 1.8 * crop.height and reading.confidence >= .90
+            and text.count("(") == text.count(")") and text.count("[") == text.count("]"))
 
 
 def fallback(path, boxes, entries, pending, deadline):
@@ -36,6 +71,7 @@ def recognize(readers, image, boxes, deadline, retry_path=None):
         batch = boxes[start:start + 32]
         entries = [{"box": [x, y, right-x, bottom-y]} for x, y, right, bottom in batch]
         crops = {}
+        originals = {}
         for i, box in enumerate(batch):
             if time.monotonic() >= deadline:
                 break
@@ -43,17 +79,22 @@ def recognize(readers, image, boxes, deadline, retry_path=None):
             bounds = ImageOps.invert(crop).point(lambda v: 255 if v > 65 else 0).getbbox()
             if bounds:
                 crops[i] = crop.crop(bounds)
+                originals[i] = crop
         pending = list(crops)
         for mode, reader in readers.items():
             if not pending or time.monotonic() >= deadline:
                 break
-            readings = reader.recognize_many(crops[i] for i in pending)
+            # The expression reader adjusts contrast before locating ink.
+            # Trimming first can lose the faint edge of a small Greek letter.
+            inputs = originals if mode == "expression" else crops
+            readings = reader.recognize_many(inputs[i] for i in pending)
             retry = []
             for i, reading in zip(pending, readings, strict=True):
                 # Old line logits can give very high scores to flattened,
                 # out-of-vocabulary notation. Prefer a general model there.
                 wide = crops[i].width > 7*crops[i].height
                 if (reading is None
+                        or (mode == "inline" and not trusted_script(reading, crops[i]))
                         or (mode == "line" and wide and reading.confidence < .98)
                         or (retry_path and mode == "scientific" and reading.confidence < .85)):
                     retry.append(i)
@@ -77,15 +118,14 @@ def main():
     parser.add_argument("image", type=Path)
     parser.add_argument("boxes", nargs="?", type=Path)
     parser.add_argument("--time-budget", type=float, required=True)
-    mode = parser.add_mutually_exclusive_group()
-    mode.add_argument("--inline", action="store_true")
-    mode.add_argument("--local-fallback", action="store_true")
+    parser.add_argument("--inline", action="store_true")
+    parser.add_argument("--spelling", action="store_true")
+    parser.add_argument("--local-fallback", action="store_true")
     args = parser.parse_args()
     deadline = time.monotonic() + args.time_budget
     try:
         from fastimr import Reader
-        modes = ("inline",) if args.inline else ("multiline", "display", "scientific", "line")
-        readers = {mode: Reader(mode=mode) for mode in modes}
+        readers = readers_for(Reader, args.inline, args.spelling)
     except (ImportError, TypeError, ValueError) as error:
         sys.exit(f"Install FastIMR 0.5 in the selected Python environment ({error}).")
     with Image.open(args.image) as image:
@@ -93,7 +133,7 @@ def main():
         for x, y, right, bottom in boxes:
             if not (0 <= x < right <= image.width and 0 <= y < bottom <= image.height):
                 sys.exit("Invalid FastIMR equation crop.")
-        retry_path = args.image if args.local_fallback else None
+        retry_path = args.image if args.local_fallback and not args.spelling else None
         print(json.dumps(recognize(readers, image, boxes, deadline, retry_path), allow_nan=False))
 
 

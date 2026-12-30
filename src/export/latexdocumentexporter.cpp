@@ -103,6 +103,7 @@ constexpr auto preamble=R"TEX(% !TeX program = pdflatex
 \setmathfont{Latin Modern Math}
 \fi
 \providecommand{\degree}{^{\circ}}
+\providecommand{\mathscr}{\mathcal}
 \setlength{\emergencystretch}{3em}
 )TEX";
 }

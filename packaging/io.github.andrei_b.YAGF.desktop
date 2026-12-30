@@ -1,6 +1,6 @@
 [Desktop Entry]
 Type=Application
-Name=YAGF 2
+Name=YAGF 3.0b
 GenericName=OCR document editor
 Comment=Recognize and correct scanned documents locally
 Exec=yagf2 %f

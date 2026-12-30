@@ -264,6 +264,81 @@ def validate_latex(text):
         raise ValueError("Unclosed formula group or environment")
 
 
+def sequence_row(row, leading):
+    """Find an edge ellipsis and count isolated right arrows in one printed row."""
+    ink = (np.asarray(row) < 175).astype(np.uint8)
+    contours, _ = cv2.findContours(ink, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    boxes = sorted(cv2.boundingRect(c) for c in contours)
+    if len(boxes) < 6:
+        return None
+    arrows = []
+    for x, y, w, h in boxes:
+        if w < row.height or w < 3*h or h < 3:
+            continue
+        # A long shaft with the head on the right, clear of labels and indices.
+        shape = ink[y:y+h, x:x+w]
+        if (ink[:, x:x+w].sum() != shape.sum() or shape.sum(axis=1).max() < .8*w
+                or shape[:, :w//2].sum(axis=0).max() > .6*h
+                or shape[:, 2*w//3:].sum(axis=0).max() < .75*h):
+            continue
+        arrows.append((x, x+w))
+    if len(arrows) < 2:
+        return None
+    left, right = arrows[0][0], arrows[-1][1]
+    if leading:
+        marks = [box for box in boxes if box[0] < left]
+        if right != row.width:
+            return None
+    else:
+        marks = [box for box in boxes if box[0] >= right]
+    if len(marks) != 3 and (leading or len(marks) != 4):
+        return None
+    if any(max(w, h) > row.height*.23 for _, _, w, h in marks):
+        return None
+    dots = marks[:3]
+    if (max(y for _, y, _, _ in dots) - min(y for _, y, _, _ in dots) > row.height*.12
+            or abs(dots[2][0] - 2*dots[1][0] + dots[0][0]) > row.height*.15):
+        return None
+    if len(marks) == 4 and marks[-1][1] <= max(y for _, y, _, _ in dots):
+        return None
+    area = (left, 0, row.width, row.height) if leading else (0, 0, right, row.height)
+    return row.crop(area), len(arrows), len(marks) == 4
+
+
+def read_split_sequence(model, crop):
+    """Read two rows of one long arrow sequence within the caller's crop deadline."""
+    if crop.width < 4*crop.height or crop.height < 20:
+        return None
+    boxes = list(equation_boxes(crop))
+    if len(boxes) != 2:
+        return None
+    rows = [sequence_row(crop.crop(box), i == 0) for i, box in enumerate(boxes)]
+    if not all(rows):
+        return None
+    lines = []
+    for i, (row, count, period) in enumerate(rows):
+        tight, height = clean_crop(row)
+        # Ellipses can trigger repeated terms. Keep them out of the neural
+        # reader and reject predictions that add or drop arrows.
+        leading = i == 0
+        for enhance in (leading, not leading):
+            prepared = resize_crop(tight, height, enhance)
+            try:
+                text, _ = decode_view(model, formula_context(model, prepared))
+                validate_latex(text)
+            except (ValueError, ONNXRuntimeError):
+                continue
+            arrows = list(re.finditer(r"\\(?:longrightarrow|rightarrow|to)(?![A-Za-z])", text))
+            if (len(arrows) == count and arrows[-1].end() == len(text)
+                    and (arrows[0].start() == 0) == leading
+                    and r"\begin" not in text and r"\\" not in text):
+                lines.append(r"\cdots " + text if leading else text + r"\cdots" + ("." if period else ""))
+                break
+        else:
+            return None
+    return r"\begin{gathered}" + r"\\".join(lines) + r"\end{gathered}"
+
+
 def recognize(path, boxes=None, time_budget=None, crop_timeout=15, progress=None,
               adapter_path=None, retry_policy_path=None):
     started = time.monotonic()
@@ -296,7 +371,9 @@ def recognize(path, boxes=None, time_budget=None, crop_timeout=15, progress=None
                 with crop_deadline(min(crop_timeout, remaining)):
                     crop = gray.crop((left, top, right, bottom))
                     if adapter is None:
-                        text, _ = model(np.asarray(prepare_crop(crop).convert("RGB")))
+                        text = read_split_sequence(model, crop)
+                        if text is None:
+                            text, _ = model(np.asarray(prepare_crop(crop).convert("RGB")))
                     else:
                         text = adapter.decode(model, formula_context(model, adapter.prepare(crop)))
                     validate_latex(text)

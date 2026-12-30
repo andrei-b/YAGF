@@ -29,7 +29,7 @@ std::expected<QString, QString> mathTokens(const QString &source, bool allowUnic
         const QString names = QStringLiteral(
             "frac dfrac tfrac binom dbinom tbinom sqrt over atop choose "
             "left right middle big Big bigg Bigg bigl bigr Bigl Bigr biggl biggr Biggl Biggr "
-            "mathrm mathbf mathit mathsf mathtt mathcal mathbb mathfrak boldsymbol "
+            "mathrm mathbf mathit mathsf mathtt mathcal mathscr mathbb mathfrak boldsymbol "
             "operatorname text textrm textnormal textbf textit mathop limits nolimits "
             "displaystyle textstyle scriptstyle scriptscriptstyle "
             "alpha beta gamma delta epsilon varepsilon zeta eta theta vartheta iota kappa lambda "
@@ -43,6 +43,8 @@ std::expected<QString, QString> mathTokens(const QString &source, bool allowUnic
             "forall exists neg land lor wedge vee partial nabla infty ell hbar imath jmath "
             "to mapsto gets implies iff rightarrow leftarrow leftrightarrow Rightarrow Leftarrow "
             "Leftrightarrow longrightarrow longleftarrow longleftrightarrow uparrow downarrow "
+            "xrightarrow xleftarrow Longrightarrow Longleftarrow Longleftrightarrow rightrightarrows "
+            "ltimes rtimes bigvee bigwedge Box digamma "
             "langle rangle lvert rvert vert lVert rVert Vert lceil rceil lfloor rfloor "
             "hat widehat bar overline underline vec dot ddot tilde widetilde "
             "overbrace underbrace overset underset stackrel substack "
@@ -153,9 +155,9 @@ std::expected<QString, QString> passageTokens(const QString &source)
 // page as a Form XObject, then places real TeX glyphs and rules in PDF points.
 constexpr auto preamble = R"YAGF(\documentclass{article}
 \usepackage{amsmath,amssymb,graphicx}
+\providecommand{\mathscr}{\mathcal}
 \providecommand{\degree}{^{\circ}}
 \pdfminorversion=7
-\pdfinfo{/Title (YAGF formatted document) /Creator (YAGF 2)}
 \pdfhorigin=0pt\pdfvorigin=0pt
 \newbox\basepage \newbox\outputpage \newbox\equationbox
 \newcommand{\startpage}[1]{%
@@ -219,6 +221,7 @@ std::expected<QImage, QString> renderFormulaPreview(const QString &source, bool 
         return std::unexpected(QStringLiteral("Could not create the preview files."));
     QTextStream out(&tex);
     out << "\\documentclass{article}\n\\usepackage{amsmath,amssymb,graphicx}\n"
+           "\\providecommand{\\mathscr}{\\mathcal}\n"
            "\\providecommand{\\degree}{^{\\circ}}\n";
     if (source.contains(QRegularExpression(QStringLiteral("[\\x{0400}-\\x{04ff}]"))))
         out << "\\usepackage[T2A]{fontenc}\n";
@@ -293,6 +296,7 @@ ExportResult typesetPdfFormulas(const QVector<PdfFormulaPage> &pages, const QTem
     if (!file.open(QIODevice::WriteOnly)) return {.error = file.errorString()};
     QTextStream out(&file);
     out << preamble;
+    out << "\\pdfinfo{/Title (YAGF formatted document) /Creator (YAGF " << YAGF_VERSION << ")}\n";
     static const QRegularExpression cyrillic(QStringLiteral("[А-Яа-яЁё\\x{0400}-\\x{04ff}]"));
     const bool cyrillicFont = std::ranges::any_of(pages, [](const auto &page) {
         return std::ranges::any_of(page.formulas, [](const auto &formula) { return formula.source.contains(cyrillic); });
