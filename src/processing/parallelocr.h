@@ -1,5 +1,6 @@
 #pragma once
 #include "ocrservices.h"
+#include <QSet>
 #include <future>
 #include <vector>
 
@@ -10,7 +11,7 @@ class ParallelOcrRun {
 public:
     ParallelOcrRun(std::vector<ComparisonEngine> &engines,const QImage &image,const OcrOptions &options,
                    const QVector<QRegion> &areas,std::stop_token parent,
-                   const QString &serviceKey={},bool includeService=true);
+                   const QSet<QString> &serviceKeys={},bool includeService=true);
     ~ParallelOcrRun();
     QVector<core::OcrReading> finish();
 private:

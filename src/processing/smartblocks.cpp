@@ -117,6 +117,38 @@ public:
             return result;
         });
     }
+    // Only standalone crops are prefetched when the readers differ. Never
+    // send a mixed-line crop to the standalone endpoint, even speculatively.
+    std::expected<core::OcrPage, OcrError> recognizeRouted(
+        IOcrEngine *standalone, IOcrEngine *inText, const QImage &image, const OcrOptions &options,
+        std::stop_token token, const QList<QRect> &boxes, const QVector<bool> &isInline,
+        QStringList *warnings, int budget)
+    {
+        if (!inText || !isInline.contains(true))
+            return recognize(standalone,image,options,token,boxes,warnings,budget);
+        QList<QRect> displayBoxes, inlineBoxes;
+        for (int i=0; i<boxes.size(); ++i)
+            (isInline[i] ? inlineBoxes : displayBoxes).append(boxes[i]);
+        if (displayBoxes.isEmpty()) return read(inText,image,options,token,inlineBoxes,warnings,budget,masks);
+        QElapsedTimer timer;
+        timer.start();
+        core::OcrPage page;
+        auto display = recognize(standalone,image,options,token,displayBoxes,warnings,budget);
+        if (!display && (!warnings || display.error().cancelled)) return std::unexpected(display.error());
+        if (display) page = std::move(*display);
+        else warnings->append(display.error().message);
+        auto lines = read(inText,image,options,token,inlineBoxes,warnings,
+                          std::max(0,budget-int(timer.elapsed())),masks);
+        if (!lines) {
+            if (!warnings || lines.error().cancelled) return std::unexpected(lines.error());
+            warnings->append(lines.error().message);
+        } else {
+            page.words += lines->words;
+            appendRecognitionEvidence(page,*lines);
+        }
+        std::ranges::stable_sort(page.words,{},[&](const auto &word){return boxes.indexOf(word.bounds);});
+        return page;
+    }
     std::expected<core::OcrPage, OcrError> recognize(IOcrEngine *provider, const QImage &image,
         const OcrOptions &options, std::stop_token token, const QList<QRect> &boxes,
         QStringList *warnings, int budget) {
@@ -726,7 +758,8 @@ static QSet<int> coveredFormulas(const QImage &gray, const QVector<core::ImageRe
 static std::expected<core::OcrPage, OcrError> recognizeBlocks(const QImage &image, const OcrOptions &options,
     QVector<core::ImageRegion> regions, bool splitOnly, std::stop_token stop, bool includeUnmarked,
     const core::OcrPage *initialReading, QStringList *warnings, IOcrEngine *textProvider, IOcrEngine *formulaProvider,
-    bool readBaseline, bool parallelFormulas, const core::OcrPage *detectedFormulas, const QRegion *scanExclusions)
+    bool readBaseline, bool parallelFormulas, const core::OcrPage *detectedFormulas, const QRegion *scanExclusions,
+    IOcrEngine *inlineProvider)
 {
     // Existing callbacks need not be thread safe. Deliver progress from the two
     // engines one callback at a time, without sharing mutable OCR results.
@@ -1022,7 +1055,8 @@ static std::expected<core::OcrPage, OcrError> recognizeBlocks(const QImage &imag
             auto found = analyzeRegion(region);
             if (!found) return std::unexpected(found.error());
             for (const auto &row : *found) for (const auto &word : row.words)
-                if (word.layoutBlock && !boxes.contains(word.bounds)) boxes.append(word.bounds);
+                if (word.layoutBlock && (!inlineProvider || row.content != "mixed") && !boxes.contains(word.bounds))
+                    boxes.append(word.bounds);
             earlyRows.emplace(i, std::move(*found));
         }
         formulaReadings.start(formulaProvider, image, settings, boxes, formulaBudget);
@@ -1268,7 +1302,8 @@ static std::expected<core::OcrPage, OcrError> recognizeBlocks(const QImage &imag
         if (detectedFormulas) {
             formulas = *detectedFormulas;
         } else if (!boxes.isEmpty()) {
-            auto result = formulaReadings.recognize(formulaProvider, image, settings, stop, boxes, &failures,formulaBudget);
+            auto result = formulaReadings.recognizeRouted(formulaProvider,inlineProvider,image,settings,stop,
+                                                          boxes,inlineMath,&failures,formulaBudget);
             if (!result) {
                 if (result.error().cancelled || stop.stop_requested()) return std::unexpected(result.error());
                 failures.append(result.error().message);
@@ -1449,6 +1484,7 @@ static std::expected<core::OcrPage, OcrError> recognizeBlocks(const QImage &imag
     for (const auto &[language, baseline] : baselines) appendRecognitionEvidence(page, baseline);
     QList<QRect> boxes;
     QList<int> indices;
+    QVector<bool> inlineBoxes;
     QStringList types;
     QVector<int> owners;
     for (const auto &row : rows) {
@@ -1459,6 +1495,7 @@ static std::expected<core::OcrPage, OcrError> recognizeBlocks(const QImage &imag
             if (word.layoutBlock) {
                 boxes.append(word.bounds);
                 indices.append(page.words.size());
+                inlineBoxes.append(row.content == "mixed");
             }
             word.id.clear(); word.sourceWordIds.clear();
             word.block = types.size(); word.line = word.paragraph = 1;
@@ -1466,7 +1503,8 @@ static std::expected<core::OcrPage, OcrError> recognizeBlocks(const QImage &imag
         }
     }
     if (!boxes.isEmpty()) {
-        auto formulas = formulaReadings.recognize(formulaProvider, image, settings, stop, boxes,nullptr,formulaBudget);
+        auto formulas = formulaReadings.recognizeRouted(formulaProvider,inlineProvider,image,settings,stop,
+                                                        boxes,inlineBoxes,nullptr,formulaBudget);
         if (formulas && formulas->words.size() != boxes.size())
             formulas = std::unexpected(OcrError{QStringLiteral("Local math OCR returned an incomplete set of crops.")});
         if (!formulas) {
@@ -1673,13 +1711,15 @@ static void refineInlineSymbols(core::OcrPage &page, const QImage &image, IOcrEn
 std::expected<core::OcrPage, OcrError> recognizeSmartBlocks(const QImage &image, const OcrOptions &options,
     const QVector<core::ImageRegion> &savedRegions, bool splitOnly, std::stop_token stop, bool includeUnmarked,
     const core::OcrPage *initialReading, QStringList *warnings, IOcrEngine *textProvider, IOcrEngine *formulaProvider,
-    bool readBaseline, bool parallelFormulas, BookSubscripts *book, const QRegion *scanExclusions)
+    bool readBaseline, bool parallelFormulas, BookSubscripts *book, const QRegion *scanExclusions,
+    IOcrEngine *inlineProvider)
 {
     // Page OCR may borrow ink from adjacent text or unmarked margins. Selected
     // block OCR has a fixed output coordinate frame and stays within that block.
     auto regions = savedRegions;
+    auto *inlineReader = inlineProvider ? inlineProvider : formulaProvider;
     const bool refine = !splitOnly && options.refineInlineScripts &&
-        (formulaProvider || !MathOcrEngine::pythonPath().isEmpty());
+        (inlineReader || !MathOcrEngine::pythonPath().isEmpty());
     // Revalidate automatic children against the native line on each run.
     // Edited outlines and explicitly selected children remain authoritative.
     if (refine) regions.removeIf([&](const auto &r) {
@@ -1737,7 +1777,7 @@ std::expected<core::OcrPage, OcrError> recognizeSmartBlocks(const QImage &image,
     }
     auto result = recognizeBlocks(image,options,crops,splitOnly,stop,includeUnmarked,initialReading,
                                   warnings,textProvider,formulaProvider,readBaseline,parallelFormulas,
-                                  detectedFormulas ? &*detectedFormulas : nullptr,scanExclusions);
+                                  detectedFormulas ? &*detectedFormulas : nullptr,scanExclusions,inlineProvider);
     if (result && adjusted) {
         const core::RegionInk ink(image);
         auto outlines = regions;
@@ -1754,14 +1794,14 @@ std::expected<core::OcrPage, OcrError> recognizeSmartBlocks(const QImage &image,
     }
     if (result && splitOnly) refineLineShapes(image,result->imageRegions,stop);
     if (result && !splitOnly && options.refineInlineScripts) {
-        if (refine) refineInlineSymbols(*result,image,formulaProvider,options,stop,warnings,savedRegions);
+        if (refine) refineInlineSymbols(*result,image,inlineReader,options,stop,warnings,savedRegions);
         BookSubscripts local;
         auto *dictionary=book ? book : &local;
         refinePageSymbols(*result,image,stop,dictionary);
         // Check the remaining text after the page dictionary has corrected
         // scripts. Speculative readings must not train that dictionary.
         if (refine && !stop.stop_requested())
-            refineInlineSymbols(*result,image,formulaProvider,options,stop,warnings,savedRegions,dictionary);
+            refineInlineSymbols(*result,image,inlineReader,options,stop,warnings,savedRegions,dictionary);
         if (stop.stop_requested()) return std::unexpected(OcrError{{},true});
     }
     return result;

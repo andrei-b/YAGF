@@ -5,6 +5,7 @@ from unittest.mock import patch
 import tempfile
 import time
 import signal
+import sys
 from types import SimpleNamespace
 
 import numpy as np
@@ -13,6 +14,39 @@ from PIL import Image, ImageDraw
 spec = importlib.util.spec_from_file_location("math_ocr", Path(__file__).resolve().parents[1] / "tools/math_ocr.py")
 math_ocr = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(math_ocr)
+
+spec = importlib.util.spec_from_file_location("fastimr_ocr", Path(__file__).resolve().parents[1] / "tools/fastimr_ocr.py")
+fastimr_ocr = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(fastimr_ocr)
+
+
+class FastImrFallbackTests(unittest.TestCase):
+    def test_only_retry_uncertain_or_unread_ink(self):
+        image = Image.new("L", (80, 20), 0)
+        image.paste(255, (20, 0, 40, 20))
+        boxes = [(x, 0, x+20, 20) for x in range(0, 80, 20)]
+        answers = [SimpleNamespace(latex="A=B", confidence=.99),
+                   SimpleNamespace(latex="C=D", confidence=.71), None]
+        readers = {"scientific": SimpleNamespace(recognize_many=lambda crops: answers)}
+        with patch.dict(sys.modules, {"math_ocr": math_ocr}), patch.object(
+            math_ocr, "recognize", return_value=[{"text": "C=0"}, {"error": "timeout"}]
+        ) as rapid:
+            results = fastimr_ocr.recognize(readers, image, boxes, time.monotonic()+10, "page.png")
+        self.assertEqual(rapid.call_args.args, ("page.png", boxes[2:]))
+        self.assertEqual(results[0]["mode"], "scientific")
+        self.assertIn("error", results[1])
+        self.assertEqual(results[2]["mode"], "rapid-latex-ocr")
+        self.assertEqual(results[2]["text"], "C=0")
+        self.assertNotIn("confidence", results[2])
+        self.assertEqual(results[3]["error"], "timeout")
+
+    def test_deadline_and_disabled_fallback(self):
+        image = Image.new("L", (10, 10), 0)
+        with patch.dict(sys.modules, {"math_ocr": math_ocr}), patch.object(math_ocr, "recognize") as rapid:
+            for path, deadline in [(None, time.monotonic()+10), ("page.png", 0)]:
+                results = fastimr_ocr.recognize({}, image, [(0, 0, 10, 10)], deadline, path)
+                self.assertIn("error", results[0])
+            rapid.assert_not_called()
 
 
 class MathInputTests(unittest.TestCase):

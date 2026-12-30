@@ -1483,6 +1483,33 @@ private slots:
         }
     }
 
+    void independentFormulaReaders()
+    {
+        const QRect script(12,10,40,20), display(50,65,90,25);
+        auto raw=reading({word(1,1,script,"x2"),word(1,2,display,"b=2")},{200,100});
+        const auto image=scan(raw);
+        QVector<core::ImageRegion> regions{
+            {"inline",script,{},false,"math",false,"inline_formula"},
+            {"display",display,{},false,"math",false,"display_formula"}};
+        for (bool baseline : {false,true}) for (bool parallel : {false,true}) {
+            ConcurrentState shortState, longState;
+            shortState.overlap=longState.overlap=false;
+            shortState.formulaText="x^{2}";
+            longState.formulaText="b=2";
+            shortState.expectedFormula=image.copy(script);
+            longState.expectedFormula=image.copy(display);
+            ConcurrentEngine inText(shortState,{},true), standalone(longState,{},true);
+            processing::OcrOptions options;
+            options.refineInlineScripts=false;
+            auto result=processing::recognizeSmartBlocks(image,options,regions,false,{},false,
+                baseline ? &raw : nullptr,nullptr,nullptr,&standalone,false,parallel,nullptr,nullptr,&inText);
+            QVERIFY2(result,qPrintable(result ? QString() : result.error().message));
+            QCOMPARE(shortState.formulaCalls.load(),1);
+            QCOMPARE(longState.formulaCalls.load(),1);
+            QCOMPARE(text(*result),(QStringList{"\\(x^{2}\\)","b=2"}));
+        }
+    }
+
     void acceptedInlineCropReadsOnceInProseOrder()
     {
         auto raw=reading({word(1,1,{82,8,8,6},"n"),word(1,2,{10,20,42,10},"Before"),

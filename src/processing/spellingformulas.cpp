@@ -481,14 +481,14 @@ QVector<SpellingCandidate> spellingCandidates(const core::OcrPage &page, const Q
 std::expected<QStringList, OcrError> collectSpellingFormulaReadings(
     core::OcrPage &page, const QImage &image, std::stop_token stop, OcrProgress progress,
     IOcrEngine *formulaProvider, const OcrOptions &context, const BookSubscripts *dictionary,
-    const QRegion &protectedWords, QVector<PendingInlinePair> *pending)
+    const QRegion &protectedWords, QVector<PendingInlinePair> *pending, bool useBundledReader)
 {
     if (stop.stop_requested()) return std::unexpected(OcrError{{}, true});
     if (progress) progress(QStringLiteral("Checking spelling and special symbols"),0,page.words.size());
     const auto checked = spellingCandidates(page,image,context.language,stop);
     if (stop.stop_requested()) return std::unexpected(OcrError{{},true});
     const bool haveFormulaReader=formulaProvider || !MathOcrEngine::pythonPath().isEmpty();
-    const QString model=context.refineInlineScripts ? inlineMathModelPath() : QString{};
+    const QString model=useBundledReader && context.refineInlineScripts ? inlineMathModelPath() : QString{};
     if (!haveFormulaReader && model.isEmpty()) return QStringList{};
     QSet<int> existingReadings;
     for (int i = 0; i < page.words.size(); ++i)

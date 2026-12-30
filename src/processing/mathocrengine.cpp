@@ -153,7 +153,8 @@ bool MathOcrEngine::useUniMERNet()
 
 QString MathOcrEngine::modelIdentifier() const
 {
-    if (fastImr) return QStringLiteral("FastIMR 0.2 (line)");
+    if (inlineOnly) return QStringLiteral("FastIMR 0.5 (inline)");
+    if (fastImr) return QStringLiteral("FastIMR 0.5");
     return MathOcrEngine::useUniMERNet() ? QStringLiteral("UniMERNet") : QStringLiteral("Rapid LaTeX OCR");
 }
 
@@ -180,6 +181,7 @@ std::expected<RecognitionResult, OcrError> MathOcrEngine::recognizeResult(
     auto page = recognizeBoxes(image, options, stop, {});
     if (!page) return std::unexpected(page.error());
     auto result = recognitionFromPage(*page);
+    result.structuredOutput = structuredOutput;
     result.provenance.model = modelIdentifier();
     result.provenance.task = "formula";
     return result;
@@ -201,7 +203,7 @@ std::expected<core::OcrPage, OcrError> MathOcrEngine::recognizeBoxes(
     if (!fastImr) structuredOutput["crop_timeout_seconds"] = cropTimeout;
     const QString python = fastImr ? fastImrPythonPath() : pythonPath();
     if (fastImr && !QFileInfo(python).isExecutable())
-        return std::unexpected(OcrError{QStringLiteral("Install FastIMR 0.2 or set YAGF_FASTIMR_PYTHON to its Python executable.")});
+        return std::unexpected(OcrError{QStringLiteral("Install FastIMR 0.5 or set YAGF_FASTIMR_PYTHON to its Python executable.")});
     if (!QFileInfo(python).isExecutable())
         return std::unexpected(OcrError{QStringLiteral("Local math OCR is not installed. See Local math OCR in the YAGF README.")});
     QTemporaryDir temporary;
@@ -210,13 +212,16 @@ std::expected<core::OcrPage, OcrError> MathOcrEngine::recognizeBoxes(
     const QString script = temporary.filePath(helper);
     if (!temporary.isValid()) return std::unexpected(OcrError{temporary.errorString()});
     if (!image.save(input, "PNG")) return std::unexpected(OcrError{QStringLiteral("Could not save the formula page image.")});
-    QFile resource(":/math/" + helper);
-    QFile scriptFile(script);
-    if (!resource.open(QIODevice::ReadOnly)) return std::unexpected(OcrError{resource.errorString()});
-    const QByteArray source = resource.readAll();
-    if (!scriptFile.open(QIODevice::WriteOnly) || scriptFile.write(source) != source.size() || !scriptFile.flush())
-        return std::unexpected(OcrError{scriptFile.errorString()});
-    scriptFile.close();
+    const auto prepareScript = [&temporary](const QString &name) -> std::expected<void,OcrError> {
+        QFile resource(":/math/" + name);
+        QFile scriptFile(temporary.filePath(name));
+        if (!resource.open(QIODevice::ReadOnly)) return std::unexpected(OcrError{resource.errorString()});
+        const QByteArray source = resource.readAll();
+        if (!scriptFile.open(QIODevice::WriteOnly) || scriptFile.write(source) != source.size() || !scriptFile.flush())
+            return std::unexpected(OcrError{scriptFile.errorString()});
+        return {};
+    };
+    if (auto result = prepareScript(helper); !result) return std::unexpected(result.error());
 
     QProcess process;
     QStringList arguments{script, input};
@@ -231,6 +236,11 @@ std::expected<core::OcrPage, OcrError> MathOcrEngine::recognizeBoxes(
         arguments.append(file.fileName());
     }
     arguments << "--time-budget" << QString::number(std::max(1,timeBudgetMs)/1000.0);
+    if (inlineOnly) arguments << "--inline";
+    else if (fastImr && options.historyRole != "spelling-formula") {
+        if (auto result = prepareScript("math_ocr.py"); !result) return std::unexpected(result.error());
+        arguments << "--local-fallback";
+    }
     if (!fastImr) arguments << "--crop-timeout" << QString::number(cropTimeout);
     QByteArray diagnostics,progressBytes;
     const auto report=[&] {
@@ -318,7 +328,10 @@ std::expected<core::OcrPage, OcrError> MathOcrEngine::recognizeBoxes(
         word.bounds = bounds;
         word.text = word.originalText = text;
         word.readingEngine = uniMERNet ? QStringLiteral("unimernet") : id();
-        if (fastImr) {
+        if (fastImr && entry["mode"].toString()=="rapid-latex-ocr") {
+            word.readingEngine = "rapid-latex-ocr";
+            word.geometryInferred = true;
+        } else if (fastImr) {
             const double score = entry["confidence"].toDouble(-1);
             if (!(score >= 0 && score <= 1))
                 return std::unexpected(OcrError{QStringLiteral("Invalid FastIMR confidence.")});

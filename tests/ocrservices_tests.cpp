@@ -555,10 +555,17 @@ private slots:
         QVERIFY(selector && text);
         QCOMPARE(dialog.formulaService().provider,"rapid-latex-ocr");
         const auto local=processing::fastImrService();
-        const int row=selector->findData(local.key());
-        QVERIFY(row>0 && selector->itemText(row).contains("FastIMR"));
+        auto *inText=dialog.findChild<QComboBox *>("inlineFormulaOcrEngine");
+        QVERIFY(inText && inText->count()==3);
+        QVERIFY(!dialog.inlineFormulaService());
         QCOMPARE(text->findData(local.key()),-1);
-        selector->setCurrentIndex(row);
+        inText->setCurrentIndex(inText->findData(local.key()));
+        QVERIFY(dialog.inlineFormulaService());
+        QCOMPARE(dialog.inlineFormulaService()->provider,"fastimr");
+        QCOMPARE(dialog.formulaService().provider,"rapid-latex-ocr");
+        selector->setCurrentIndex(selector->findData(local.key()));
+        inText->setCurrentIndex(0);
+        QVERIFY(!dialog.inlineFormulaService());
         const auto chosen=dialog.formulaService();
         QCOMPARE(chosen.provider,"fastimr");
         QVERIFY(chosen.supportsFormulas() && !chosen.supportsText());
@@ -568,6 +575,9 @@ private slots:
         QCOMPARE(saved.size(),1);
         ui::OcrServicesDialog reopened({},primary,nullptr,saved.first());
         QCOMPARE(reopened.formulaService().key(),local.key());
+        selector->setCurrentIndex(0);
+        QVERIFY(selector->isEnabled());
+        QCOMPARE(dialog.formulaService().provider,"rapid-latex-ocr");
         auto engine=processing::makeOcrServiceEngine(saved.first());
         QVERIFY(engine);
         QCOMPARE((*engine)->id(),"fastimr");
@@ -576,6 +586,33 @@ private slots:
         QVERIFY(processor.setFormulaOcrService(saved.first()));
         QCOMPARE(processor.engineId(),"tesseract");
         QCOMPARE(processor.formulaOcrService().key(),local.key());
+    }
+    void inlineAndStandaloneChoicesAreIndependent() {
+        VisionServer server;
+        const auto remote=server.service();
+        const auto fast=processing::fastImrService();
+        processing::OcrService primary; primary.provider="tesseract"; primary.label="Text";
+        ui::OcrServicesDialog dialog({remote},primary,nullptr,fast,{},remote);
+        auto *inText=dialog.findChild<QComboBox *>("inlineFormulaOcrEngine");
+        auto *display=dialog.findChild<QComboBox *>("formulaOcrEngine");
+        QVERIFY(inText && display && dialog.inlineFormulaService());
+        QCOMPARE(inText->findData(primary.key()),-1);
+        QCOMPARE(dialog.inlineFormulaService()->key(),remote.key());
+        QCOMPARE(dialog.formulaService().key(),fast.key());
+        inText->setCurrentIndex(inText->findData(fast.key()));
+        display->setCurrentIndex(display->findData(remote.key()));
+        QCOMPARE(dialog.inlineFormulaService()->key(),fast.key());
+        QCOMPARE(dialog.formulaService().key(),remote.key());
+        processing::DocumentProcessor processor;
+        QVERIFY(processor.setFormulaReaders(dialog.formulaService(),dialog.inlineFormulaService()));
+        QVERIFY(!processor.setFormulaReaders(fast,primary));
+        QCOMPARE(processor.inlineFormulaService()->key(),fast.key());
+        QCOMPARE(processor.formulaOcrService().key(),remote.key());
+        const auto saved=processing::readOcrServices(processing::ocrServicesJson({*processor.inlineFormulaService()}));
+        QCOMPARE(saved.size(),1);
+        ui::OcrServicesDialog restored({},primary,nullptr,remote,{},saved.first());
+        QCOMPARE(restored.inlineFormulaService()->key(),fast.key());
+        QCOMPARE(restored.formulaService().key(),remote.key());
     }
     void settingsShowAllModelsWithSeparateTextAndFormulaChoices() {
         VisionServer server;auto vision=server.service();vision.model="PaddleOCR-VL-1.6";
@@ -746,6 +783,44 @@ private slots:
         QCOMPARE(dialog.formulaService().key(),formula.key());QVERIFY(!dialog.formulaService().ready);
         QVERIFY(dialog.findChild<QLabel *>("formulaOcrModelDetails")->text().contains("Unavailable"));
         QCOMPARE(dialog.findChild<QComboBox *>("textOcrEngine")->currentData().toString(),primary.key());QCOMPARE(server.posts,0);
+    }
+    void selectedRegionsUseSeparateEndpoints() {
+        VisionServer inText, display;
+        inText.transcription=[](int){return QStringLiteral("x^{2}");};
+        display.transcription=[](int){return QStringLiteral("b=2");};
+        core::OcrDocument book;
+        book.sourcePath=scan;
+        core::OcrPage stored;
+        stored.number=1;
+        stored.width=stored.sourceWidth=200;
+        stored.height=stored.sourceHeight=140;
+        stored.imageRegions={{"short",{10,10,40,20},"eng",false,"math",false,"inline_formula"},
+                             {"equation",{90,65,90,55},"eng",false,"math",false,"display_formula"}};
+        book.replacePage(stored);
+        QImage pixels=image;
+        {
+            QPainter painter(&pixels);
+            painter.fillRect(QRect(15,13,16,12),Qt::black);
+            painter.fillRect(QRect(110,80,40,18),Qt::black);
+        }
+        const auto path=temporary.filePath("two-readers.png");
+        QVERIFY(pixels.save(path));
+        processing::DocumentProcessor processor(nullptr,&book);
+        QVERIFY(processor.setFormulaReaders(display.service(),inText.service()));
+        QSignalSpy done(&processor,&processing::DocumentProcessor::recognized);
+        QSignalSpy failed(&processor,&processing::DocumentProcessor::failed);
+        processor.recognizeTypedRegions(path,"eng",1,stored.imageRegions);
+        QTRY_VERIFY_WITH_TIMEOUT(!done.isEmpty()||!failed.isEmpty(),5000);
+        QVERIFY2(failed.isEmpty(),failed.isEmpty()?"":qPrintable(failed.first().first().toString()));
+        QCOMPARE(inText.crops,QVector<QSize>{QSize(40,20)});
+        QCOMPARE(display.crops,QVector<QSize>{QSize(90,55)});
+        QCOMPARE(done.size(),2);
+        const auto script=done.first().first().value<core::OcrPage>();
+        const auto equation=done.last().first().value<core::OcrPage>();
+        QCOMPARE(script.words.size(),1);
+        QCOMPARE(equation.words.size(),1);
+        QCOMPARE(script.words.first().text,R"(\(x^{2}\))");
+        QCOMPARE(equation.words.first().text,"b=2");
     }
     void mixedPageRoutesOnlyFormulasToTheSelectedEngine() {
         VisionServer server;core::OcrDocument book;book.sourcePath=scan;

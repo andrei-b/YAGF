@@ -258,14 +258,24 @@ std::expected<void, QString> DocumentProcessor::setPageLayoutService(PageLayoutO
 }
 std::expected<void, QString> DocumentProcessor::setFormulaOcrService(OcrService service)
 {
+    return setFormulaReaders(std::move(service), selectedInlineService);
+}
+std::expected<void, QString> DocumentProcessor::setFormulaReaders(OcrService service, std::optional<OcrService> inText)
+{
     if (isBusy()) return std::unexpected(QStringLiteral("Wait for recognition to finish before changing the formula engine."));
     if (!service.supportsFormulas()) return std::unexpected(QStringLiteral("This OCR service does not advertise formula recognition."));
+    // The original setup uses Rapid for mixed crops and the bundled reader
+    // for script refinement. An explicit selection replaces both passes.
+    auto nextInline = makeInlineFormulaEngine(inText.value_or(localFormulaService()));
+    if (!nextInline) return std::unexpected(nextInline.error());
     if (service.provider=="rapid-latex-ocr") formulaRecognizer.reset();
     else {
         auto recognizer=makeOcrServiceEngine(service);
         if (!recognizer) return std::unexpected(recognizer.error());
         formulaRecognizer=std::move(*recognizer);
     }
+    inlineRecognizer=std::move(*nextInline);
+    selectedInlineService=std::move(inText);
     selectedFormulaService=std::move(service);
     return {};
 }
@@ -498,7 +508,9 @@ void DocumentProcessor::startOcrImage(const QString &path, const QImage &image,
     options.refineInlineScripts = !rawOutput && !splitOnly;
     const auto layoutService=pageLayoutService;
     const bool automaticLayout=layoutService && localText && !rawOutput && !splitOnly && selected.isEmpty() && region.isEmpty();
-    const QString deferredCompanion=formulaRecognizer ? selectedFormulaService.key() : QString();
+    QSet<QString> deferredCompanions;
+    if (formulaRecognizer) deferredCompanions.insert(selectedFormulaService.key());
+    if (selectedInlineService) deferredCompanions.insert(selectedInlineService->key());
     const auto textService = primaryOcrService();
     const auto formulaService = formulaOcrService();
     const auto endpoint = [](const OcrService &service) {
@@ -536,7 +548,7 @@ void DocumentProcessor::startOcrImage(const QString &path, const QImage &image,
         return !block.notText && !block.autoDetected && !block.content.isEmpty();
     });
     const bool automatic = localText && !splitOnly && selected.isEmpty() && !manuallyTyped && ((!formulaEngine && !proseEngine) || formulaRecognizer);
-    const bool typedFormulas = formulaRecognizer && std::ranges::any_of(blocks, [](const auto &block) {
+    const bool typedFormulas = (formulaRecognizer || selectedInlineService) && std::ranges::any_of(blocks, [](const auto &block) {
         return !block.notText && (block.content=="math" || block.content=="mixed");
     });
     const bool smart = splitOnly || (!tableService && !rawOutput && (automatic || automaticLayout ||
@@ -553,7 +565,7 @@ void DocumentProcessor::startOcrImage(const QString &path, const QImage &image,
     const bool mathProject = pageScan && book && hasMathContent(*book);
     const auto layoutBase = (deskewLayout || pageScan || options.refineInlineScripts) && savedPage ? *savedPage : core::OcrPage{};
     const auto rawPath = pagedSource ? pageFile(options.pageNumber) : sourcePath;
-    ocrWatcher.setFuture(QtConcurrent::run([this, path, image, options, region, token, formulaRegions, pagedSource, jobDpi, savedImageSize, savedDpi, batch, blocks, smart, automatic, localText, splitOnly, selected, rawOutput, symbolRules, unicodeFormulas, layoutService, automaticLayout, deferredCompanion, parallelFormulas, savedCoordinates, preprocessing, sourcePath, rawPath, layoutBase, deskewLayout, tableService, pageScan, mathProject, subscripts=bookSubscripts, vocabulary=batchVocabulary]() mutable {
+    ocrWatcher.setFuture(QtConcurrent::run([this, path, image, options, region, token, formulaRegions, pagedSource, jobDpi, savedImageSize, savedDpi, batch, blocks, smart, automatic, localText, splitOnly, selected, rawOutput, symbolRules, unicodeFormulas, layoutService, automaticLayout, deferredCompanions, parallelFormulas, savedCoordinates, preprocessing, sourcePath, rawPath, layoutBase, deskewLayout, tableService, pageScan, mathProject, subscripts=bookSubscripts, vocabulary=batchVocabulary]() mutable {
         const auto startedUtc=QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs);
         QElapsedTimer elapsed;elapsed.start();QImage auditInput;core::OcrPage auditPage;
         auto perform=[&]() -> OcrJobResult {
@@ -676,7 +688,7 @@ void DocumentProcessor::startOcrImage(const QString &path, const QImage &image,
         std::vector<ComparisonEngine> none;
         // Formula requests take priority over a full-page comparison using the
         // same server; a single inference slot must not starve the primary OCR.
-        ParallelOcrRun companions(splitOnly || tableService ? none : comparisonEngines,comparisonImage,options,comparisonAreas,token,deferredCompanion,false);
+        ParallelOcrRun companions(splitOnly || tableService ? none : comparisonEngines,comparisonImage,options,comparisonAreas,token,deferredCompanions,false);
         if (tableService) {
             auto reader = makeOcrServiceEngine(*tableService);
             if (!reader) { result.outcome = std::unexpected(OcrError{reader.error()}); return result; }
@@ -717,7 +729,7 @@ void DocumentProcessor::startOcrImage(const QString &path, const QImage &image,
                 selected.isEmpty(), nullptr, &result.warnings,
                 (automatic || scanInline || !localText) && engine->id()!="rapid-latex-ocr" ? engine.get() : nullptr,
                 formulaRecognizer.get(), automatic, parallelFormulas, &subscripts,
-                scanInline ? &protectedWords : nullptr);
+                scanInline ? &protectedWords : nullptr, inlineRecognizer.get());
         } else if (rawOutput && !selected.isEmpty()) {
             core::OcrPage merged;
             merged.id = QStringLiteral("page-%1").arg(options.pageNumber);
@@ -764,7 +776,7 @@ void DocumentProcessor::startOcrImage(const QString &path, const QImage &image,
             if (scopes.isEmpty()) scopes.append({"math-only",input.rect(),{},false,"math"});
             for (auto &scope : scopes) scope.content = "math";
             result.outcome = recognizeSmartBlocks(input, options, scopes, false, token, false,
-                nullptr, &result.warnings, nullptr, formulaRecognizer.get());
+                nullptr, &result.warnings, nullptr, formulaRecognizer.get(), false, false, nullptr, nullptr, inlineRecognizer.get());
             if (result.outcome) {
                 result.outcome->imageRegions = blocks;
                 for (auto &block : result.outcome->imageRegions) block.bounds.translate(-result.offset);
@@ -830,8 +842,8 @@ void DocumentProcessor::startOcrImage(const QString &path, const QImage &image,
                 if (!smart) refinePageSymbols(page,input,token,&subscripts);
                 learnReviewedPairs(subscripts,page.number,input,reviewed,token);
                 if (batch) result.scan.hash=scanHash(input);
-                auto retries = collectSpellingFormulaReadings(page, input, token, options.progress, formulaRecognizer.get(),
-                    options, &subscripts, protectedWords.translated(-result.offset), batch ? &result.scan.pairs : nullptr);
+                auto retries = collectSpellingFormulaReadings(page, input, token, options.progress, inlineRecognizer.get(),
+                    options, &subscripts, protectedWords.translated(-result.offset), batch ? &result.scan.pairs : nullptr, !selectedInlineService);
                 if (region.isEmpty() && selected.isEmpty()) result.subscripts=std::move(subscripts);
                 if (!retries) result.outcome = std::unexpected(retries.error());
                 else result.warnings += *retries;
@@ -857,8 +869,8 @@ void DocumentProcessor::startOcrImage(const QString &path, const QImage &image,
             if (result.outcome && !tableService && !splitOnly && !comparisonEngines.empty()) {
                 if (options.progress) options.progress(QStringLiteral("Waiting for companion OCR results"),0,comparisonEngines.size());
                 page.ocrReadings=companions.finish();
-                if (!deferredCompanion.isEmpty() && !token.stop_requested()) {
-                    ParallelOcrRun deferred(comparisonEngines,comparisonImage,options,comparisonAreas,token,deferredCompanion);
+                if (!deferredCompanions.isEmpty() && !token.stop_requested()) {
+                    ParallelOcrRun deferred(comparisonEngines,comparisonImage,options,comparisonAreas,token,deferredCompanions);
                     page.ocrReadings+=deferred.finish();
                 }
                 for (const auto &reading:page.ocrReadings) if (!reading.error.isEmpty())

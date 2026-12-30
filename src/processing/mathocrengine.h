@@ -6,8 +6,9 @@ namespace yagf::processing {
 
 class MathOcrEngine final : public IOcrEngine {
 public:
-    enum class Backend { Default, FastIMR };
-    explicit MathOcrEngine(Backend backend = Backend::Default) : fastImr(backend == Backend::FastIMR) {}
+    enum class Backend { Default, FastIMR, FastIMRInline };
+    explicit MathOcrEngine(Backend backend = Backend::Default)
+        : fastImr(backend != Backend::Default), inlineOnly(backend == Backend::FastIMRInline) {}
     QString id() const override { return fastImr ? QStringLiteral("fastimr") : QStringLiteral("rapid-latex-ocr"); }
     QString modelIdentifier() const override;
     EngineCapabilities capabilities() const override
@@ -24,7 +25,7 @@ public:
     std::expected<RecognitionResult, OcrError> recognizeResult(
         const QImage &image, const OcrOptions &options, std::stop_token stop) override;
 private:
-    bool fastImr;
+    bool fastImr, inlineOnly;
     QJsonObject structuredOutput;
 };
 

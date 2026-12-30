@@ -22,7 +22,7 @@ std::expected<QStringList, OcrError> collectSpellingFormulaReadings(
     core::OcrPage &page, const QImage &image, std::stop_token stop, OcrProgress progress = {},
     IOcrEngine *formulaProvider = nullptr, const OcrOptions &context = {},
     const BookSubscripts *dictionary = nullptr, const QRegion &protectedWords = {},
-    QVector<PendingInlinePair> *pending = nullptr);
+    QVector<PendingInlinePair> *pending = nullptr, bool useBundledReader = true);
 // Retry unreviewed formula crops as prose. Only dictionary-supported text is
 // offered; the formula remains intact until the alternative is accepted.
 std::expected<QStringList, OcrError> collectFormulaTextReadings(

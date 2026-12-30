@@ -81,7 +81,7 @@ OcrService fastImrService() {
     service.language = "auto";
     service.tasks = {"formula"};
     service.ready = QFileInfo(MathOcrEngine::fastImrPythonPath()).isExecutable();
-    if (!service.ready) service.error = "Install FastIMR 0.2 or set YAGF_FASTIMR_PYTHON.";
+    if (!service.ready) service.error = "Install FastIMR 0.5 or set YAGF_FASTIMR_PYTHON.";
     return service;
 }
 QVector<OcrService> optionalOcrModels() {
@@ -104,7 +104,7 @@ QString ocrProviderLabel(const QString &provider) {
     if (provider=="native") return "Native OCR model";
     if (provider=="paddleocr-vl") return "PaddleOCR-VL (vision server)";
     if (provider=="rapid-latex-ocr") return "Local formula model (Rapid LaTeX OCR)";
-    if (provider=="fastimr") return "FastIMR 0.2 (single-line equations)";
+    if (provider=="fastimr") return "FastIMR 0.5 (printed equations)";
     if (provider=="layout") return "AI page layout";
     if (provider=="granite-docling") return "Granite Docling V2";
     return provider;
@@ -264,6 +264,13 @@ std::expected<OcrDiscovery,OcrError> discoverOcrServices(const QVector<QUrl> &ta
     }
     for (auto it=failures.cbegin();it!=failures.cend();++it) if (!compatible.contains(it.key())) result.diagnostics.append(it.key()+": "+it.value());
     return result;
+}
+std::expected<std::unique_ptr<IOcrEngine>,QString> makeInlineFormulaEngine(const OcrService &service) {
+    if (!service.supportsFormulas())
+        return std::unexpected(QStringLiteral("Choose an inline model that supports formulas."));
+    if (service.provider=="fastimr")
+        return std::make_unique<MathOcrEngine>(MathOcrEngine::Backend::FastIMRInline);
+    return makeOcrServiceEngine(service);
 }
 std::expected<std::unique_ptr<IOcrEngine>,QString> makeOcrServiceEngine(const OcrService &s) {
     if (s.provider=="tesseract") return std::make_unique<TesseractEngine>();

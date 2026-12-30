@@ -58,7 +58,7 @@ approve corrections before exporting your document.
 | **Surya** | Text, mathematics, ordered layout blocks, and tables | Optional OCR service |
 | **Kraken** | Text OCR with a selected recognition model | Optional OCR service |
 | **Rapid LaTeX OCR** | Formula images to LaTeX | Optional local Python runtime |
-| **FastIMR 0.2** | Single-line printed equations to LaTeX | Optional local CPU reader |
+| **FastIMR 0.5** | Printed equations, matrices and equation systems to LaTeX | Optional local CPU reader |
 | **PP-FormulaNet_plus-L** | Dedicated formula recognition | Optional formula-only worker |
 | **PP-DocLayoutV3** | AI page-region detection | Optional layout worker |
 | **Adapted native OCR profiles** | Tesseract, Kraken, and configured PaddleOCR training/inference profiles | Native training worker |
@@ -139,24 +139,38 @@ remain available without a TeX installation. Scanning uses `sane-utils` and,
 for AirScan discovery, `sane-airscan`; DjVu uses `djvulibre-bin`; PDF/A uses
 `ocrmypdf`. Spelling checks use Enchant 2 and installed dictionaries.
 
-### FastIMR for single-line equations
+### FastIMR for printed equations
 
-Install the [FastIMR](https://github.com/andrei-b/fastimr) 0.2 wheel in the
-local math OCR environment. From the directory containing the wheel, run
+Install [FastIMR 0.5](https://github.com/andrei-b/fastimr/tree/5d9787665b925d8c56d5d070c57dc2bd4f486dde)
+in the local math OCR environment from the tested source revision.
 
 ```sh
-"$HOME/.local/share/yagf2/math-ocr/venv/bin/python" -m pip install ./fastimr-0.2.0-py3-none-any.whl
+"$HOME/.local/share/yagf2/math-ocr/venv/bin/python" -m pip install \
+  "https://github.com/andrei-b/fastimr/archive/5d9787665b925d8c56d5d070c57dc2bd4f486dde.zip"
 ```
 
 For a separate environment, set `YAGF_FASTIMR_PYTHON` to the absolute path
 of its Python executable before launching YAGF. In **Tools → Recognition settings…**
-choose **FastIMR 0.2 (single-line equations)** under **Formula recognition**
-and save. The text engine and the default formula selection on other installations
-stay unchanged.
+select **Inline formulas** and **Standalone formulas** independently, then
+save. Both lists include FastIMR, Rapid LaTeX OCR and configured services
+that support formula recognition.
 
-Use one **Math** block per printed equation. FastIMR runs locally on the CPU.
-Review the result against the image. For stacked fractions, roots or multiple
-rows, switch back to a general formula model.
+- **Original inline reader** uses the bundled script reader and local formula
+  OCR. It works without FastIMR.
+- **FastIMR 0.5 · Inline** reads short expressions such as a letter with an
+  index. It uses FastIMR's inline weights.
+- **FastIMR 0.5 · Full formulas** tries multiline, display, scientific and
+  ordinary line recognition for standalone crops. Unresolved crops with ink
+  can retry locally with Rapid LaTeX OCR if installed in the same environment.
+
+For a Jetson setup, choose a local inline model and your Jetson formula
+service for standalone equations. Selecting a remote inline service also sends
+suspected formulas in prose to that service during spelling checks.
+
+Use one **Math** block per equation, bracketed matrix or system. Review
+all results against the image. Accuracy on scanned books remains limited.
+See the [guide](docs/user-guide.md#read-printed-equations-with-fastimr)
+for opt-in correction storage.
 
 ## First document
 

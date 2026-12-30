@@ -18,11 +18,13 @@ class OcrServicesDialog final:public QDialog {
     Q_OBJECT
 public:
     OcrServicesDialog(QVector<processing::OcrService> services,processing::OcrService primary,QWidget *parent=nullptr,
-                      processing::OcrService formulas=processing::localFormulaService(),QString layoutToken={});
+                      processing::OcrService formulas=processing::localFormulaService(),QString layoutToken={},
+                      std::optional<processing::OcrService> inText={});
     ~OcrServicesDialog() override;
     QVector<processing::OcrService> services() const {return entries;}
     std::optional<processing::OcrService> primaryService() const;
     processing::OcrService formulaService() const;
+    std::optional<processing::OcrService> inlineFormulaService() const;
     QString pageLayoutUrl() const;
     QString pageLayoutToken() const {return layoutAuth;}
     double pageLayoutThreshold() const;
@@ -32,6 +34,7 @@ protected:
     void showEvent(QShowEvent *) override;
     void reject() override;
 private:
+    processing::OcrService formulaChoice(const QString &key) const;
     void discover();
     void refreshLocalLanguages();
     void selectTextModel(const QString &key, std::optional<QString> language = {});
@@ -44,7 +47,7 @@ private:
     QVector<processing::OcrService> entries;
     processing::OcrService primary;
     QString selectedPrimary;
-    QString selectedFormula;
+    QString selectedFormula, selectedInline;
     QComboBox *formulaEngine,*textEngine;
     QLineEdit *layoutEndpoint,*textLanguage;
     QDoubleSpinBox *layoutThreshold;

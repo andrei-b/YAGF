@@ -2,6 +2,7 @@
 #include "documentprocessor.h"
 #include "pdfexporter.h"
 #include "mathocrengine.h"
+#include "formulasamples.h"
 #include "smartblocks.h"
 #include "projectfile.h"
 #include "remoteocrengine.h"
@@ -129,31 +130,94 @@ private slots:
         QCOMPARE(page->recognitionEvidence.front().provenance.model, QString("UniMERNet"));
     }
 
-    void fastImrReadsSingleLineCrops()
+    void correctedFormulaSamplesStayLocal()
     {
-        if (processing::MathOcrEngine::fastImrPythonPath().isEmpty()) QSKIP("Requires FastIMR 0.2");
+        const auto folder=temporary.filePath("corrections");
+        QVERIFY(!processing::saveFormulaSample(folder,{},"x","test"));
+        QVERIFY(!processing::saveFormulaSample(folder,scans[0],"","test"));
+        auto first=processing::saveFormulaSample(folder,scans[0],"x=3","test");
+        QVERIFY(first);
+        auto second=processing::saveFormulaSample(folder,scans[0],"x=4","test");
+        QVERIFY(second);
+        QCOMPARE(*first,*second);
+        QFile input(*first);
+        QVERIFY(input.open(QIODevice::ReadOnly));
+        const auto sample=QJsonDocument::fromJson(input.readAll()).object();
+        QCOMPARE(sample["text"].toString(),"x=4");
+        QVERIFY(sample["verified"].toBool());
+        const auto png=QByteArray::fromBase64(sample["png_base64"].toString().toLatin1());
+        QCOMPARE(QImage::fromData(png).size(),scans[0].size());
+    }
+
+    void fastImrReadsInlineScripts()
+    {
+        if (processing::MathOcrEngine::fastImrPythonPath().isEmpty()) QSKIP("Requires FastIMR");
+        processing::MathOcrEngine engine(processing::MathOcrEngine::Backend::FastIMRInline);
+        QImage crop(QStringLiteral(MATH_FIXTURE_DIR "/fastimr-inline.png"));
+        QVERIFY(!crop.isNull());
+        const auto result=engine.recognizeResult(crop,{},{});
+        QVERIFY2(result,qPrintable(result ? QString() : result.error().message));
+        QCOMPARE(result->provenance.model,"FastIMR 0.5 (inline)");
+        QCOMPARE(result->formulas.size(),1);
+        QCOMPARE(result->formulas.first().latex,"x^{2}");
+        QCOMPARE(result->structuredOutput["results"].toArray().first().toObject()["mode"].toString(),"inline");
+    }
+
+    void fastImrReadsMixedCrops()
+    {
+        if (processing::MathOcrEngine::fastImrPythonPath().isEmpty()) QSKIP("Requires FastIMR 0.5");
         processing::MathOcrEngine engine(processing::MathOcrEngine::Backend::FastIMR);
-        QImage strip(scans[0].width(), scans[0].height()*6, QImage::Format_RGB32);
+        auto crops = scans;
+        QStringList expected = references;
+        for (auto &text : expected) text.remove(' ');
+        for (const auto &name : {"nested", "matrix", "aligned", "scientific"}) {
+            QImage crop(QStringLiteral(MATH_FIXTURE_DIR "/fastimr-%1.png").arg(name));
+            QVERIFY(!crop.isNull());
+            crops.append(crop);
+        }
+        expected << R"(\sqrt{\frac{x+2}{y-1}})" << R"(\begin{pmatrix}1&2\\3&4\end{pmatrix})"
+                 << R"(\begin{aligned}x&=\frac{a}{b}\\y&=\sqrt{t}\end{aligned})"
+                 << R"((\alpha\ltimesE)\wedgeX\cong\alpha\ltimes(E\wedgeX))";
+        // Keep a blank crop between valid readings and finish with a line.
+        crops.append(scans.first());
+        expected.append(expected.first());
+        int width=0, height=scans.first().height();
+        for (const auto &crop : crops) {
+            width=qMax(width,crop.width());
+            height+=crop.height();
+        }
+        QImage strip(width,height,QImage::Format_RGB32);
         strip.fill(Qt::white);
         QPainter painter(&strip);
         QList<QRect> boxes;
-        for (int i=0; i<6; ++i) {
-            boxes.append(QRect(0, i*scans[0].height(), scans[0].width(), scans[0].height()));
-            if (i<5) painter.drawImage(boxes.last().topLeft(), scans[i]);
+        int y=0;
+        for (const auto &crop : crops) {
+            boxes.append(crop.rect().translated(0,y));
+            painter.drawImage(0,y,crop);
+            y+=crop.height();
         }
         painter.end();
+        auto requested=boxes;
+        requested.insert(1,QRect(0,y,width,scans.first().height()));
         QStringList warnings;
-        const auto page=processing::recognizeFormulaBoxes(&engine,strip,{}, {},boxes,&warnings);
+        const auto page=processing::recognizeFormulaBoxes(&engine,strip,{}, {},requested,&warnings);
         QVERIFY2(page, qPrintable(page ? QString() : page.error().message));
-        QCOMPARE(page->words.size(),5);
+        QCOMPARE(page->words.size(),expected.size());
         QCOMPARE(warnings.size(),1);
         QCOMPARE(page->engineId,"fastimr");
         QCOMPARE(page->recognitionEvidence.size(),1);
-        QCOMPARE(page->recognitionEvidence.first().provenance.model,"FastIMR 0.2 (line)");
-        for (int i=0; i<5; ++i) {
+        const auto &evidence=page->recognitionEvidence.first();
+        QCOMPARE(evidence.provenance.model,"FastIMR 0.5");
+        const auto results=evidence.structuredOutput["results"].toArray();
+        QCOMPARE(results.size(),requested.size());
+        QCOMPARE(results.first().toObject()["mode"].toString(),"line");
+        QCOMPARE(results[6].toObject()["mode"].toString(),"display");
+        QCOMPARE(results[results.size()-3].toObject()["mode"].toString(),"multiline");
+        QCOMPARE(results[results.size()-2].toObject()["mode"].toString(),"scientific");
+        for (int i=0; i<expected.size(); ++i) {
             const auto &word=page->words[i];
             QCOMPARE(word.bounds,boxes[i]);
-            QCOMPARE(word.text,QString(references[i]).remove(' '));
+            QCOMPARE(QString(word.text).remove(' '),expected[i]);
             QCOMPARE(word.readingEngine,"fastimr");
             QVERIFY(word.geometryInferred && word.confidence>=80 && word.confidence<=100);
         }

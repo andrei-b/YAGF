@@ -280,7 +280,7 @@ std::optional<core::OcrPage> markInlineFormula(QWidget *parent, const core::OcrP
         options = processing::croppedOcrOptions(options, crop);
         watcher.setFuture(QtConcurrent::run([service, path, settings, options, input=image.copy(crop),
                                               token=stop.get_token()]() mutable -> Reading {
-            auto engine = processing::makeOcrServiceEngine(service);
+            auto engine = processing::makeInlineFormulaEngine(service);
             if (!engine) return std::unexpected(processing::OcrError{engine.error()});
             options.history = std::make_shared<processing::RecognitionRecorder>(
                 processing::recognitionSourceHash(path, token), settings);

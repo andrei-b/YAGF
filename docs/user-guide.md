@@ -50,9 +50,26 @@ Projects also retain native recognition evidence: Markdown, structured model out
 
 Recognition runs through `IOcrEngine` in `processing/`. Tesseract is the default provider. Choose **Tools → Recognition → OCR engine…** to use an optional remote service and enter its URL and bearer token if configured. The token stays in memory for this session; each provider's URL is saved in desktop settings. PaddleOCR and RapidOCR return line boxes, docTR and Kraken return word boxes, and Surya returns ordered layout blocks with region types. See [service/README.md](../service/README.md) for setup and the HTTP protocol. `DocumentProcessor` runs engine work asynchronously and handles PDF rendering, batching, and cancellation. The `core` document model has no Python or inference framework dependency.
 
-### Read a single-line equation with FastIMR
+### Read printed equations with FastIMR
 
-With [FastIMR 0.2 installed](../README.md#fastimr-for-single-line-equations), open **Tools → Recognition settings…**, choose **FastIMR 0.2 (single-line equations)** under **Formula recognition** and click **Save**. Draw a **Math** block around one printed equation, leaving out surrounding prose and equation numbers. Select the block and click **Recognize**. Check similar letters and digits against the scan, even when the score is high. For fractions with a horizontal bar, roots, matrices or multiple lines, choose a general formula model in the same list.
+Under **Tools → Recognition settings… → Formula recognition**, choose two readers and click **Save**. Both settings persist independently of text recognition.
+
+| Setting | Where it applies | Choices |
+| --- | --- | --- |
+| **Inline formulas** | Expressions in mixed text, suspected formulas found during spelling checks and **Mark as inline formula** | Original inline reader, FastIMR 0.5 · Inline, Rapid LaTeX OCR or a configured formula service |
+| **Standalone formulas** | Display equations and separate Math blocks | FastIMR 0.5 · Full formulas, Rapid LaTeX OCR or a configured formula service |
+
+To use the original setup, choose **Original inline reader** and the standalone reader you used before. For [local FastIMR recognition](../README.md#fastimr-for-printed-equations), choose FastIMR in both lists. To send only standalone formula requests to a Jetson, choose a local inline reader and the Jetson service for standalone formulas. Other remote features such as text OCR have their own settings. A remote inline reader receives crops of suspected formulas, which can include ordinary words.
+
+Draw a **Math** block around a printed equation, a bracketed matrix or a system of equations. Leave out surrounding prose and equation numbers. For a system, keep one equals sign per row and leave clear space between rows. Select the block and click **Recognize**.
+
+Full formulas tries multiple FastIMR readers and can retry unresolved crops with Rapid LaTeX OCR locally. Check the result against the scan, especially small fraction bars, similar letters, scripts and matrix entries. A high score can still accompany an incorrect result.
+
+#### Keep corrections for local training
+
+**Save corrected formula crops locally** is off by default. When enabled, editing a single formula and choosing **Apply correction** saves its crop and edited text under `$XDG_DATA_HOME/yagf2/formula-training` (normally `~/.local/share/yagf2/formula-training`). Review the LaTeX against the scan before applying. This also works for corrections to a selected Jetson service's readings. Remote recognition sends the input to that configured service. Saving the sample adds no upload.
+
+Another correction to the same image replaces the earlier sample. Undo and disabling collection leave existing files intact. Delete the corresponding JSON files to remove them. Training is a separate offline step described in the FastIMR training guide. Only supported labels can be imported.
 
 ### Detect or choose an OCR language
 

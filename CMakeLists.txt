@@ -92,6 +92,7 @@ target_include_directories(yagf_symbols PUBLIC src/processing)
 
 # Providers and recognition analysis can be used without the async document controller.
 add_library(yagf_ocr STATIC
+    src/processing/formulasamples.cpp src/processing/formulasamples.h
     src/processing/recognitionrecorder.cpp src/processing/recognitionrecorder.h
     src/processing/modelprofile.cpp src/processing/modelprofile.h
     src/processing/recognitionadapter.cpp src/processing/recognitionadapter.h

@@ -35,5 +35,6 @@ QVector<QUrl> ocrDiscoveryTargets(const QString &hosts,const QVector<OcrService>
 struct OcrDiscovery {QVector<OcrService> services; QStringList diagnostics;};
 std::expected<OcrDiscovery,OcrError> discoverOcrServices(const QVector<QUrl> &targets,
     const QVector<OcrService> &known,std::stop_token stop);
+std::expected<std::unique_ptr<IOcrEngine>,QString> makeInlineFormulaEngine(const OcrService &service);
 std::expected<std::unique_ptr<IOcrEngine>,QString> makeOcrServiceEngine(const OcrService &service);
 }

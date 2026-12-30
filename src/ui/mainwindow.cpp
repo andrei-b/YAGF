@@ -46,6 +46,7 @@
 #include "pagesource.h"
 #include "symbolrulesdialog.h"
 #include "formulatext.h"
+#include "formulasamples.h"
 #include "blockfont.h"
 
 #include <QCloseEvent>
@@ -2064,12 +2065,16 @@ MainWindow::MainWindow()
             languagePickerAction->setEnabled(local);
         }
     }
-    const auto savedFormula=QJsonDocument::fromJson(QSettings("YAGF","YAGF Revival").value("ocr/formulaService").toByteArray()).object();
-    const auto formulas=processing::readOcrServices(QJsonArray{savedFormula});
-    if (!formulas.isEmpty()) {
-        const auto configured=processor.setFormulaOcrService(formulas.first());
-        if (!configured) qWarning("Could not restore formula OCR engine: %s",qPrintable(configured.error()));
-    }
+    const auto savedReader = [](const QString &key) -> std::optional<processing::OcrService> {
+        const auto data=QSettings("YAGF","YAGF Revival").value(key).toByteArray();
+        const auto services=processing::readOcrServices(QJsonArray{QJsonDocument::fromJson(data).object()});
+        if (services.isEmpty() || !services.first().supportsFormulas()) return {};
+        return services.first();
+    };
+    const auto configured=processor.setFormulaReaders(
+        savedReader("ocr/formulaService").value_or(processing::localFormulaService()),
+        savedReader("ocr/inlineFormulaService"));
+    if (!configured) qWarning("Could not restore formula OCR engines: %s",qPrintable(configured.error()));
     updatePageLayoutService();
     updateComparisonEngines();
     // Editors consume PageUp/PageDown as scrolling keys before ordinary shortcuts.
@@ -3394,10 +3399,11 @@ void MainWindow::configureOcrServices()
 {
     if (processor.isBusy() || exportBusy || projectLoading) return;
     auto current=processor.primaryOcrService(); current.language=languageEdit->text();
-    OcrServicesDialog dialog(ocrServices,current,this,processor.formulaOcrService(),layoutSessionToken);
+    OcrServicesDialog dialog(ocrServices,current,this,processor.formulaOcrService(),layoutSessionToken,processor.inlineFormulaService());
     if (dialog.exec()!=QDialog::Accepted) return;
     const auto formulas=dialog.formulaService();
-    const auto configured=processor.setFormulaOcrService(formulas);
+    const auto inText=dialog.inlineFormulaService();
+    const auto configured=processor.setFormulaReaders(formulas,inText);
     if (!configured) {showError(configured.error()); return;}
     if (const auto selected=dialog.primaryService()) {
         auto engine=processing::makeOcrServiceEngine(*selected);
@@ -3430,7 +3436,14 @@ void MainWindow::configureOcrServices()
     ocrServices=dialog.services();
     QSettings("YAGF","YAGF Revival").setValue("ocr/serviceLibrary",QJsonDocument(processing::ocrServicesJson(ocrServices)).toJson(QJsonDocument::Compact));
     QSettings("YAGF","YAGF Revival").setValue("ocr/formulaService",QJsonDocument(processing::ocrServicesJson({formulas}).first().toObject()).toJson(QJsonDocument::Compact));
-    updateComparisonEngines(); updatePageControls(); status->setText(tr("Text and formula engines updated. Formula engine: %1.").arg(formulas.label));
+    QSettings settings("YAGF","YAGF Revival");
+    if (inText) settings.setValue("ocr/inlineFormulaService",QJsonDocument(
+        processing::ocrServicesJson({*inText}).first().toObject()).toJson(QJsonDocument::Compact));
+    else settings.remove("ocr/inlineFormulaService");
+    updateComparisonEngines();
+    updatePageControls();
+    status->setText(tr("Inline formulas use %1. Standalone formulas use %2.")
+        .arg(inText ? inText->label : tr("the original inline reader"),formulas.label));
 }
 
 void MainWindow::reviewOcrReadings()
@@ -4751,7 +4764,8 @@ void MainWindow::markSelectedInlineFormula(QRect crop)
     }
     if (crop.isEmpty()) crop = page->words[index].bounds;
     auto edited = markInlineFormula(this, *page, index, start, length, displayedPageImage(), crop,
-                                    processor.formulaOcrService(), originalPath, document.unicodeFormulas, aiReviewToken);
+                                    processor.inlineFormulaService().value_or(processing::localFormulaService()),
+                                    originalPath, document.unicodeFormulas, aiReviewToken);
     if (!edited) return;
     undoStack.push(new ReplacePageCommand(document, currentPage, std::move(*edited), tr("Mark as inline formula")));
     updateSelection({index});
@@ -4961,6 +4975,26 @@ bool MainWindow::applyCorrection()
         }
         for (qsizetype j = 0; j < tokens.size(); ++j) selectedIds.append(updated.words[section.firstWord + j].id);
     }
+    QString sampleError;
+    if (editorSections.size()==1 && replacementCount==1 &&
+        QSettings("YAGF","YAGF Revival").value("ocr/collectFormulaSamples",false).toBool()) {
+        const auto &section=editorSections.first();
+        const auto &word=page->words[section.firstWord];
+        if (section.firstWord==section.lastWord && plain.trimmed()!=word.text.trimmed() &&
+            (core::isFormulaWord(*page,word) ||
+             (word.layoutBlock && word.text.startsWith("\\(") && word.text.endsWith("\\)")))) {
+            const auto pixels=displayedPageImage();
+            const auto root=QStandardPaths::writableLocation(QStandardPaths::GenericDataLocation);
+            if (root.isEmpty() || pixels.size()!=QSize(page->width,page->height) ||
+                word.bounds.isEmpty() || !pixels.rect().contains(word.bounds)) {
+                sampleError=tr("Formula crop does not match the page.");
+            } else {
+                const auto saved=processing::saveFormulaSample(root+"/yagf2/formula-training",
+                    pixels.copy(word.bounds),plain,word.readingEngine);
+                if (!saved) sampleError=saved.error();
+            }
+        }
+    }
     editorPending = false;
     core::setFormulaOutput(updated,document.unicodeFormulas);
     if (selectedWords.size() == 1 && replacementCount > 1)
@@ -4969,7 +5003,8 @@ bool MainWindow::applyCorrection()
         undoStack.push(new MergeWordsCommand(document, currentPage, std::move(updated)));
     else undoStack.push(new ReplaceTextCommand(document, currentPage, std::move(updated)));
     updateSelection(indicesForIds(selectedIds));
-    statusBar()->showMessage(tr("Correction applied. Use Edit → Undo to reverse it."));
+    statusBar()->showMessage(sampleError.isEmpty() ? tr("Correction applied. Use Edit → Undo to reverse it.")
+        : tr("Correction applied. Could not save training sample. %1").arg(sampleError));
     return true;
 }
 

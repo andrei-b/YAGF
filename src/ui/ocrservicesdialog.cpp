@@ -14,6 +14,9 @@
 #include <QInputDialog>
 #include <QLabel>
 #include <QLineEdit>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QPushButton>
 #include <QRegularExpression>
 #include <QSettings>
@@ -51,7 +54,7 @@ QString modelChoice(const OcrService &s) {
     return label;
 }
 QString capabilityDetails(const OcrService &s) {
-    if (s.provider=="fastimr") return OcrServicesDialog::tr("Single-line equations · CPU · LaTeX · Batched crops");
+    if (s.provider=="fastimr") return OcrServicesDialog::tr("Printed equations and matrices · CPU · LaTeX · Batched crops");
     const auto p=s.modelProfile();
     QStringList details{OcrServicesDialog::tr("Tasks: %1").arg(p.tasks.join(", "))};
     if(!s.profile)details.append(OcrServicesDialog::tr("Legacy service: other capabilities unknown"));
@@ -75,7 +78,8 @@ QString modelDetails(const OcrService &s) {
 class RecognitionModelPanel final : public QFrame {
     QLabel *state, *location, *details, *hint;
 public:
-    QComboBox *selector;
+    QComboBox *selector, *inlineEngine = nullptr;
+    QCheckBox *collect = nullptr;
     QLineEdit *language = nullptr;
     QPushButton *addLanguage = nullptr;
 
@@ -97,12 +101,22 @@ public:
         panel->addLayout(heading);
         panel->addSpacing(6);
 
+        if (formula) {
+            inlineEngine = new QComboBox(this);
+            inlineEngine->setObjectName("inlineFormulaOcrEngine");
+            inlineEngine->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+            inlineEngine->setMinimumContentsLength(12);
+            auto *label = new QLabel(tr("Inline formulas"), this);
+            label->setBuddy(inlineEngine);
+            panel->addWidget(label);
+            panel->addWidget(inlineEngine);
+        }
         selector = new QComboBox(this);
         selector->setObjectName(prefix+"Engine");
         selector->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
         selector->setMinimumContentsLength(12);
         selector->setSizePolicy(QSizePolicy::Expanding,QSizePolicy::Fixed);
-        auto *modelLabel = new QLabel(tr("Model"),this);
+        auto *modelLabel = new QLabel(formula ? tr("Standalone formulas") : tr("Model"),this);
         modelLabel->setBuddy(selector);
         panel->addWidget(modelLabel);
         panel->addWidget(selector);
@@ -121,10 +135,11 @@ public:
         panel->addSpacing(10);
 
         if (formula) {
-            panel->addWidget(new QLabel(tr("Model output"),this));
-            auto *output = new QLabel(tr("LaTeX"),this);
-            output->setObjectName("formulaOutput");
-            panel->addWidget(output,0,Qt::AlignLeft);
+            collect = new QCheckBox(tr("Save corrected formula crops locally"),this);
+            collect->setObjectName("collectFormulaSamples");
+            collect->setChecked(QSettings("YAGF","YAGF Revival").value("ocr/collectFormulaSamples",false).toBool());
+            collect->setToolTip(tr("Apply correction saves a crop and its edited text in the local formula training folder. Samples remain there after Undo. No upload or automatic training."));
+            panel->addWidget(collect);
         } else {
             language = new QLineEdit(this);
             language->setObjectName("textOcrLanguage");
@@ -165,16 +180,21 @@ public:
         });
     }
 
-    void setService(const OcrService &s) {
+    void setService(const OcrService &s, const std::optional<OcrService> &inText = {}) {
         if (addLanguage) {
             addLanguage->setVisible(s.provider == "tesseract");
             hint->setText(s.provider == "tesseract" ? tr("Auto detects one language per page. For mixed text, choose multiple languages such as eng+deu.")
                           : s.provider == "paddleocr" ? tr("Enter a language supported by this PaddleOCR service.")
                                                      : tr("This model reports its languages. Additional languages depend on the service."));
         } else {
-            hint->setText(s.provider == "fastimr"
-                ? tr("Select one printed equation per Math block. Fractions, roots and multiline equations need another model.")
-                : tr("Reads equations in mixed blocks and in Math only mode. Raw OCR bypasses this model."));
+            QString message = !inText ? tr("Inline math uses the bundled reader and local formula OCR.")
+                : inText->provider=="fastimr" ? tr("FastIMR inline reads short expressions and scripts locally.")
+                : localOcrProvider(inText->provider) ? tr("Inline formulas run locally.")
+                : tr("Inline formulas and suspected math in text go to %1.").arg(inText->url.authority());
+            if (s.provider=="fastimr") message += " " + tr("Standalone equations can retry locally with Rapid LaTeX OCR.");
+            hint->setText(message);
+            inlineEngine->setToolTip(inlineEngine->currentText()+'\n'+message);
+            selector->setAccessibleDescription(tr("Standalone equation reader"));
         }
         const QString availability = s.ready ? "ready" : s.error.isEmpty() ? "unknown" : "offline";
         if (state->property("availability").toString() != availability) {
@@ -188,10 +208,13 @@ public:
         location->setToolTip(s.url.toString());
         const auto description = modelDetails(s);
         selector->setToolTip(modelChoice(s)+'\n'+description);
-        details->setText(description);
+        details->setText(inText ? tr("Inline formulas — %1\nStandalone formulas — %2")
+            .arg(inText->provider=="fastimr" ? tr("Short expressions and scripts on this computer") : modelDetails(*inText),
+                 description) : description);
     }
 };
-OcrServicesDialog::OcrServicesDialog(QVector<OcrService> services,OcrService active,QWidget *parent,OcrService formulas,QString layoutToken)
+OcrServicesDialog::OcrServicesDialog(QVector<OcrService> services,OcrService active,QWidget *parent,OcrService formulas,QString layoutToken,
+                                     std::optional<OcrService> inText)
     :QDialog(parent),entries(std::move(services)),primary(std::move(active)) {
     setObjectName("ocrServicesDialog"); setWindowTitle(tr("Recognition settings"));
     resize(QSize(960,600).boundedTo(screen()->availableGeometry().size()-QSize(32,64)));
@@ -329,11 +352,19 @@ OcrServicesDialog::OcrServicesDialog(QVector<OcrService> services,OcrService act
     automaticLayout->setToolTip(tr("Refresh automatic blocks with the selected layout service before OCR. Keep manual blocks. Selected-block recognition uses the selected blocks directly."));
     layoutForm->addRow(automaticLayout); pageLayout->addStretch();
     selectedFormula=formulas.key();
+    selectedInline=inText ? inText->key() : QStringLiteral("original");
+    if (inText && !localOcrProvider(inText->provider) && std::ranges::none_of(entries,[&](const auto &s){return s.key()==selectedInline;}))
+        entries.append(*inText);
+    connect(formulaPanel->inlineEngine,&QComboBox::currentIndexChanged,this,[this](int index) {
+        if (filling || index<0) return;
+        selectedInline=formulaPanel->inlineEngine->currentData().toString();
+        refresh();
+    });
     if (!localOcrProvider(formulas.provider) && std::ranges::none_of(entries,[&](const auto &s){return s.key()==formulas.key();})) entries.append(formulas);
     connect(formulaEngine,&QComboBox::currentIndexChanged,this,[this](int index) {if (!filling && index>=0) {selectedFormula=formulaEngine->itemData(index).toString(); refresh();}});
     auto *tools=new QHBoxLayout; add=new QPushButton(tr("Add service…"),this); remove=new QPushButton(tr("Remove"),this); usePrimary=new QPushButton(tr("Use for text"),this); usePrimary->setObjectName("usePrimaryOcrService");
     add->setObjectName("addOcrService");
-    useFormula=new QPushButton(tr("Use for formulas"),this); useFormula->setObjectName("useFormulaOcrService");
+    useFormula=new QPushButton(tr("Use for standalone formulas"),this); useFormula->setObjectName("useFormulaOcrService");
     connect(useFormula,&QPushButton::clicked,this,[this] {const int row=table->currentRow(); if (row>=0 && entries[row].supportsFormulas()) {selectedFormula=entries[row].key(); populate(row);}});
     useLayout=new QPushButton(tr("Use for layout"),this); useLayout->setObjectName("useLayoutService");
     // The page-area dialog currently speaks yagf-layout/1. A layout task on an
@@ -374,8 +405,13 @@ OcrServicesDialog::OcrServicesDialog(QVector<OcrService> services,OcrService act
         if (selectedPrimary==previous || (selectedPrimary.isEmpty() && primary.key()==previous)) selectedPrimary=s.key();
         if (selectedFormula==previous) selectedFormula=s.key();
         populateTextModels();
-        const auto chosen=formulaEngine->findData(previous);
-        if (chosen>=0) {formulaEngine->setItemData(chosen,s.key()); formulaEngine->setItemText(chosen,modelChoice(s));}
+        if (selectedInline==previous) selectedInline=s.key();
+        for (auto *choice : {formulaEngine,formulaPanel->inlineEngine}) {
+            const auto chosen=choice->findData(previous);
+            if (chosen<0) continue;
+            choice->setItemData(chosen,s.key());
+            choice->setItemText(chosen,modelChoice(s));
+        }
         refresh();
     });
     connect(table,&QTableWidget::currentCellChanged,this,[this] {const int row=table->currentRow(); const QSignalBlocker block(token); token->setText(row>=0 && row<entries.size() ? entries[row].token : QString()); refresh();});
@@ -433,17 +469,27 @@ void OcrServicesDialog::populate(int selected) {
         table->setRowHeight(row,std::max(32,table->fontMetrics().height()+14));
     }
     populateTextModels();
-    formulaEngine->clear();
-    const auto addFormula = [this](const OcrService &service) {
-        formulaEngine->addItem(modelChoice(service), service.key());
-        formulaEngine->setItemData(formulaEngine->count()-1, modelDetails(service), Qt::ToolTipRole);
-    };
-    addFormula(localFormulaService());
-    addFormula(fastImrService());
-    for (const auto &s : entries)
-        if (s.supportsFormulas() && !localOcrProvider(s.provider)) addFormula(s);
-    formulaEngine->setCurrentIndex(std::max(0,formulaEngine->findData(selectedFormula)));
-    selectedFormula=formulaEngine->currentData().toString();
+    for (auto *choice : {formulaEngine,formulaPanel->inlineEngine}) {
+        choice->clear();
+        const bool inText = choice==formulaPanel->inlineEngine;
+        if (inText) choice->addItem(tr("Original inline reader"),"original");
+        const auto addFormula = [&](const OcrService &service) {
+            const auto name = service.provider=="fastimr"
+                ? (inText ? tr("FastIMR 0.5 · Inline") : tr("FastIMR 0.5 · Full formulas"))
+                : modelChoice(service);
+            choice->addItem(service.provider=="fastimr" && !service.ready
+                ? name+tr(" — unavailable") : name,service.key());
+            choice->setItemData(choice->count()-1,service.provider=="fastimr" && inText
+                ? tr("Short expressions, subscripts and superscripts on this computer") : modelDetails(service),Qt::ToolTipRole);
+        };
+        addFormula(localFormulaService());
+        addFormula(fastImrService());
+        for (const auto &s : entries)
+            if (s.supportsFormulas() && !localOcrProvider(s.provider)) addFormula(s);
+        auto &key=inText ? selectedInline : selectedFormula;
+        choice->setCurrentIndex(std::max(0,choice->findData(key)));
+        key=choice->currentData().toString();
+    }
     table->setCurrentCell(entries.isEmpty() ? -1 : std::clamp(selected,0,int(entries.size())-1),1); filling=false; refresh();
 }
 void OcrServicesDialog::populateTextModels()
@@ -503,7 +549,7 @@ void OcrServicesDialog::refresh() {
     const int enabled=std::ranges::count_if(entries,[&](const auto &s){return s.enabled && s.supportsText() && s.key()!=key;});
     const auto text=std::ranges::find_if(entries,[&](const auto &s){return s.key()==key;});
     const auto &textService=text==entries.end() ? primary : *text;
-    textPanel->setService(textService); formulaPanel->setService(formulaService());
+    textPanel->setService(textService); formulaPanel->setService(formulaService(),inlineFormulaService());
     {const QSignalBlocker block(textLanguage); textLanguage->setText(textService.language);}
     textLanguage->setReadOnly(textService.provider!="tesseract" && textService.provider!="paddleocr");
     textLanguage->setToolTip(textLanguage->isReadOnly() ? tr("Language reported by this model.") : tr("Language used by the selected text model."));
@@ -512,7 +558,7 @@ void OcrServicesDialog::refresh() {
     comparisonWarning->setVisible(enabled>3);
     status->setVisible(enabled<=3);
     table->setEnabled(!busy); hosts->setEnabled(!busy); scan->setEnabled(!busy); stopButton->setVisible(busy); add->setEnabled(!busy && entries.size()<64);
-    remove->setEnabled(!busy && selected && !localOcrProvider(entries[row].provider)); usePrimary->setEnabled(!busy && selected && entries[row].supportsText()); useFormula->setEnabled(!busy && selected && entries[row].supportsFormulas()); formulaEngine->setEnabled(!busy); textEngine->setEnabled(!busy); textLanguage->setEnabled(!busy); layoutEndpoint->setEnabled(!busy); layoutThreshold->setEnabled(!busy); automaticLayout->setEnabled(!busy); useLayout->setEnabled(!busy && selected && hasPageAreaService(entries[row])); token->setEnabled(!busy && selected && !localOcrProvider(entries[row].provider)); saveButton->setEnabled(!busy && enabled<=3);
+    remove->setEnabled(!busy && selected && !localOcrProvider(entries[row].provider)); usePrimary->setEnabled(!busy && selected && entries[row].supportsText()); useFormula->setEnabled(!busy && selected && entries[row].supportsFormulas()); formulaPanel->inlineEngine->setEnabled(!busy); formulaEngine->setEnabled(!busy); textEngine->setEnabled(!busy); textLanguage->setEnabled(!busy); layoutEndpoint->setEnabled(!busy); layoutThreshold->setEnabled(!busy); automaticLayout->setEnabled(!busy); useLayout->setEnabled(!busy && selected && hasPageAreaService(entries[row])); token->setEnabled(!busy && selected && !localOcrProvider(entries[row].provider)); saveButton->setEnabled(!busy && enabled<=3);
 }
 void OcrServicesDialog::discover() {
     if (busy) return; busy=true; stop=std::stop_source{}; const auto cancellation=stop.get_token();
@@ -533,8 +579,15 @@ std::optional<OcrService> OcrServicesDialog::primaryService() const {
     return found==entries.end() ? std::optional<OcrService>{} : *found;
 }
 OcrService OcrServicesDialog::formulaService() const {
-    if (selectedFormula=="local-fastimr") return fastImrService();
-    const auto found=std::ranges::find_if(entries,[&](const auto &s){return s.key()==selectedFormula && s.supportsFormulas();});
+    return formulaChoice(selectedFormula);
+}
+std::optional<OcrService> OcrServicesDialog::inlineFormulaService() const {
+    if (selectedInline=="original") return {};
+    return formulaChoice(selectedInline);
+}
+OcrService OcrServicesDialog::formulaChoice(const QString &key) const {
+    if (key=="local-fastimr") return fastImrService();
+    const auto found=std::ranges::find_if(entries,[&](const auto &s){return s.key()==key && s.supportsFormulas();});
     return found==entries.end() ? localFormulaService() : *found;
 }
 bool OcrServicesDialog::automaticPageLayout() const {return automaticLayout->isChecked();}
@@ -552,6 +605,7 @@ void OcrServicesDialog::save() {
     QSettings settings("YAGF","YAGF Revival");
     settings.setValue("ocr/discoveryHosts",hosts->text().trimmed());
     settings.setValue("ocr/hiddenTesseractLanguages", hiddenLanguages);
+    settings.setValue("ocr/collectFormulaSamples", formulaPanel->collect->isChecked());
     accept();
 }
 void OcrServicesDialog::addService() {

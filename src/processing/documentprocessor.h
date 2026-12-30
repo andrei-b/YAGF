@@ -42,6 +42,8 @@ public:
     OcrService primaryOcrService() const;
     void setComparisonEngines(std::vector<ComparisonEngine> engines);
     std::expected<void, QString> setFormulaOcrService(OcrService service);
+    std::expected<void, QString> setFormulaReaders(OcrService standalone, std::optional<OcrService> inText);
+    std::optional<OcrService> inlineFormulaService() const { return selectedInlineService; }
     OcrService formulaOcrService() const;
     std::expected<void, QString> setPageLayoutService(PageLayoutOptions options,bool enabled);
     void setEngine(std::unique_ptr<IOcrEngine> replacement);
@@ -127,6 +129,8 @@ private:
     std::unique_ptr<IOcrEngine> formulaEngine, proseEngine;
     std::unique_ptr<IOcrEngine> formulaRecognizer;
     OcrService selectedFormulaService;
+    std::unique_ptr<IOcrEngine> inlineRecognizer;
+    std::optional<OcrService> selectedInlineService;
     std::optional<PageLayoutOptions> pageLayoutService;
     std::vector<ComparisonEngine> comparisonEngines;
     QTemporaryDir temporaryDir;

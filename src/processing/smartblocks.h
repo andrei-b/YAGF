@@ -19,6 +19,7 @@ std::expected<core::OcrPage, OcrError> recognizeSmartBlocks(
     bool splitOnly, std::stop_token stop, bool includeUnmarked = true,
     const core::OcrPage *initialReading = nullptr, QStringList *warnings = nullptr, IOcrEngine *textProvider = nullptr,
     IOcrEngine *formulaProvider = nullptr, bool readBaseline = false, bool parallelFormulas = false,
-    BookSubscripts *book = nullptr, const QRegion *scanExclusions = nullptr);
+    BookSubscripts *book = nullptr, const QRegion *scanExclusions = nullptr,
+    IOcrEngine *inlineProvider = nullptr);
 
 }
