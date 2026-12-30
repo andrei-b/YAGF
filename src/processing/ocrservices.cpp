@@ -77,11 +77,12 @@ OcrService localFormulaService() {
 OcrService fastImrService() {
     OcrService service;
     service.provider = "fastimr";
-    service.label = ocrProviderLabel(service.provider);
+    service.model = MathOcrEngine::fastImrName();
+    service.label = service.model + " (printed equations)";
     service.language = "auto";
     service.tasks = {"formula"};
     service.ready = QFileInfo(MathOcrEngine::fastImrPythonPath()).isExecutable();
-    if (!service.ready) service.error = "Install FastIMR 0.5 or set YAGF_FASTIMR_PYTHON.";
+    if (!service.ready) service.error = "Install FastIMR 0.5.1 or set YAGF_FASTIMR_PYTHON.";
     return service;
 }
 QVector<OcrService> optionalOcrModels() {
@@ -104,7 +105,7 @@ QString ocrProviderLabel(const QString &provider) {
     if (provider=="native") return "Native OCR model";
     if (provider=="paddleocr-vl") return "PaddleOCR-VL (vision server)";
     if (provider=="rapid-latex-ocr") return "Local formula model (Rapid LaTeX OCR)";
-    if (provider=="fastimr") return "FastIMR 0.5 (printed equations)";
+    if (provider=="fastimr") return MathOcrEngine::fastImrName() + " (printed equations)";
     if (provider=="layout") return "AI page layout";
     if (provider=="granite-docling") return "Granite Docling V2";
     return provider;

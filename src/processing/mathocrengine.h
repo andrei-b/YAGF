@@ -15,6 +15,7 @@ public:
     { return {.supportsRegions = true, .supportsConfidence = fastImr, .supportsLayout = !fastImr, .supportsFormulas = true}; }
     static QString pythonPath();
     static QString fastImrPythonPath();
+    static QString fastImrName();
     static bool useUniMERNet();
     QJsonObject lastStructuredOutput() const override { return structuredOutput; }
     // With warnings, individual failed crops are omitted so the caller can

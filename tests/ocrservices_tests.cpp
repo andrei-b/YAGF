@@ -557,6 +557,9 @@ private slots:
         const auto local=processing::fastImrService();
         auto *inText=dialog.findChild<QComboBox *>("inlineFormulaOcrEngine");
         QVERIFY(inText && inText->count()==3);
+        QCOMPARE(local.model,processing::MathOcrEngine::fastImrName());
+        QVERIFY(inText->itemText(inText->findData(local.key())).startsWith(local.model+" · Inline"));
+        QVERIFY(selector->itemText(selector->findData(local.key())).startsWith(local.model+" · Full formulas"));
         QVERIFY(!dialog.inlineFormulaService());
         QCOMPARE(text->findData(local.key()),-1);
         inText->setCurrentIndex(inText->findData(local.key()));
@@ -571,8 +574,13 @@ private slots:
         QVERIFY(chosen.supportsFormulas() && !chosen.supportsText());
         QVERIFY(processing::localOcrProvider(chosen.provider));
         QVERIFY(processing::ocrDiscoveryTargets({}, {chosen}).isEmpty());
-        const auto saved=processing::readOcrServices(processing::ocrServicesJson({chosen}));
+        auto legacy=chosen;
+        legacy.label="FastIMR 0.5 (printed equations)";
+        legacy.model.clear();
+        const auto saved=processing::readOcrServices(processing::ocrServicesJson({legacy}));
         QCOMPARE(saved.size(),1);
+        QCOMPARE(saved.first().label,local.label);
+        QCOMPARE(saved.first().model,local.model);
         ui::OcrServicesDialog reopened({},primary,nullptr,saved.first());
         QCOMPARE(reopened.formulaService().key(),local.key());
         selector->setCurrentIndex(0);

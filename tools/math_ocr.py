@@ -233,8 +233,8 @@ def crop_features(crop, glyph_height):
                      float(pixels[~fore].mean()) / 255 - 1 if (~fore).any() else 0], dtype=np.float32)
 
 
-def resize_crop(crop, glyph_height, enhance=False):
-    scale = min((80 if enhance else 48) / crop.height, 672 / crop.width)
+def resize_crop(crop, glyph_height, enhance=False, *, height=48):
+    scale = min((80 if enhance else height) / crop.height, 672 / crop.width)
     if glyph_height * scale < 3:
         raise ValueError("Too many lines in the math crop. Turn off Math only for pages containing prose, "
                          "or select a smaller equation region.")
@@ -242,6 +242,58 @@ def resize_crop(crop, glyph_height, enhance=False):
     if enhance:
         crop = ImageOps.autocontrast(crop, cutoff=1)
     return ImageOps.expand(crop.resize(size, Image.Resampling.LANCZOS), border=8, fill=255)
+
+
+def trim_line_edges(crop, glyph_height):
+    """Discard a clipped stroke from an adjacent line across a clear gutter."""
+    if crop.width < 4*crop.height or glyph_height < 12:
+        return crop
+    ink = np.asarray(crop) < 175
+    gap = max(4, round(glyph_height*.2))
+    # Keep dots, primes and bars. Only a short, single-pixel row qualifies.
+    def clipped(rows):
+        return 0 < rows[0].sum() <= glyph_height*.35 and not rows[1:gap+1].any()
+
+    top, bottom = int(clipped(ink)), int(clipped(ink[::-1]))
+    if not top and not bottom:
+        return crop
+    rows = np.flatnonzero(ink.any(axis=1))
+    if len(rows) <= top + bottom:
+        return crop
+    return crop.crop((0, int(rows[top]), crop.width, int(rows[-1-bottom])+1))
+
+
+def check_terminal_mark(text, crop):
+    # The decoder can insert a spaced period after a closing delimiter
+    # even when the last ink is the tall closing delimiter itself.
+    suffix = re.search(r"(?<=[)\]])(?:\\[,;: ]\s*)+[.,]$", text)
+    if not suffix:
+        return text
+    ink = (np.asarray(crop) < 175).astype(np.uint8)
+    contours, _ = cv2.findContours(ink, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    last = max(map(cv2.boundingRect, contours), key=lambda b: b[0]+b[2])
+    return text[:suffix.start()] if last[3] >= .65*crop.height and last[2] <= .4*crop.height else text
+
+
+def read_single_formula(model, crop):
+    tight, height = clean_crop(crop)
+    tight = trim_line_edges(tight, height)
+    prepared = resize_crop(tight, height)
+    text, _ = model(np.asarray(prepared.convert("RGB")))
+    text = check_terminal_mark(text, tight)
+    # A text-mode dotless i or j in a math index can be a misread script.
+    # Only accept a retry when it confirms the rest of the expression.
+    expected = re.sub(r"([_^]\{)\\([ij])\}", r"\1\2}", text)
+    if expected != text:
+        alternative = resize_crop(tight, height, height=44)
+        if alternative.size != prepared.size:
+            try:
+                retry, _ = model(np.asarray(alternative.convert("RGB")))
+            except (TimeoutError, ValueError, ONNXRuntimeError):
+                return text
+            if check_terminal_mark(retry, tight) == expected:
+                return expected
+    return text
 
 
 def validate_latex(text):
@@ -373,7 +425,7 @@ def recognize(path, boxes=None, time_budget=None, crop_timeout=15, progress=None
                     if adapter is None:
                         text = read_split_sequence(model, crop)
                         if text is None:
-                            text, _ = model(np.asarray(prepare_crop(crop).convert("RGB")))
+                            text = read_single_formula(model, crop)
                     else:
                         text = adapter.decode(model, formula_context(model, adapter.prepare(crop)))
                     validate_latex(text)

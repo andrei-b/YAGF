@@ -838,6 +838,44 @@ private slots:
         QVERIFY(processing::pageFormulaWindows(scan(raw),raw.words).isEmpty());
     }
 
+    void pageScanKeepsOverlappingIndexedPairSeparateFromCondition()
+    {
+        auto raw=reading({word(1,1,{8,12,53,16},"pairs"),word(1,1,{70,9,29,23},"($3"),
+                          word(1,1,{108,20,15,2},"—"),word(1,1,{133,9,86,23},"intA’,"),
+                          word(1,1,{199,9,26,23},"Li"),word(1,1,{231,20,15,2},"—"),
+                          word(1,1,{254,9,57,23},"intA!)"),word(1,1,{327,9,14,23},"(i"),
+                          word(1,1,{348,17,14,7},"="),word(1,1,{369,9,34,23},"1,2)"),
+                          word(1,1,{414,12,23,16},"by"),word(1,1,{445,12,60,16},"pasting")},
+                         {530,48});
+        const auto image=scan(raw);
+        const auto windows=processing::pageFormulaWindows(image,raw.words);
+        QCOMPARE(windows.size(),2);
+        for (int i=0;i<raw.words.size();++i) {
+            const auto center=raw.words[i].bounds.center();
+            QCOMPARE(windows[0].contains(center),i>=1 && i<=6);
+            QCOMPARE(windows[1].contains(center),i>=7 && i<=9);
+        }
+        raw.words[3].reviewed=true;
+        for (const auto &window : processing::pageFormulaWindows(image,raw.words))
+            QVERIFY(!window.intersects(raw.words[3].bounds));
+    }
+
+    void pageScanPreservesPrimesAndStars()
+    {
+        const auto accepts=[](const QString &source,const QString &latex) {
+            return processing::plausiblePageFormula({word(1,1,{},source)},{0},word(1,1,{},latex));
+        };
+        QVERIFY(accepts("L’","L'"));
+        QVERIFY(accepts("M′′,","M'',"));
+        QVERIFY(accepts("L'",R"(L^{\prime})"));
+        QVERIFY(accepts("K*.",R"(K^{\ast}.)"));
+        QVERIFY(!accepts("L’","L^{t}"));
+        QVERIFY(!accepts("L′′","L'"));
+        QVERIFY(!accepts("K*","K^{x}"));
+        QVERIFY(!accepts("K*,",R"(K^{\ast})"));
+        QVERIFY(!accepts("K*.",R"(X^{\ast}.)"));
+    }
+
     void pageScanRejectsIncompleteRelations()
     {
         const QVector<core::OcrWord> words{word(1,1,{},"ZF1"),word(1,1,{},"="),word(1,1,{},"ZF2")};
@@ -1261,6 +1299,30 @@ private slots:
         QVERIFY(result);
         QCOMPARE(state.formulaCalls.load(),2);
         QCOMPARE(result->words.size(),2);
+    }
+
+    void conflictingMasksKeepUnrelatedFormulasInBatches()
+    {
+        const QRect big(12,9,180,69), small(48,54,80,22), next(20,88,90,25);
+        auto raw=reading({word(1,1,{30,14,100,24},"a=b"), word(1,2,{54,59,68,14},"k=0"),
+                          word(1,3,{30,91,60,17},"x=2")},{230,125});
+        QVector<core::ImageRegion> blocks{{"whole",big,{},false,"math",true,"display_formula"},
+            {"row",small,{},false,"math",true,"display_formula"},
+            {"next",next,{},false,"math",true,"display_formula"}};
+        blocks[0].setShape(QRegion(big)-small);
+        ConcurrentState state;
+        state.overlap=false;
+        ConcurrentEngine engine(state,raw,true);
+        processing::OcrOptions options{.language="rus"};
+        QList<int> batches;
+        options.progress=[&](const QString &stage,int done,int total) {
+            if (stage=="Recognizing formulas" && !done) batches.append(total);
+        };
+        auto result=processing::recognizeSmartBlocks(scan(raw),options,blocks,false,{},false,
+            &raw,nullptr,nullptr,&engine,false,true);
+        QVERIFY(result);
+        QCOMPARE(result->words.size(),3);
+        QCOMPARE(batches,QList<int>({1,2}));
     }
 
     void numeratorAndDamagedTailStayInReadingOrder()

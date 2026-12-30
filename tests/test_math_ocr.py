@@ -34,6 +34,27 @@ class FastImrFallbackTests(unittest.TestCase):
             return mode
         self.assertEqual(fastimr_ocr.readers_for(previous, True),
                          {"scientific": "scientific", "inline": "inline"})
+        self.assertEqual(list(fastimr_ocr.readers_for(previous, False)),
+                         ["multiline", "display", "scientific", "line"])
+
+    def test_full_formulas_preserve_extended_notation_and_line_fallback(self):
+        image = Image.new("L", (120, 20), 0)
+        boxes = [(x, 0, x+30, 20) for x in range(0, 120, 30)]
+        answers = {"multiline": [None]*4, "display": [None]*4,
+                   "expression": [r"F=\mathbb{L}Y", r"A\longrightarrow B", "x+y", "3<5"],
+                   "scientific": [None, None], "line": [None, "3<5"]}
+
+        def reader(mode):
+            def read(crops):
+                self.assertEqual(len(list(crops)), len(answers[mode]))
+                return [SimpleNamespace(latex=text, confidence=.99) if text else None
+                        for text in answers[mode]]
+            return SimpleNamespace(recognize_many=read)
+
+        readers = fastimr_ocr.readers_for(reader, False)
+        results = fastimr_ocr.recognize(readers, image, boxes, time.monotonic()+10)
+        self.assertEqual([r["text"] for r in results], answers["expression"])
+        self.assertEqual([r["mode"] for r in results], ["expression"]*3+["line"])
 
     def test_weak_or_flattened_inline_predictions_retry_locally(self):
         image = Image.new("L", (140, 20), 0)
@@ -80,6 +101,33 @@ class FastImrFallbackTests(unittest.TestCase):
 
 
 class MathInputTests(unittest.TestCase):
+    def test_clipped_neighbor_does_not_change_inline_formula_scale(self):
+        image = Image.new("L", (210, 40), 255)
+        draw = ImageDraw.Draw(image)
+        draw.line((90, 0, 94, 0), fill=0)
+        draw.rectangle((0, 8, 209, 39), fill=0)
+        self.assertEqual(math_ocr.trim_line_edges(image, 26).size, (210, 32))
+        draw.line((90, 1, 94, 1), fill=0)
+        self.assertIs(math_ocr.trim_line_edges(image, 26), image)
+        draw.line((90, 1, 94, 1), fill=255)
+        draw.line((90, 0, 135, 0), fill=0)
+        self.assertIs(math_ocr.trim_line_edges(image, 26), image)
+
+    def test_index_retry_requires_agreement_and_preserves_printed_period(self):
+        image = Image.new("L", (270, 60), 255)
+        draw = ImageDraw.Draw(image)
+        for x in (4, 50, 93, 147, 195, 220):
+            draw.rectangle((x, 5, x+8, 55), fill=0)
+        source = r"(X_{\i}^{3},Y_{i}^{1})\ ."
+        retry = r"(X_{i}^{3},Y_{i}^{1})\,."
+        def read(second):
+            calls = iter([(source, 0), (second, 0)])
+            return math_ocr.read_single_formula(lambda _: next(calls), image)
+        self.assertEqual(read(retry), r"(X_{i}^{3},Y_{i}^{1})")
+        self.assertEqual(read(retry.replace("3", "2")), r"(X_{\i}^{3},Y_{i}^{1})")
+        draw.rectangle((235, 47, 241, 53), fill=0)
+        self.assertEqual(math_ocr.check_terminal_mark(retry, image), retry)
+
     def test_wrapped_arrow_sequence_keeps_both_rows_and_edge_dots(self):
         image = Image.new("L", (360, 60), 255)
         draw = ImageDraw.Draw(image)

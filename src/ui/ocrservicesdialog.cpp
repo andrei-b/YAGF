@@ -475,12 +475,12 @@ void OcrServicesDialog::populate(int selected) {
         if (inText) choice->addItem(tr("Original inline reader"),"original");
         const auto addFormula = [&](const OcrService &service) {
             const auto name = service.provider=="fastimr"
-                ? (inText ? tr("FastIMR 0.5 · Inline") : tr("FastIMR 0.5 · Full formulas"))
+                ? (inText ? tr("%1 · Inline") : tr("%1 · Full formulas")).arg(service.model)
                 : modelChoice(service);
             choice->addItem(service.provider=="fastimr" && !service.ready
                 ? name+tr(" — unavailable") : name,service.key());
             choice->setItemData(choice->count()-1,service.provider=="fastimr" && inText
-                ? tr("Short expressions, subscripts and superscripts on this computer") : modelDetails(service),Qt::ToolTipRole);
+                ? tr("Expressions, arrows, subscripts and superscripts on this computer") : modelDetails(service),Qt::ToolTipRole);
         };
         addFormula(localFormulaService());
         addFormula(fastImrService());

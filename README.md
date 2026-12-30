@@ -58,7 +58,7 @@ approve corrections before exporting your document.
 | **Surya** | Text, mathematics, ordered layout blocks, and tables | Optional OCR service |
 | **Kraken** | Text OCR with a selected recognition model | Optional OCR service |
 | **Rapid LaTeX OCR** | Formula images to LaTeX | Optional local Python runtime |
-| **FastIMR 0.5** | Printed equations, matrices and equation systems to LaTeX | Optional local CPU reader |
+| **FastIMR 0.5.1** | Printed equations, matrices and equation systems to LaTeX | Optional local CPU reader |
 | **PP-FormulaNet_plus-L** | Dedicated formula recognition | Optional formula-only worker |
 | **PP-DocLayoutV3** | AI page-region detection | Optional layout worker |
 | **Adapted native OCR profiles** | Tesseract, Kraken, and configured PaddleOCR training/inference profiles | Native training worker |
@@ -146,7 +146,9 @@ For the inline expression reader, install [FastIMR 0.5.1](https://github.com/and
 in the local math OCR environment.
 
 ```sh
-"$HOME/.local/share/yagf2/math-ocr/venv/bin/python" -m pip install \
+math_env="${XDG_DATA_HOME:-$HOME/.local/share}/yagf2/math-ocr/venv"
+test -x "$math_env/bin/python" || python3 -m venv "$math_env"
+"$math_env/bin/python" -m pip install --upgrade \
   "https://github.com/andrei-b/fastimr/archive/28c45cbe2b75aaed4069c058dd080d6ed2c14cd3.zip"
 ```
 
@@ -160,13 +162,14 @@ that support formula recognition.
 
 - **Original inline reader** uses the bundled script reader and local formula
   OCR. It works without FastIMR.
-- **FastIMR 0.5 · Inline** reads expressions such as arrows and products
+- **FastIMR 0.5.1 · Inline** reads expressions such as arrows and products
   and uses a separate reader for short scripts. YAGF checks script
   suggestions against other text in the book. Unresolved formula crops
   can retry with local Rapid LaTeX OCR. Spelling checks skip that retry.
-- **FastIMR 0.5 · Full formulas** tries multiline, display, scientific and
-  ordinary line recognition for standalone crops, followed by the expression
-  reader when available. Unresolved crops with ink
+- **FastIMR 0.5.1 · Full formulas** checks the layout for multiple lines,
+  fractions and matrices first. The expression reader handles arrows,
+  blackboard-bold letters and indexed operators. Scientific and ordinary
+  line readers handle the remaining equations. Unresolved crops with ink
   can retry locally with Rapid LaTeX OCR if installed in the same environment.
 
 For a Jetson setup, choose a local inline model and your Jetson formula

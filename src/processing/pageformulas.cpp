@@ -136,7 +136,7 @@ Token classify(const QImage &gray, const OcrWord &word, const Line &line)
     if (s.isEmpty() || s.size()>80 || word.reviewed || word.geometryInferred || word.layoutBlock ||
         s!=word.originalText || !word.alternative.text.isEmpty() || !word.latexText.isEmpty() ||
         b.height()>2.5*line.height || b.width()>40*line.height || ordinaryNumberedLabel(s)) return {};
-    static const QRegularExpression names(R"(^(?:Link|Ker|ker|Hom|Im|sin|cos|tan|log|exp|lim|det|dim|rank)(?=[(A-Z]|$))");
+    static const QRegularExpression names(R"(^(?:Link|Ker|ker|Hom|Im|sin|cos|tan|log|exp|lim|det|dim|rank|int)(?=[(A-Z]|$))");
     static const QRegularExpression prose(
         R"(\p{Ll}{3,}|\p{L}{4,}|^[([]?\p{Lu}\p{Ll}{2,}|^\((?:cf|pp?|fig|eq)\.|^(?:\p{L}\.){2,})"
         R"(|^(?:an|as|of|by|to|in|or|is|at|we|be|on|if|it|no)[,;:.]?$)");
@@ -256,8 +256,16 @@ QVector<QRegion> lineWindows(const QImage &gray, QVector<OcrWord> words, int hei
             const auto &left=words[last], &right=words[last+1];
             const int gap=right.bounds.left()-left.bounds.right()-1;
             const int h=line.height;
-            if (gap>2.6*h || gap<-.6*h ||
+            // Text OCR sometimes extends a box past the comma into the
+            // next indexed operand. Keep the two inside their open group.
+            const bool overlap=depth>0 && left.text.endsWith(',') && right.bounds.right()>left.bounds.right()
+                && gap>=-1.5*h;
+            if (gap>2.6*h || (gap<-.6*h && !overlap) ||
                 std::abs(left.bounds.center().y()-right.bounds.center().y())>.68*h) break;
+            // A spaced parenthesized condition following a complete pair
+            // has its own reading, e.g. (X-A,Y-B) (i=1,2).
+            if (depth==0 && gap>.5*h && left.text.endsWith(')') && right.text.startsWith('(')
+                && (right.text.contains('=') || (last+2<words.size() && words[last+2].text=="="))) break;
             const QRect between(left.bounds.right()+1,line.baseline-h,gap,h);
             const bool bridge=gap>=line.width && (equalsSign(line,between) ||
                 ((a.seed || b.seed || left.text.endsWith(',')) && printedEllipsis(line,between)));
@@ -408,6 +416,19 @@ bool plausiblePageFormula(const QVector<OcrWord> &words, const QVector<int> &spa
     static const QRegularExpression call(R"(^[A-Z]\(\p{L}\)[.,;]?$)");
     if (!shortName.match(native).hasMatch() && !indexedCall.match(native).hasMatch() &&
         !call.match(native).hasMatch()) return true;
+    // A prime is a complete decoration on its own. Preserve the base,
+    // number of primes and trailing punctuation even without a ^ or _.
+    static const QRegularExpression decorated(R"(^(\p{L})([’′']{1,2}|\*)([.,;]?)$)");
+    const auto mark=decorated.match(native);
+    if (mark.hasMatch()) {
+        const auto base=mark.captured(1), suffix=mark.captured(3);
+        if (mark.captured(2)=="*")
+            return latex==base+"^{\\ast}"+suffix || latex==base+"^{*}"+suffix;
+        const auto count=mark.capturedLength(2);
+        return latex==base+QString(count,'\'')+suffix ||
+               latex==base+QString(count,u'′')+suffix ||
+               latex==base+"^{"+QStringLiteral("\\prime").repeated(count)+"}"+suffix;
+    }
     if ((native.contains(u'’') || native.contains(u'′')) &&
         !latex.contains("prime") && !latex.contains('\'') && !latex.contains(u'′')) return false;
     auto text=core::unicodeMath(QString(latex).remove('_').remove('^'));

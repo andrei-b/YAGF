@@ -2,6 +2,7 @@
 #include "recognitionrecorder.h"
 
 #include <algorithm>
+#include <QDir>
 #include <QMap>
 #include <QElapsedTimer>
 #include <QFile>
@@ -153,8 +154,11 @@ bool MathOcrEngine::useUniMERNet()
 
 QString MathOcrEngine::modelIdentifier() const
 {
-    if (inlineOnly) return QStringLiteral("FastIMR 0.5 (inline)");
-    if (fastImr) return QStringLiteral("FastIMR 0.5");
+    if (fastImr) {
+        const auto version = structuredOutput["model_version"].toString();
+        const auto name = version.isEmpty() ? fastImrName() : QStringLiteral("FastIMR ") + version;
+        return inlineOnly ? name + QStringLiteral(" (inline)") : name;
+    }
     return MathOcrEngine::useUniMERNet() ? QStringLiteral("UniMERNet") : QStringLiteral("Rapid LaTeX OCR");
 }
 
@@ -166,6 +170,27 @@ QString MathOcrEngine::fastImrPythonPath()
         QStringLiteral("yagf2/math-ocr/venv/bin/fastimr"));
     if (executable.isEmpty()) return {};
     return QFileInfo(executable).absolutePath() + "/python";
+}
+
+QString MathOcrEngine::fastImrName()
+{
+    // Read wheel metadata without launching Python on the UI thread. A
+    // custom interpreter can report its actual version during recognition.
+    const auto python = fastImrPythonPath();
+    if (!QFileInfo(python).isExecutable()) return QStringLiteral("FastIMR 0.5.1");
+    const auto bin = QFileInfo(python).absoluteDir();
+    const QDir lib(bin.filePath("../lib"));
+    for (const auto &folder : lib.entryList({"python3.*"}, QDir::Dirs)) {
+        const QDir packages(lib.filePath(folder + "/site-packages"));
+        for (const auto &entry : packages.entryList({"fastimr-*.dist-info"}, QDir::Dirs)) {
+            QFile metadata(packages.filePath(entry + "/METADATA"));
+            if (!metadata.open(QIODevice::ReadOnly)) continue;
+            for (const auto &line : metadata.read(1024).split('\n'))
+                if (line.startsWith("Version: "))
+                    return QStringLiteral("FastIMR ") + QString::fromUtf8(line.mid(9).trimmed());
+        }
+    }
+    return QStringLiteral("FastIMR");
 }
 
 QString MathOcrEngine::pythonPath()
@@ -182,6 +207,7 @@ std::expected<RecognitionResult, OcrError> MathOcrEngine::recognizeResult(
     if (!page) return std::unexpected(page.error());
     auto result = recognitionFromPage(*page);
     result.structuredOutput = structuredOutput;
+    result.modelVersion = structuredOutput["model_version"].toString();
     result.provenance.model = modelIdentifier();
     result.provenance.task = "formula";
     return result;
@@ -203,7 +229,7 @@ std::expected<core::OcrPage, OcrError> MathOcrEngine::recognizeBoxes(
     if (!fastImr) structuredOutput["crop_timeout_seconds"] = cropTimeout;
     const QString python = fastImr ? fastImrPythonPath() : pythonPath();
     if (fastImr && !QFileInfo(python).isExecutable())
-        return std::unexpected(OcrError{QStringLiteral("Install FastIMR 0.5 or set YAGF_FASTIMR_PYTHON to its Python executable.")});
+        return std::unexpected(OcrError{QStringLiteral("Install FastIMR 0.5.1 or set YAGF_FASTIMR_PYTHON to its Python executable.")});
     if (!QFileInfo(python).isExecutable())
         return std::unexpected(OcrError{QStringLiteral("Local math OCR is not installed. See Local math OCR in the YAGF README.")});
     QTemporaryDir temporary;
@@ -250,6 +276,8 @@ std::expected<core::OcrPage, OcrError> MathOcrEngine::recognizeBoxes(
             const int end=progressBytes.indexOf('\n'); const auto line=progressBytes.left(end); progressBytes.remove(0,end+1);
             if (!line.startsWith("YAGF_PROGRESS ")) continue;
             const auto value=QJsonDocument::fromJson(line.mid(14)).object();
+            if (fastImr && value["model_version"].isString())
+                structuredOutput["model_version"] = value["model_version"].toString().left(64);
             if (options.progress && value["total"].toInt()>0) options.progress(QStringLiteral("Recognizing formulas"),value["done"].toInt(),value["total"].toInt());
         }
         if (!options.history && diagnostics.size()>16384) diagnostics=diagnostics.right(16384);
@@ -352,12 +380,14 @@ std::expected<core::OcrPage, OcrError> MathOcrEngine::recognizeBoxes(
     for (auto &region : page.regions) region.type = QStringLiteral("equation");
     auto evidence = recognitionFromPage(page);
     evidence.structuredOutput=structuredOutput;
+    evidence.modelVersion = structuredOutput["model_version"].toString();
     evidence.provenance.model = modelIdentifier(); evidence.provenance.task = "formula";
     page.recognitionEvidence.append(std::move(evidence));
     return page;
     };
     auto result=perform();
     if(record) {
+        if (fastImr) run.model = modelIdentifier();
         QJsonArray crops;for(const auto &box:boxes)crops.append(QJsonArray{box.x(),box.y(),box.width(),box.height()});
         auto output=structuredOutput;output["requested_crops"]=crops;
         auto evidence=options.history->finish(std::move(run),elapsed.elapsed(),result?"succeeded":result.error().cancelled?"cancelled":"failed",

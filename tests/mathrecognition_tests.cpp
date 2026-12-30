@@ -2,6 +2,7 @@
 #include "documentprocessor.h"
 #include "pdfexporter.h"
 #include "mathocrengine.h"
+#include "recognitionrecorder.h"
 #include "formulasamples.h"
 #include "smartblocks.h"
 #include "projectfile.h"
@@ -157,7 +158,8 @@ private slots:
         QVERIFY(!crop.isNull());
         const auto result=engine.recognizeResult(crop,{},{});
         QVERIFY2(result,qPrintable(result ? QString() : result.error().message));
-        QCOMPARE(result->provenance.model,"FastIMR 0.5 (inline)");
+        QCOMPARE(result->provenance.model,processing::MathOcrEngine::fastImrName()+" (inline)");
+        QCOMPARE(result->modelVersion,result->structuredOutput["model_version"].toString());
         QCOMPARE(result->formulas.size(),1);
         QCOMPARE(result->formulas.first().latex,"x^{2}");
         QCOMPARE(result->structuredOutput["results"].toArray().first().toObject()["mode"].toString(),"inline");
@@ -167,6 +169,32 @@ private slots:
         QVERIFY2(relation,qPrintable(relation ? QString() : relation.error().message));
         QCOMPARE(relation->formulas.size(),1);
         QCOMPARE(relation->formulas.first().latex,R"(A\longrightarrow B)");
+        if (result->modelVersion!="0.5.0")
+            QCOMPARE(relation->structuredOutput["results"].toArray().first().toObject()["mode"].toString(),"expression");
+    }
+
+    void fastImrExpressionRetainsBlackboardBoldInBothReaders()
+    {
+        if (processing::MathOcrEngine::fastImrPythonPath().isEmpty()) QSKIP("Requires FastIMR 0.5.1");
+        const QImage crop(QStringLiteral(MATH_FIXTURE_DIR "/fastimr-blackboard.png"));
+        QVERIFY(!crop.isNull());
+        using Engine = processing::MathOcrEngine;
+        for (auto backend : {Engine::Backend::FastIMRInline, Engine::Backend::FastIMR}) {
+            Engine engine(backend);
+            processing::OcrOptions options;
+            options.history = std::make_shared<processing::RecognitionRecorder>("", QJsonObject{});
+            const auto page=engine.recognizeBoxes(crop,options,{},{crop.rect()});
+            QVERIFY2(page,qPrintable(page ? QString() : page.error().message));
+            const auto &evidence=page->recognitionEvidence.first();
+            if (evidence.modelVersion=="0.5.0") QSKIP("Expression mode requires FastIMR 0.5.1");
+            QVERIFY(!evidence.modelVersion.isEmpty());
+            QCOMPARE(Engine::fastImrName(),"FastIMR "+evidence.modelVersion);
+            QCOMPARE(page->recognitionHistory.runs.first().version,evidence.modelVersion);
+            QCOMPARE(page->recognitionHistory.runs.first().model,evidence.provenance.model);
+            QCOMPARE(evidence.structuredOutput["results"].toArray().first().toObject()["mode"].toString(),"expression");
+            QCOMPARE(page->words.size(),1);
+            QCOMPARE(page->words.first().text,R"(F=\mathbb{L}Y)");
+        }
     }
 
     void fastImrReadsMixedCrops()
@@ -213,7 +241,7 @@ private slots:
         QCOMPARE(page->engineId,"fastimr");
         QCOMPARE(page->recognitionEvidence.size(),1);
         const auto &evidence=page->recognitionEvidence.first();
-        QCOMPARE(evidence.provenance.model,"FastIMR 0.5");
+        QCOMPARE(evidence.provenance.model,processing::MathOcrEngine::fastImrName());
         const auto results=evidence.structuredOutput["results"].toArray();
         QCOMPARE(results.size(),requested.size());
         QCOMPARE(results.first().toObject()["mode"].toString(),"line");

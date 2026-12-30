@@ -48,49 +48,41 @@ class FormulaPrefetch {
     {
         if (std::ranges::none_of(boxes,[&](QRect b){return masks.contains(b);}))
             return recognizeFormulaBoxes(provider,image,options,stop,boxes,warnings,budget);
-        // A stepped outline can usually share one masked page with the
-        // other formulas. Only overlapping crops need independent masks.
-        QRegion excluded, owned;
-        for (const auto &box : boxes) {
-            const auto shape=masks.value(box,box);
-            owned |= shape;
-            excluded |= QRegion(box)-shape;
-        }
-        if (!excluded.intersects(owned)) {
-            auto input=image.convertToFormat(QImage::Format_RGB32);
-            {
+        // A mask may erase ink owned by a neighboring crop. Start a new
+        // batch only at that conflict, keeping the other crops in page order
+        // and sharing the reader startup cost within each batch.
+        QElapsedTimer timer; timer.start();
+        core::OcrPage result;
+        for (qsizetype first=0; first<boxes.size();) {
+            if (stop.stop_requested()) return std::unexpected(OcrError{{},true});
+            QRegion excluded, owned;
+            qsizetype end=first;
+            for (;end<boxes.size();++end) {
+                const auto box=boxes[end];
+                const auto shape=masks.value(box,box) & box;
+                const auto erase=QRegion(box)-shape;
+                if (excluded.intersects(shape) || owned.intersects(erase)) break;
+                owned |= shape;
+                excluded |= erase;
+            }
+            QImage input=image;
+            if (!excluded.isEmpty()) {
+                input=image.convertToFormat(QImage::Format_RGB32);
                 QPainter painter(&input);
                 for (QRect part : excluded) painter.fillRect(part,Qt::white);
             }
-            auto result=recognizeFormulaBoxes(provider,input,options,stop,boxes,warnings,budget);
-            if (result) for (auto &word : result->words) {
+            auto batch=recognizeFormulaBoxes(provider,input,options,stop,boxes.mid(first,end-first),warnings,
+                                             std::max(0,budget-int(timer.elapsed())));
+            if (!batch) return std::unexpected(batch.error());
+            for (auto &word : batch->words) {
                 if (!masks.contains(word.bounds)) continue;
                 word.sourceBoxes.clear();
                 for (QRect part : masks.value(word.bounds).intersected(word.bounds)) word.sourceBoxes.append(part);
             }
-            return result;
-        }
-        QElapsedTimer timer; timer.start();
-        core::OcrPage result;
-        for (QRect box : boxes) {
-            QImage input = image;
-            if (masks.contains(box)) {
-                input = image.convertToFormat(QImage::Format_RGB32);
-                QPainter painter(&input);
-                painter.setClipRegion(QRegion(box)-masks.value(box));
-                painter.fillRect(box,Qt::white);
-            }
-            auto one = recognizeFormulaBoxes(provider,input,options,stop,{box},warnings,
-                                              std::max(0,budget-int(timer.elapsed())));
-            if (!one) return std::unexpected(one.error());
-            if (masks.contains(box)) {
-                for (auto &word : one->words) {
-                    word.sourceBoxes.clear();
-                    for (QRect part : masks.value(box).intersected(word.bounds)) word.sourceBoxes.append(part);
-                }
-            }
-            result.words += one->words;
-            appendRecognitionEvidence(result,*one);
+            if (first==0 && end==boxes.size()) return batch;
+            result.words+=batch->words;
+            appendRecognitionEvidence(result,*batch);
+            first=end;
         }
         return result;
     }

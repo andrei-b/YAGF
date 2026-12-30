@@ -1,6 +1,7 @@
 """Read YAGF formula crops with FastIMR and a local-only Rapid LaTeX fallback."""
 
 import argparse
+from importlib.metadata import PackageNotFoundError, version
 import json
 from pathlib import Path
 import re
@@ -18,9 +19,10 @@ def readers_for(reader, inline, spelling=False):
         # FastIMR 0.5.0 has neither the expression nor the script mode.
         expressions = None
     if not inline:
-        readers = {mode: reader(mode=mode) for mode in ("multiline", "display", "scientific", "line")}
+        readers = {mode: reader(mode=mode) for mode in ("multiline", "display")}
         if expressions:
             readers["expression"] = expressions
+        readers.update({mode: reader(mode=mode) for mode in ("scientific", "line")})
         return readers
     readers = ({"expression": expressions} if expressions else
                {"scientific": reader(mode="scientific")})
@@ -30,6 +32,8 @@ def readers_for(reader, inline, spelling=False):
 
 
 PAIR = re.compile(r"(?:[a-zA-Z0-9]|\\[a-zA-Z]+)\s*[_^]\{(?:[a-zA-Z0-9]|\\[a-zA-Z]+)\}[.,]?")
+# The older line readers can silently flatten notation outside their vocabulary.
+EXTENDED = re.compile(r"\\mathbb\{|_\{\\mathcal\{|\\sim\b|[/:;]|[_^]\{\\(?:infty|ast)\}|\\\w*arrow\b")
 
 
 def trusted_script(reading, crop):
@@ -81,6 +85,7 @@ def recognize(readers, image, boxes, deadline, retry_path=None):
                 crops[i] = crop.crop(bounds)
                 originals[i] = crop
         pending = list(crops)
+        alternatives = {}
         for mode, reader in readers.items():
             if not pending or time.monotonic() >= deadline:
                 break
@@ -93,7 +98,12 @@ def recognize(readers, image, boxes, deadline, retry_path=None):
                 # Old line logits can give very high scores to flattened,
                 # out-of-vocabulary notation. Prefer a general model there.
                 wide = crops[i].width > 7*crops[i].height
-                if (reading is None
+                if (mode == "expression" and "line" in readers and reading is not None
+                        and not EXTENDED.search(reading.latex)):
+                    # Preserve the specialist readers for ordinary equations.
+                    alternatives[i] = reading
+                    retry.append(i)
+                elif (reading is None
                         or (mode == "inline" and not trusted_script(reading, crops[i]))
                         or (mode == "line" and wide and reading.confidence < .98)
                         or (retry_path and mode == "scientific" and reading.confidence < .85)):
@@ -101,6 +111,11 @@ def recognize(readers, image, boxes, deadline, retry_path=None):
                 else:
                     entries[i].update(text=reading.latex, confidence=reading.confidence, mode=mode)
             pending = retry
+        for i in pending:
+            if i in alternatives:
+                reading = alternatives[i]
+                entries[i].update(text=reading.latex, confidence=reading.confidence, mode="expression")
+        pending = [i for i in pending if i not in alternatives]
         if retry_path:
             fallback(retry_path, batch, entries, pending, deadline)
         for entry in entries:
@@ -127,7 +142,13 @@ def main():
         from fastimr import Reader
         readers = readers_for(Reader, args.inline, args.spelling)
     except (ImportError, TypeError, ValueError) as error:
-        sys.exit(f"Install FastIMR 0.5 in the selected Python environment ({error}).")
+        sys.exit(f"Install FastIMR 0.5.1 in the selected Python environment ({error}).")
+    try:
+        installed = version("fastimr")
+    except PackageNotFoundError:
+        pass  # Source checkouts can run without installed distribution metadata.
+    else:
+        print("YAGF_PROGRESS", json.dumps({"model_version": installed}), file=sys.stderr, flush=True)
     with Image.open(args.image) as image:
         boxes = json.loads(args.boxes.read_text()) if args.boxes else [[0, 0, *image.size]]
         for x, y, right, bottom in boxes:
