@@ -5,6 +5,7 @@
 #include "mathsymbols.h"
 #include "recognitionrecorder.h"
 #include "formulagrowth.h"
+#include "inlineexpression.h"
 #include "inlinesymbols.h"
 #include "pagesymbols.h"
 #include "pageformulas.h"
@@ -425,6 +426,14 @@ QRect formulaFromHint(const QImage &gray, const QRect &hint, const QRect &area,
     return box.isEmpty() ? QRect{} : box.translated(bandArea.topLeft());
 }
 
+QSet<int> formulaWords(const QVector<OcrWord> &words)
+{
+    auto result=compactAssignmentWords(words);
+    for (const auto [first,last] : inlineExpressions(words))
+        for (int i=first; i<=last; ++i) result.insert(i);
+    return result;
+}
+
 void classify(Row &row, const QImage &gray, const QString &mode)
 {
     if (mode == "text") { row.content = mode; return; }
@@ -440,8 +449,8 @@ void classify(Row &row, const QImage &gray, const QString &mode)
         word.bounds = box;
         return word;
     };
-    const auto assignments = compactAssignmentWords(row.words);
-    const auto prose = [&](int i) { return !assignments.contains(i) && proseWord(row.words[i].text); };
+    const auto mathWords = formulaWords(row.words);
+    const auto prose = [&](int i) { return !mathWords.contains(i) && proseWord(row.words[i].text); };
     bool hasProse = false;
     for (int i = 0; i < row.words.size(); ++i) hasProse |= prose(i);
     if (mode == "math" || (!hasProse && (mathInk(gray, row.box) ||
@@ -1246,7 +1255,7 @@ static std::expected<core::OcrPage, OcrError> recognizeBlocks(const QImage &imag
         QVector<bool> inlineMath;
         QVector<QVector<int>> covered;
         QSet<int> claimed;
-        const auto assignments = compactAssignmentWords(original.words);
+        const auto mathWords = formulaWords(original.words);
         for (const auto &row : rows) for (const auto &proposal : row.words) {
             if (!proposal.layoutBlock || boxes.contains(proposal.bounds)) continue;
             const bool forced = std::ranges::any_of(regions, [&](const auto &r) {
@@ -1265,7 +1274,7 @@ static std::expected<core::OcrPage, OcrError> recognizeBlocks(const QImage &imag
                 if (!proposal.bounds.contains(word.bounds.center()) || !formulaReadings.owns(proposal.bounds,word.bounds.center())) continue;
                 span.append(i);
                 tokens += word.text;
-                if (!forced && !assignments.contains(i) && !symbolEvidence.nativeSymbols.contains(word.bounds) &&
+                if (!forced && !mathWords.contains(i) && !symbolEvidence.nativeSymbols.contains(word.bounds) &&
                     !extensions.value(proposal.bounds).contains(word.bounds.center()) && proseWord(word.text)) unsafe = true;
             }
             if (!forced) {
@@ -1349,15 +1358,20 @@ static std::expected<core::OcrPage, OcrError> recognizeBlocks(const QImage &imag
                     break;
                 }
             }
-            if (scannedCrops.contains(formula.bounds) &&
-                !plausiblePageFormula(original.words,covered[crop],formula)) continue;
+            const auto &span = covered[crop];
+            if (scannedCrops.contains(formula.bounds)) {
+                if (!plausiblePageFormula(original.words,span,formula)) continue;
+            } else if (inlineMath[crop] && !span.isEmpty() && inlineExpressionEnd(original.words,span.first())==span.last()) {
+                QString native;
+                for (int j : span) native+=original.words[j].text;
+                if (!preservesInlineStructure(native,formula.text)) continue;
+            }
             if (inlineMath[crop]) formula.text = "\\(" + formula.text + "\\)";
             formula.scripts.clear();
             formula.originalText = formula.text;
             readIsolatedSymbol(formula,symbolEvidence,image,settings,inlineMath[crop],formulas.recognitionHistory);
             formula.id = original.id + "/math-" + QUuid::createUuid().toString(QUuid::WithoutBraces);
             formula.sourceWordIds.clear();
-            const auto &span = covered[crop];
             if (span.isEmpty()) {
                 insertions.append({formula.bounds, "math", {formula}, true});
                 continue;

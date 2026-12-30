@@ -166,7 +166,7 @@ QVector<SymbolCrop> remainingExpressions(const core::OcrPage &page, const QImage
         const auto sameLine=[&](const auto &w) {
             return w.block==seed.block && w.paragraph==seed.paragraph && w.line==seed.line;
         };
-        bool joined=previous;
+        bool joined=previous || last>first;
         if (!previous && last+2<words.size() && sameLine(words[last+1]) && sameLine(words[last+2]) &&
             relation.match(words[last+1].text).hasMatch() &&
             !words[last].text.endsWith('.') && !words[last].text.endsWith(',')) {

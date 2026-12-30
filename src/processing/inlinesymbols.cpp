@@ -1,5 +1,6 @@
 #include "inlinesymbols.h"
 #include "formulagrowth.h"
+#include "inlineexpression.h"
 #include "formulatext.h"
 #include "nestedformula.h"
 
@@ -356,12 +357,23 @@ QVector<SymbolCrop> contextCrops(const QImage &gray, const core::OcrPage &page, 
             }
             return best;
         };
-        const int first=pattern ? i : limit(-1), last=pattern ? end : limit(1);
-        if (!pattern && (first==last || (math=="=" && (first==i || last==i)))) continue;
+        int first=i, last=end;
+        if (!pattern) {
+            // Both sides may be needed to close the same group. Looking at
+            // either side alone can stop after just the nearest operand.
+            const auto span=surroundingExpression(words,i,math);
+            first=span.first;
+            last=span.last;
+            if (first==last) {
+                first=limit(-1);
+                last=limit(1);
+            }
+            if (first==last || ((math=="=" || math=="+") && (first==i || last==i))) continue;
+        }
         QRegion ink;
         for (int j=first; j<=last; ++j) {
             crop.words.append(j);
-            if (pattern && (inkBox(gray,words[j].bounds).isEmpty() ||
+            if ((pattern || j!=i) && (inkBox(gray,words[j].bounds).isEmpty() ||
                 words[j].bounds.width()>24*words[j].bounds.height())) { ink={}; break; }
             if (!pattern && j==i && !seed.sourceBoxes.isEmpty()) {
                 for (auto part : seed.sourceBoxes) ink |= part & seed.bounds;
@@ -502,8 +514,12 @@ bool completeReading(const SymbolCrop &crop, const core::OcrPage &page, const QS
             after.count('(')==after.count(')') && confirmsPattern(crop,page,after);
     if (after.isEmpty() || before==after || after.contains("\\begin") || text.contains('\n') ||
         after.count('(')!=after.count(')')) return false;
-    QString native;
-    for (int j : crop.words) native+=j==crop.formula ? before : page.words[j].text;
+    QString native, visible;
+    for (int j : crop.words) {
+        native+=j==crop.formula ? before : page.words[j].text;
+        visible+=j==crop.formula ? inlineMathSurface(before) : page.words[j].text;
+    }
+    if (!preservesInlineStructure(visible,after)) return false;
     if (native.contains('=')) {
         if (!preservesEquation(native,after)) return false;
         // Don't split a known operator into an operator and a new variable,
@@ -553,6 +569,11 @@ QVector<SymbolCrop> inlineSymbolCrops(const QImage &gray, const core::OcrPage &p
     QVector<int> parents(words.size(), -1);
     QRegion forbidden;
     for (const auto &crop : crops) forbidden |= crop.shape;
+    // Leave complete native groups for the pattern pass. Replacing just
+    // one scripted word here would make the rest look like surrounding text.
+    for (const auto [first,last] : inlineExpressions(words))
+        if (last>first)
+            for (int j=first; j<=last; ++j) forbidden |= words[j].bounds;
     for (const auto &r : regions)
         if (r.content != "mixed") forbidden |= r.shape();
     for (const auto &w : words)

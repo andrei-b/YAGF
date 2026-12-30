@@ -176,6 +176,26 @@ private slots:
             QCOMPARE(inlinePatternEnd(words({token}),0),-1);
         QCOMPARE(inlinePatternEnd(words({"a","(1)"}),0),-1);
         QCOMPARE(inlinePatternEnd(words({"x","∈","A","and"}),0),2);
+        QCOMPARE(inlinePatternEnd(words({"f(x)", "+", "uv", "+g(z),", "where"}),0),3);
+        QCOMPARE(inlinePatternEnd(words({"(", "xy", "+", "[a", "+", "{b,", "c}", "]", ")", "is"}),0),8);
+        QCOMPARE(inlinePatternEnd(words({"[x1,", "xy]", "and"}),0),1);
+        QCOMPARE(inlinePatternEnd(words({"{ab", "+", "cd}", "is"}),0),2);
+        QCOMPARE(inlinePatternEnd(words({"xy+", "uv.", "Next"}),0),1);
+        QCOMPARE(inlinePatternEnd(words({"xij", "+", "ykl"}),0),2);
+        QCOMPARE(inlinePatternEnd(words({"[x", "y]", "is"}),0),1);
+        QCOMPARE(inlinePatternEnd(words({"(1", "+", "2)"}),0),2);
+        QCOMPARE(inlinePatternEnd(words({"2n", "+", "1", "(n", ">", "1)"}),0),2);
+        QCOMPARE(inlinePatternEnd(words({"a", "+", "b,", "c", "+", "d"}),0),2);
+        for (const auto &tokens : QList<QStringList>{{"[12,", "13]"}, {"(see", "p.", "2)"},
+                 {"[a", "+", "b)"}, {"word", "+", "value"}, {"x", "+", "is"}, {"xy", "+"},
+                 {"Let", "(M,", "L)"}, {"By", "[x,", "y]"}, {"(cf.[Fox", "1962])"}, {"(or", "S3)"}})
+            QCOMPARE(inlinePatternEnd(words(tokens),0),-1);
+        auto sum=words({"xy", "+", "uv"});
+        sum[2].reviewed=true;
+        QCOMPARE(inlinePatternEnd(sum,0),-1);
+        sum[2].reviewed=false;
+        sum[2].bounds.translate(60,0);
+        QCOMPARE(inlinePatternEnd(sum,0),-1);
         auto line=words({"Let","Link(K1,","K2),","be"});
         QCOMPARE(inlinePatternEnd(line,1),2);
         QImage scan(260,50,QImage::Format_Grayscale8);
@@ -189,6 +209,18 @@ private slots:
         QVERIFY(blocks[1].shape().contains(line[2].bounds.center()));
         QVERIFY(!blocks[1].shape().intersects(line[0].bounds));
         QVERIFY(!blocks[1].shape().intersects(line[3].bounds));
+        auto terms=words({"Let","[xy","+","uv]","be"});
+        QImage plusScan(260,50,QImage::Format_Grayscale8);
+        plusScan.fill(Qt::white);
+        QPainter marks(&plusScan);
+        for (const auto &w : terms) marks.fillRect(w.bounds,Qt::black);
+        marks.end();
+        const auto shape=yagf::processing::inlineFormulaShape(plusScan,terms[2].bounds,plusScan.rect(),terms);
+        for (int i=0; i<terms.size(); ++i)
+            QCOMPARE(shape.contains(terms[i].bounds.center()),i>0 && i<4);
+        terms[1].reviewed=true;
+        const auto protectedShape=yagf::processing::inlineFormulaShape(plusScan,terms[2].bounds,plusScan.rect(),terms);
+        QVERIFY(!protectedShape.intersects(terms[1].bounds));
         line[2].line=2;
         QCOMPARE(inlinePatternEnd(line,1),-1);
         line[2].line=1;

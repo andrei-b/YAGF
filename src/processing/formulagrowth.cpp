@@ -1,4 +1,5 @@
 #include "formulagrowth.h"
+#include "inlineexpression.h"
 #include "pageformulas.h"
 #include "nestedformula.h"
 #include "compactassignment.h"
@@ -602,6 +603,18 @@ QRegion inlineFormulaShape(const QImage &gray, QRect seed, QRect window,
     window &= gray.rect();
     if (gray.format() != QImage::Format_Grayscale8 || !window.contains(seed) || seed.height() < 5 ||
         seed.height() > 400 || seed.width() > 8000) return seed;
+    // A symbol or script hint can select just the middle of a sum.
+    // Grow only from an owned word and only within the enclosing block.
+    for (const auto [first,last] : inlineExpressions(words)) {
+        if (first==last) continue;
+        QRect span;
+        bool owned=false;
+        for (int j=first; j<=last; ++j) {
+            span |= words[j].bounds;
+            owned |= seed.contains(words[j].bounds.center());
+        }
+        if (owned && window.contains(span)) seed |= span;
+    }
     const int h = seed.height();
     const auto roi = seed.adjusted(-2*h,-2*h,2*h,2*h) & window;
     if (qint64(roi.width())*roi.height() > 8000000) return seed;
@@ -966,6 +979,8 @@ QVector<QRegion> scriptClusters(const QImage &gray, std::stop_token stop)
 int inlinePatternEnd(const QVector<core::OcrWord> &words, int first)
 {
     if (first < 0 || first >= words.size()) return -1;
+    const int expression=inlineExpressionEnd(words,first);
+    if (expression>=first) return expression;
     // A subscript is frequently read as a baseline letter, comma or
     // semicolon. Require arguments, a relation or a repeated indexed list.
     static const QRegularExpression function(
@@ -1108,6 +1123,12 @@ QVector<core::ImageRegion> refineFormulaRegions(const QImage &image,
     const QVector<core::ImageRegion> &regions, const QVector<core::OcrWord> &words, std::stop_token stop)
 {
     QVector<QRect> wordHints;
+    for (const auto [first,last] : inlineExpressions(words)) {
+        if (first==last) continue;
+        QRect span;
+        for (int i=first; i<=last; ++i) span |= words[i].bounds;
+        wordHints.append(span);
+    }
     for (const auto &word : words) {
         if (word.geometryInferred || word.bounds.isEmpty()) continue;
         const auto text = core::formulaSourceText(word).trimmed();

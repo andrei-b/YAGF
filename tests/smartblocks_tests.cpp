@@ -712,6 +712,77 @@ private slots:
         QVERIFY(processing::inlineSymbolCrops(image,raw,{}).isEmpty());
     }
 
+    void pageScanKeepsBothSidesOfSumsAndNestedGroups()
+    {
+        const auto raw=reading({word(1,1,{4,15,30,16},"that"),word(1,1,{42,15,22,16},"xy"),
+                                word(1,1,{70,17,12,12},"+"),word(1,1,{89,14,30,18},"{uv"),
+                                word(1,1,{126,17,12,12},"+"),word(1,1,{145,14,40,18},"[a,b]}"),
+                                word(1,1,{195,15,25,16},"and")},{230,48});
+        const auto windows=processing::pageFormulaWindows(scan(raw),raw.words);
+        QCOMPARE(windows.size(),1);
+        for (int i=0;i<raw.words.size();++i)
+            QCOMPARE(windows.first().contains(raw.words[i].bounds.center()),i>0 && i<6);
+        const auto accepts=[&](const QString &latex) {
+            return processing::plausiblePageFormula(raw.words,{1,2,3,4,5},word(1,1,{},latex));
+        };
+        QVERIFY(accepts("xy+\\left\\{u_{v}+[a,b]\\right\\}"));
+        QVERIFY(!accepts("xy+\\{uv\\}"));
+        QVERIFY(!accepts("xy+\\{uv+[a,b\\}"));
+        QVERIFY(!accepts("xy+uv+[a,b]"));
+        QVERIFY(!accepts("+\\{uv+[a,b]\\}"));
+
+        ConcurrentState state;
+        state.overlap=false;
+        state.formulaText="xy+\\{uv+[a,b]\\}";
+        ConcurrentEngine engine(state,{},true);
+        const auto image=scan(raw);
+        QVector<core::ImageRegion> blocks{{"paragraph",image.rect(),{},false,"text",true}};
+        processing::reservePageFormulas(blocks,windows);
+        QStringList warnings;
+        const auto result=processing::recognizeSmartBlocks(image,{.language="eng"},blocks,false,{},true,&raw,
+                                                          &warnings,nullptr,&engine);
+        QVERIFY(result);
+        QCOMPARE(state.formulaCalls.load(),1);
+        QCOMPARE(text(*result),(QStringList{"that","\\("+state.formulaText+"\\)","and"}));
+    }
+
+    void pageScanKeepsSumAfterDamagedFunctionArgument()
+    {
+        auto raw=reading({word(1,1,{4,15,30,16},"that"),word(1,1,{42,14,68,18},"g(Lifte)"),
+                          word(1,1,{118,18,14,7},"="),word(1,1,{140,14,39,18},"g(Li)"),
+                          word(1,1,{185,17,12,12},"+"),word(1,1,{203,14,40,18},"g(L2)"),
+                          word(1,1,{252,15,34,16},"which")},{300,48});
+        raw.words[1].confidence=21;
+        const auto windows=processing::pageFormulaWindows(scan(raw),raw.words);
+        QCOMPARE(windows.size(),1);
+        for (int i=0;i<raw.words.size();++i)
+            QCOMPARE(windows.first().contains(raw.words[i].bounds.center()),i>0 && i<6);
+    }
+
+    void pageScanFindsPrintedPlusMissingFromText()
+    {
+        auto raw=reading({word(1,1,{4,15,30,16},"that"),word(1,1,{42,15,22,16},"xy"),
+                          word(1,1,{90,15,22,16},"uv"),word(1,1,{120,15,25,16},"and")},{155,48});
+        for (const int bar : {16,22}) {
+            auto image=scan(raw);
+            QPainter ink(&image);
+            ink.fillRect(76,16,2,14,Qt::black);
+            ink.fillRect(70,bar,14,2,Qt::black);
+            ink.end();
+            const auto windows=processing::pageFormulaWindows(image,raw.words);
+            if (bar==16) {
+                QVERIFY(windows.isEmpty());
+                continue;
+            }
+            QCOMPARE(windows.size(),1);
+            QVERIFY(windows.first().contains(QPoint(77,23)));
+            for (int i=0;i<raw.words.size();++i)
+                QCOMPARE(windows.first().contains(raw.words[i].bounds.center()),i==1 || i==2);
+            raw.words[1].reviewed=true;
+            QVERIFY(processing::pageFormulaWindows(image,raw.words).isEmpty());
+        }
+    }
+
     void pageScanReservesOneExpressionBeforeText()
     {
         const auto raw=reading({word(1,1,{5,12,24,16},"the"),word(1,1,{40,12,46,16},"H1(E)"),
@@ -1088,6 +1159,34 @@ private slots:
         p.words[2].text=p.words[2].originalText="v2";
         p.imageRegions.append({"picture",p.words[2].bounds,{},true,"picture"});
         QVERIFY(crops().isEmpty());
+    }
+
+    void partialSumExtendsToMatchingDelimitersOnBothSides()
+    {
+        auto p=reading({word(1,1,{4,15,30,16},"that"),word(1,1,{42,14,30,18},"[ab"),
+                        word(1,1,{78,17,12,12},"+"),word(1,1,{97,12,22,20},"\\(x_{1}\\)"),
+                        word(1,1,{125,17,12,12},"+"),word(1,1,{144,14,36,18},"(y"),
+                        word(1,1,{186,17,12,12},"+"),word(1,1,{205,14,26,18},"z)],"),
+                        word(1,1,{240,15,25,16},"and")},{280,48});
+        p.words[3].layoutBlock=true;
+        p.imageRegions={{"parent",{0,0,280,48},{},false,"mixed"},
+                        {"child",{96,11,24,22},{},false,"math",true,"inline_formula"}};
+        const auto gray=scan(p).convertToFormat(QImage::Format_Grayscale8);
+        const auto proposals=processing::inlineSymbolCrops(gray,p,{});
+        QCOMPARE(proposals.size(),1);
+        const auto &crop=proposals.first();
+        QCOMPARE(crop.words,(QVector<int>{1,2,3,4,5,6,7}));
+        QCOMPARE(crop.symbol.suffix,",");
+        const auto accepts=[&](QString text) {
+            return processing::preferSymbolReading(crop,p,word(1,1,{},text));
+        };
+        QVERIFY(accepts("[ab+x_{1}+(y+z)]"));
+        QVERIFY(!accepts("ab+x_{1}+(y+z)"));
+        QVERIFY(!accepts("[ab+x_{1}(y+z)]"));
+        QVERIFY(!accepts("[ab+x_{1}+(y+z]"));
+        p.words[1].reviewed=true;
+        for (const auto &other : processing::inlineSymbolCrops(gray,p,{}))
+            QVERIFY(!other.shape.intersects(p.words[1].bounds));
     }
 
     void equalityIncludesBothTermsAndStopsBeforeProse()

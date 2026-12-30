@@ -80,6 +80,7 @@ target_include_directories(yagf_intelligence PUBLIC src/intelligence)
 add_library(yagf_imaging STATIC
     src/processing/mathsymbols.cpp src/processing/mathsymbols.h
     src/processing/formulagrowth.cpp src/processing/formulagrowth.h
+    src/processing/inlineexpression.cpp src/processing/inlineexpression.h
     src/processing/pagerestoration.cpp src/processing/pagerestoration.h
     src/processing/pagesource.cpp src/processing/pagesource.h
     src/processing/imageprocessor.cpp src/processing/imageprocessor.h src/processing/pagebend.cpp

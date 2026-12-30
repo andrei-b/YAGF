@@ -2,6 +2,7 @@
 
 #include "compactassignment.h"
 #include "formulagrowth.h"
+#include "inlineexpression.h"
 #include "formulatext.h"
 #include "inlinesymbols.h"
 
@@ -77,6 +78,7 @@ Line measureLine(const QImage &gray, const QVector<OcrWord> &words, int pageHeig
 
 struct Token {
     bool operand=false, op=false, startsOp=false, endsOp=false;
+    bool linked=false;
     bool seed=false, dots=false, call=false;
     int depth=0;
 };
@@ -110,6 +112,41 @@ bool equalsSign(const Line &line, QRect area)
     return false;
 }
 
+// A plus can disappear completely from the text OCR. Require one isolated
+// cross with four arms through the middle and clear corners. A bar, a dot
+// or the off-centre crossbar of a letter must not join two text words.
+QRect printedPlus(const QImage &gray, const Line &line, QRect gap)
+{
+    const int h=line.height;
+    if (gap.width()<.6*h || gap.width()>2.6*h) return {};
+    QRect mark;
+    for (const auto &b : line.glyphs) {
+        if (!gap.contains(b.center()) || b.height()<.2*h) continue;
+        if (!mark.isEmpty() || b.left()<=gap.left() || b.right()>=gap.right() ||
+            b.height()<.5*h || b.height()>1.25*h || std::abs(b.width()-b.height())>.2*h ||
+            std::abs(b.center().y()-(line.baseline-h/2))>.22*h) return {};
+        mark=b;
+    }
+    if (mark.width()<5 || mark.height()<5) return {};
+    const auto center=mark.center();
+    int rows=0, columns=0;
+    for (int y=mark.top(); y<=mark.bottom(); ++y) {
+        int width=0;
+        for (int x=mark.left(); x<=mark.right(); ++x) {
+            if (gray.constScanLine(y)[x]>=175) continue;
+            if (std::abs(y-center.y())>.22*mark.height() && std::abs(x-center.x())>.22*mark.width()) return {};
+            ++width;
+        }
+        rows+=width>=.85*mark.width();
+    }
+    for (int x=mark.left(); x<=mark.right(); ++x) {
+        int height=0;
+        for (int y=mark.top(); y<=mark.bottom(); ++y) height+=gray.constScanLine(y)[x]<175;
+        columns+=height>=.85*mark.height();
+    }
+    return rows && columns ? mark : QRect{};
+}
+
 // A row of three dots is often entirely absent from the native reading.
 // Only bridge the gap between plausible operands with aligned, spaced ink.
 bool printedEllipsis(const Line &line, QRect gap)
@@ -129,7 +166,7 @@ bool printedEllipsis(const Line &line, QRect gap)
         std::abs(points[2].y()-points[1].y())<=.12*line.height;
 }
 
-Token classify(const QImage &gray, const OcrWord &word, const Line &line)
+Token classify(const QImage &gray, const OcrWord &word, const Line &line, bool repeatedCall)
 {
     const auto &b=word.bounds;
     const auto &s=word.text;
@@ -151,7 +188,7 @@ Token classify(const QImage &gray, const OcrWord &word, const Line &line)
     const bool hasIndex=indexed.match(s).hasMatch();
     const bool uncertainProduct=word.confidence>=0 && word.confidence<35 && hasIndex &&
         s.size()<16 && (s.indexOf(';')>0 || s.indexOf(',')>0) && s.back().isLetter();
-    if (!named && !uncertainProduct && prose.match(s).hasMatch()) return {};
+    if (!named && !uncertainProduct && !repeatedCall && prose.match(s).hasMatch()) return {};
     const bool dots=ellipsis.match(s).hasMatch();
     const int h=line.height;
     const bool shortWord=s.size()<=5 && b.width()<=3*h;
@@ -229,10 +266,32 @@ QVector<QRegion> lineWindows(const QImage &gray, QVector<OcrWord> words, int hei
     std::ranges::stable_sort(words,{},[](const auto &w){return w.bounds.left();});
     const auto line=measureLine(gray,words,height);
     if (line.glyphs.isEmpty()) return {};
+    // This temporary word is only used for deciding the crop. Only the
+    // formula reader can supply the actual character in the document.
+    for (int i=words.size()-1; i>0; --i) {
+        const auto &left=words[i-1], &right=words[i];
+        if (left.text.endsWith('+') || right.text.startsWith('+')) continue;
+        const QRect gap(left.bounds.right()+1,line.baseline-line.height,
+                        right.bounds.left()-left.bounds.right()-1,line.height);
+        const auto plus=printedPlus(gray,line,gap);
+        if (plus.isEmpty()) continue;
+        OcrWord mark;
+        mark.block=left.block;
+        mark.paragraph=left.paragraph;
+        mark.line=left.line;
+        mark.bounds=plus;
+        mark.text=mark.originalText="+";
+        words.insert(i,mark);
+    }
     QVector<Token> tokens;
     for (int i=0;i<words.size();++i) {
         auto &w=words[i];
-        auto token=classify(gray,w,line);
+        // A damaged argument can look like prose (e.g. "g(Lifte)").
+        // The same function on both sides of '=' provides context.
+        static const QRegularExpression call(R"(^\p{L}\([\p{L}\d]{2,6}\)$)");
+        const bool repeatedCall=w.confidence>=0 && w.confidence<35 && i+2<words.size() &&
+            words[i+1].text=="=" && call.match(w.text).hasMatch() && words[i+2].text.startsWith(w.text.left(2));
+        auto token=classify(gray,w,line,repeatedCall);
         if (token.operand && w.text.size()==1 && w.text.front().isLetter()) {
             const int next=i+1<words.size() ? words[i+1].bounds.left() : gray.width();
             for (const auto &mark : line.glyphs) {
@@ -244,13 +303,25 @@ QVector<QRegion> lineWindows(const QImage &gray, QVector<OcrWord> words, int hei
         }
         tokens.append(token);
     }
+    // An isolated lower-case pair is often prose. An operand in a complete
+    // sum or delimited expression has stronger evidence from its neighbors.
+    for (const auto [first,last] : inlineExpressions(words)) {
+        for (int i=first; i<=last; ++i) {
+            auto &t=tokens[i];
+            const auto &s=words[i].text;
+            t.operand=true;
+            t.seed |= i==first;
+            t.linked=i<last;
+            t.depth=s.count('(')+s.count('[')+s.count('{')-s.count(')')-s.count(']')-s.count('}');
+        }
+    }
     QVector<QRegion> result;
     for (int first=0;first<words.size();++first) {
         if (!tokens[first].operand) continue;
         bool seed=tokens[first].seed;
         int depth=tokens[first].depth;
         int last=first;
-        while (last+1<words.size() && last-first<16) {
+        while (last+1<words.size() && (last-first<16 || tokens[last].linked)) {
             const auto &a=tokens[last], &b=tokens[last+1];
             if (!b.operand) break;
             const auto &left=words[last], &right=words[last+1];
@@ -274,7 +345,7 @@ QVector<QRegion> lineWindows(const QImage &gray, QVector<OcrWord> words, int hei
                 displacedNeighbor(line,left.bounds,right.bounds);
             if (gap>1.25*h && !bridge && (!a.endsOp || inkBox(gray,between).isEmpty())) break;
             const bool group=right.text.startsWith('(') && (a.call || a.seed ||
-                (left.text.size()==1 && left.text!="a" && left.text!="I"));
+                (left.text.size()==1 && left.text.front().isLetter() && left.text!="a" && left.text!="I"));
             const bool list=(left.text.endsWith(',') && (a.dots || b.dots || (a.seed && b.seed))) ||
                 (a.dots && b.seed) ||
                 (b.dots && a.seed && !left.text.endsWith('.'));
@@ -287,7 +358,7 @@ QVector<QRegion> lineWindows(const QImage &gray, QVector<OcrWord> words, int hei
             const bool times=(right.text=="x" && (a.call || left.text.endsWith(')')) &&
                 last+2<words.size() && (tokens[last+2].call || words[last+2].text.startsWith('('))) ||
                 (left.text=="x" && last>first && (b.call || right.text.startsWith('(')));
-            if (depth<=0 && !group && !bridge && !list && !operatorLink && !product && !times && !script) break;
+            if (depth<=0 && !a.linked && !group && !bridge && !list && !operatorLink && !product && !times && !script) break;
             if (depth<=0 && left.text.endsWith('.') && !a.dots) break;
             seed |= b.seed || bridge || group || operatorLink || script;
             depth+=b.depth;
@@ -306,7 +377,7 @@ QVector<QRegion> lineWindows(const QImage &gray, QVector<OcrWord> words, int hei
         // started after an opening delimiter or swallowed a neighboring term.
         if (depth<0 && text.contains(']') && !text.contains('[') && !text.endsWith(']')) continue;
         if (!std::ranges::any_of(text,[](QChar c){return c.isLetter();}) &&
-            !text.contains('=') && !text.contains(QChar(0x2211)) &&
+            !text.contains('=') && !text.contains('+') && !text.contains(QChar(0x2211)) &&
             !(text.contains("...") && text.count(',')>=2)) continue;
         if (first==last && ((text.size()<2 && !text.front().isLetter()) ||
             (text.size()==2 && QStringLiteral(",;:.").contains(text.back())) ||
@@ -389,6 +460,7 @@ bool plausiblePageFormula(const QVector<OcrWord> &words, const QVector<int> &spa
         latex.contains("\\begin") || latex.contains("\\text{")) return false;
     QString native;
     for (int i : span) native+=words[i].text;
+    if (!preservesInlineStructure(native,latex)) return false;
     static const QRegularExpression relation(R"([=≅≈≡≠≤≥→]|\\(?:doteq|equiv|cong|sim|simeq|approx|to|mapsto|leq|geq|neq|rightarrow)\b)");
     if (native.contains('=') && (!latex.contains(relation) || latex.trimmed().startsWith('=') ||
         latex.trimmed().endsWith('='))) return false;
