@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
+  <mime-type type="application/x-yagf-project">
+    <comment>YAGF OCR project</comment>
+    <sub-class-of type="application/json"/>
+    <icon name="io.github.andrei_b.YAGF"/>
+    <glob pattern="*.yagf.json" weight="90"/>
+  </mime-type>
+</mime-info>

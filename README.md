@@ -328,6 +328,15 @@ For a user-local install:
 cmake --install build --prefix "$HOME/.local"
 ```
 
+To open `*.yagf.json` projects in YAGF by default, refresh the desktop
+databases and set the handler for the YAGF project type.
+
+```sh
+update-mime-database "$HOME/.local/share/mime"
+update-desktop-database "$HOME/.local/share/applications"
+xdg-mime default io.github.andrei_b.YAGF.desktop application/x-yagf-project
+```
+
 Ensure `~/.local/bin` is on your desktop session's PATH. Build requirements are
 CMake 3.21+, a C++23 compiler, Qt 6.2+, and OpenCV 4.4+ with core, imgproc,
 features2d, and calib3d. Build `.deb` and AppImage artifacts with the scripts in

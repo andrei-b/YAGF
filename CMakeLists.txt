@@ -199,6 +199,8 @@ install(FILES models/inline-book-paired.onnx models/inline-script-stem.onnx
 install(PROGRAMS tools/export_layout_training.py DESTINATION ${CMAKE_INSTALL_BINDIR} RENAME yagf2-export-layout-training)
 install(FILES packaging/io.github.andrei_b.YAGF.desktop
         DESTINATION ${CMAKE_INSTALL_DATADIR}/applications)
+install(FILES packaging/io.github.andrei_b.YAGF.xml
+        DESTINATION ${CMAKE_INSTALL_DATADIR}/mime/packages)
 install(FILES resources/yagf.png
         DESTINATION ${CMAKE_INSTALL_DATADIR}/icons/hicolor/96x96/apps
         RENAME io.github.andrei_b.YAGF.png)
