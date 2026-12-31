@@ -17,6 +17,21 @@ namespace yagf::core {
 bool writeAtomicFile(const QString &path, const QByteArray &contents, QString *error,
                      const WriteProgress &progress)
 {
+    return writeAtomicStream(path, error, [&](const WriteChunk &write) {
+        constexpr qsizetype slice = 4 * 1024 * 1024;
+        const QByteArrayView data(contents);
+        for (qsizetype offset = 0; offset < data.size(); offset += slice) {
+            const auto length = std::min(slice, data.size() - offset);
+            if (!write(data.sliced(offset, length))) return false;
+            if (progress) progress(offset + length, data.size());
+        }
+        return true;
+    });
+}
+
+bool writeAtomicStream(const QString &path, QString *error,
+                       const std::function<bool(const WriteChunk &)> &produce)
+{
     const auto fail = [error](const QString &message) {
         if (error) *error = message;
         return false;
@@ -35,13 +50,15 @@ bool writeAtomicFile(const QString &path, const QByteArray &contents, QString *e
     });
 
     if (replacing && ::fchmod(file.handle(), existing.st_mode & 07777) != 0) return fail(systemError());
-    // Write in slices so a large project can report how far it got.
-    constexpr qint64 slice = 4 * 1024 * 1024;
-    for (qint64 offset = 0; offset < contents.size(); offset += slice) {
-        const qint64 length = std::min<qint64>(slice, contents.size() - offset);
-        if (file.write(contents.constData() + offset, length) != length) return fail(file.errorString());
-        if (progress) progress(offset + length, contents.size());
-    }
+    bool complete = true;
+    const WriteChunk write = [&](QByteArrayView bytes) {
+        if (complete && file.write(bytes.data(), bytes.size()) != bytes.size()) {
+            complete = false;
+            return fail(file.errorString());
+        }
+        return complete;
+    };
+    if (!produce(write) || !complete) return false;
     if (!file.flush()) return fail(file.errorString());
     if (::fsync(file.handle()) != 0) return fail(systemError());
     file.close();

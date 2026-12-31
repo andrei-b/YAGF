@@ -671,6 +671,12 @@ QJsonObject OcrDocument::toJson(bool includeRestoredPixels, bool includePages) c
 
 bool OcrDocument::fromJson(const QJsonObject &json, OcrDocument *result, QString *error)
 {
+    return fromJsonPages(json, 0, {}, result, error);
+}
+
+bool OcrDocument::fromJsonPages(const QJsonObject &json, qsizetype count, const PageReader &readPage,
+                                OcrDocument *result, QString *error)
+{
     auto fail = [error](const QString &message) { if (error) *error = message; return false; };
     int version = 0;
     if (!integer(json, QStringLiteral("schema_version"), &version) || (version != 1 && version != 2))
@@ -765,9 +771,19 @@ bool OcrDocument::fromJson(const QJsonObject &json, OcrDocument *result, QString
             parsed.pageSources.append({source["path"].toString(), number});
         }
     }
-    for (const auto &value : pageItems) {
-        if (!value.isObject()) return fail(QStringLiteral("Invalid page entry."));
-        const QJsonObject object = value.toObject();
+    if (readPage && (version != 2 || !pageItems.isEmpty() || count < 0 || count > parsed.totalPages))
+        return fail(QStringLiteral("Invalid external page list."));
+    const qsizetype pageCount = readPage ? count : pageItems.size();
+    for (qsizetype i = 0; i < pageCount; ++i) {
+        QJsonObject object;
+        if (readPage) {
+            auto item = readPage(i);
+            if (!item) return fail(item.error());
+            object = std::move(*item);
+        } else {
+            if (!pageItems.at(i).isObject()) return fail(QStringLiteral("Invalid page entry."));
+            object = pageItems.at(i).toObject();
+        }
         CoordinateFrames coordinateFrames;
         if(object.contains("recognition_frames")) {
             if(!object["recognition_frames"].isObject())return fail(QStringLiteral("Invalid recognition coordinate frames."));

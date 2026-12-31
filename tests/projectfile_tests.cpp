@@ -15,8 +15,107 @@
 #endif
 #include <cassert>
 #include <cstdio>
+#include <new>
 
 using namespace yagf::core;
+
+namespace {
+QByteArray readFile(const QString &path)
+{
+    QFile file(path);
+    assert(file.open(QIODevice::ReadOnly));
+    return file.readAll();
+}
+
+void writeFile(const QString &path, const QByteArray &contents)
+{
+    QFile file(path);
+    assert(file.open(QIODevice::WriteOnly | QIODevice::Truncate));
+    assert(file.write(contents) == contents.size());
+}
+
+void testStreamedProject(const QTemporaryDir &directory, OcrDocument book)
+{
+    const auto path = directory.filePath("stream.yagf.json");
+    // Include JSON punctuation, quotes, escaped backslashes and a page
+    // spanning multiple input buffers. None of the text delimits a page.
+    const QString text = QStringLiteral("}, { \"pages\": [{ \\ \n Пример ] ") +
+        QString(2 * 1024 * 1024, 'x') + QStringLiteral("\\\\\" }],{");
+    book.page(1)->words[0].text = text;
+    QString error;
+    assert(ProjectFile::save(path, book, &error));
+    const auto bytes = readFile(path);
+    const QJsonObject expected{{"project_version", 2}, {"document", book.toJson()}};
+    // A previous reader must still see an ordinary version 2 JSON file.
+    assert(QJsonDocument::fromJson(bytes).object() == expected);
+    OcrDocument loaded;
+    for (const auto &data : {bytes, QJsonDocument(expected).toJson(QJsonDocument::Indented),
+                             QJsonDocument(expected).toJson(QJsonDocument::Compact)}) {
+        writeFile(path, data);
+        assert(ProjectFile::load(path, &loaded, &error));
+        assert(loaded.pages.size() == book.pages.size());
+        assert(loaded.page(1)->words.first().text == text);
+        assert(loaded.page(2)->words.first().text == book.page(2)->words.first().text);
+        assert(loaded.context == book.context);
+    }
+
+    // A late validation error must neither replace the original nor leave
+    // a partial file behind, even after the first page was written.
+    const auto previous = readFile(path);
+    bool interrupted = false;
+    assert(!ProjectFile::save(path, book, &error, [&](int, ProjectFile::SaveStage stage) {
+        if (stage == ProjectFile::SaveStage::Writing) {
+            interrupted = true;
+            throw std::bad_alloc();
+        }
+    }));
+    assert(interrupted && error.contains("memory") && readFile(path) == previous);
+    error.clear();
+    for (int i = 0; i < 65; ++i) {
+        RecognitionResult evidence;
+        evidence.provenance.sourceToInput.sourceSize = QSizeF(100 + i, 100);
+        book.page(2)->recognitionEvidence.append(evidence);
+    }
+    QVector<int> written;
+    assert(!ProjectFile::save(path, book, &error, [&](int value, ProjectFile::SaveStage stage) {
+        if (stage == ProjectFile::SaveStage::Writing) written.append(value);
+    }));
+    assert(!error.isEmpty() && written.size() >= 2 && written.last() > written.first() && written.last() < 1000);
+    assert(readFile(path) == previous);
+    assert(QDir(directory.path()).entryList({"*.tmp"}, QDir::Files).isEmpty());
+
+    // Reject invalid separators, malformed nested data, duplicate page
+    // numbers and truncated input. Leave the caller's document intact.
+    const QByteArray prefix = "{\"project_version\":2,\"document\":{\"pages\":[";
+    const QByteArray suffix = "],\"schema_version\":2,\"source\":\"book.djvu\","
+                              "\"engine\":\"ocr\",\"language\":\"eng\",\"total_pages\":2}}";
+    const QByteArray page = "{\"number\":1,\"width\":10,\"height\":10,\"words\":[]}";
+    for (const auto &bad : {"," + page, page + ",", page + page, page + "," + page,
+                            page + ",{\"bad\":}", page + ",[{}]", page + ",{\"missing\":{"}) {
+        writeFile(path, prefix + bad + suffix);
+        error.clear();
+        assert(!ProjectFile::load(path, &loaded, &error) && !error.isEmpty());
+        assert(loaded.pages.size() == 2 && loaded.page(1)->words.first().text == text);
+    }
+    writeFile(path, prefix + page + suffix + "trailing");
+    assert(!ProjectFile::load(path, &loaded, &error));
+    // Let the key end at the header buffer boundary and split an escape
+    // between two page buffers. The quoted brace must stay inside the text.
+    const QByteArray header = "{\"document\":{";
+    const QByteArray key = "\"pages\":";
+    const QByteArray start = "{\"note\":\"";
+    const auto split = header + QByteArray(65536 - header.size() - key.size(), ' ') + key + "\n[" +
+        start + QByteArray(1024 * 1024 - start.size() - 1, 'q') + "\\\"}\"," + page.mid(1) +
+        "],\"schema_version\":2,\"source\":\"book.djvu\",\"engine\":\"ocr\",\"language\":\"eng\","
+        "\"total_pages\":2},\"project_version\":2}";
+    writeFile(path, split);
+    assert(ProjectFile::load(path, &loaded, &error) && loaded.pages.size() == 1);
+    book.pages.clear();
+    assert(ProjectFile::save(path, book, &error));
+    assert(ProjectFile::load(path, &loaded, &error));
+    assert(loaded.pages.isEmpty() && loaded.totalPages == 2);
+}
+}
 
 int main()
 {
@@ -84,6 +183,7 @@ int main()
                              QStringLiteral("Hallo"), QStringLiteral("Hallo!"), 90, true});
     original.totalPages = 2;
     original.replacePage(std::move(secondPage));
+    testStreamedProject(directory, original);
     QString error;
     if (!ProjectFile::save(path, original, &error)) {
         std::fprintf(stderr, "Project save failed: %s path=%s dir=%d\n", error.toUtf8().constData(),

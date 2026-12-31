@@ -35,7 +35,7 @@ public:
     // Newest copy left by a session that is no longer running.
     static std::optional<Snapshot> orphanedSnapshot(const QString &directory = defaultDirectory());
     static void removeSnapshot(const QString &snapshot);
-    static std::expected<QJsonObject, QString> readCheckpoint(const QString &snapshot, const QJsonObject &manifest);
+    static std::expected<OcrDocument, QString> readCheckpoint(const QString &snapshot, const QJsonObject &manifest);
 
     QString snapshotPath() const;
     bool save(const OcrDocument &document, const QString &originalProject, QString *error);

@@ -74,6 +74,16 @@ void testIncrementalCheckpoint(const QString &root)
     assert(restored.page(1)->language.isEmpty());
     assert(restored.page(2)->words.first().text == QStringLiteral("Edited"));
 
+    // A missing second page must not publish the first one to the caller.
+    const auto second = pages.filePath(updated.at(1).toObject().value("id").toString() + ".json");
+    const auto aside = second + ".keep";
+    assert(QFile::rename(second, aside));
+    restored.sourcePath = QStringLiteral("previous.pdf");
+    restored.pages.clear();
+    assert(!ProjectFile::load(checkpoint, &restored, &error) && !error.isEmpty());
+    assert(restored.sourcePath == QStringLiteral("previous.pdf") && restored.pages.isEmpty());
+    assert(QFile::rename(aside, second));
+
     book.removePage(2);
     assert(recovery.save(book, {}, &error));
     assert(pageFiles(checkpoint) == QJsonArray{updated[0]});

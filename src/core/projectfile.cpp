@@ -13,6 +13,7 @@
 #include <QSaveFile>
 
 #include <algorithm>
+#include <new>
 
 namespace yagf::core {
 
@@ -61,10 +62,97 @@ QString projectTarget(const QString &path)
     return canonical.isEmpty() ? info.symLinkTarget() : canonical;
 }
 
+struct PageRange {
+    qint64 offset;
+    qint64 size;
+};
+
+std::expected<QJsonObject, QString> parseObject(const QByteArray &bytes)
+{
+    QJsonParseError error;
+    const auto json = QJsonDocument::fromJson(bytes, &error);
+    if (error.error != QJsonParseError::NoError)
+        return std::unexpected(QStringLiteral("Invalid project JSON: %1").arg(error.errorString()));
+    if (!json.isObject()) return std::unexpected(QStringLiteral("Expected a JSON object in the project."));
+    return json.object();
+}
+
+// Older saves put some document fields after the pages. Locate the page
+// objects first so Qt can parse the metadata before we decode any pages.
+// Only find object boundaries here. Qt still parses every complete object.
+std::expected<QJsonObject, QString> readProject(QFile &file, QVector<PageRange> &pages)
+{
+    constexpr qint64 chunkSize = 1024 * 1024;
+    constexpr auto key = QByteArrayView("\"pages\":");
+    // Earlier projects can have a long page_sources list before pages.
+    QByteArray header;
+    qsizetype opening = -1;
+    while (opening < 0 && !file.atEnd()) {
+        const auto start = std::max<qsizetype>(0, header.size() - key.size() + 1);
+        const auto bytes = file.read(64 * 1024);
+        if (bytes.isEmpty()) return std::unexpected(file.errorString());
+        header.append(bytes);
+        opening = header.indexOf(key, start);
+    }
+    if (opening < 0) return parseObject(header);
+    opening += key.size();
+    for (;;) {
+        while (opening < header.size() && QByteArrayView(" \r\n\t").contains(header.at(opening))) ++opening;
+        if (opening < header.size() || file.atEnd()) break;
+        const auto bytes = file.read(64 * 1024);
+        if (bytes.isEmpty()) return std::unexpected(file.errorString());
+        header.append(bytes);
+    }
+    // Confirm this is document.pages by parsing a dummy element. Keep the
+    // standard parser for other layouts rather than guessing their structure.
+    if (opening == header.size() || header.at(opening) != '[')
+        return parseObject(header + file.readAll());
+    const auto probe = QJsonDocument::fromJson(header.first(opening + 1) + "0]}}").object();
+    if (probe.value("document").toObject().value("pages").toArray() != QJsonArray{0})
+        return parseObject(header + file.readAll());
+    header.truncate(opening + 1);
+    if (!file.seek(header.size())) return std::unexpected(file.errorString());
+
+    qint64 start = 0;
+    qint64 depth = 0;
+    bool quoted = false, escaped = false, expectPage = true;
+    while (!file.atEnd()) {
+        const qint64 offset = file.pos();
+        const auto bytes = file.read(chunkSize);
+        if (bytes.isEmpty()) return std::unexpected(file.errorString());
+        for (qsizetype i = 0; i < bytes.size(); ++i) {
+            const char c = bytes.at(i);
+            if (depth > 0) {
+                if (escaped) escaped = false;
+                else if (quoted && c == '\\') escaped = true;
+                else if (c == '"') quoted = !quoted;
+                else if (!quoted && c == '{') ++depth;
+                else if (!quoted && c == '}' && --depth == 0) {
+                    pages.append({start, offset + i + 1 - start});
+                    expectPage = false;
+                }
+                continue;
+            }
+            if (c == ' ' || c == '\t' || c == '\n' || c == '\r') continue;
+            if (c == '{' && expectPage) {
+                start = offset + i;
+                depth = 1;
+            } else if (c == ',' && !expectPage) {
+                expectPage = true;
+            } else if (c == ']' && (!expectPage || pages.isEmpty())) {
+                return parseObject(header + bytes.sliced(i) + file.readAll());
+            } else {
+                return std::unexpected(QStringLiteral("Invalid project page list."));
+            }
+        }
+    }
+    return std::unexpected(QStringLiteral("Incomplete project page list."));
+}
+
 }
 
 bool ProjectFile::save(const QString &path, const OcrDocument &document, QString *error,
-                       const SaveProgress &progress)
+                       const SaveProgress &progress) try
 {
     using enum SaveStage;
     const qsizetype pageCount = document.pages.size();
@@ -84,54 +172,70 @@ bool ProjectFile::save(const QString &path, const OcrDocument &document, QString
     };
     relativePath(stored.sourcePath);
     for (auto &source : stored.pageSources) relativePath(source.path);
-    const auto documentJson=stored.toJson();
-    report(progress, 100, 300, 1, 1, Preparing);
-    const QJsonArray pages = documentJson["pages"].toArray();
-    for (qsizetype i = 0; i < pages.size(); ++i) {
-        CoordinateFrames frames;
-        if(auto valid=frames.load(pages[i].toObject()["recognition_frames"].toObject());!valid) {
-            return fail(error, valid.error());
+    // Keep the version 2 JSON envelope, but never build the full book as a
+    // QJsonArray or keep a second, serialized copy of it in memory.
+    report(progress, 100, 150, 0, 1, Preparing);
+    auto metadata = stored.toJson(true, false);
+    metadata.remove("pages");
+    const QByteArray fields = QJsonDocument(metadata).toJson(QJsonDocument::Compact);
+    const auto stream = [&](const WriteChunk &write) {
+        if (!write("{\"project_version\":2,\"document\":{\"pages\":[\n")) return false;
+        report(progress, 150, 990, 0, pageCount, Writing);
+        for (qsizetype i = 0; i < pageCount; ++i) {
+            const auto page = OcrDocument::pageToJson(document.pages.at(i));
+            CoordinateFrames frames;
+            if (auto valid = frames.load(page.value("recognition_frames").toObject()); !valid)
+                return fail(error, valid.error());
+            if (i && !write(",\n")) return false;
+            if (!write(QJsonDocument(page).toJson(QJsonDocument::Compact))) return false;
+            report(progress, 150, 990, i + 1, pageCount, Writing);
         }
-        report(progress, 300, 400, i + 1, pages.size(), Checking);
-    }
-    const QJsonObject project{{"project_version", 2}, {"document", documentJson}};
-    const QByteArray bytes = QJsonDocument(project).toJson(QJsonDocument::Indented);
-    report(progress, 400, 550, 1, 1, Preparing);
-    const auto written = [&](qint64 done, qint64 total) { report(progress, 550, 990, done, total, Writing); };
-    if (!writeAtomicFile(target, bytes, error, written)) return false;
+        // The metadata object always includes schema_version and source.
+        return write("\n],") && write(QByteArrayView(fields).sliced(1)) && write("}\n");
+    };
+    if (!writeAtomicStream(target, error, stream)) return false;
     syncDirectory(QFileInfo(target).absoluteDir());
     report(progress, 990, 1000, 1, 1, Writing);
     return true;
+} catch (const std::bad_alloc &) {
+    return fail(error, QStringLiteral("Not enough memory to save the project."));
 }
 
-bool ProjectFile::load(const QString &path, OcrDocument *document, QString *error)
+bool ProjectFile::load(const QString &path, OcrDocument *document, QString *error) try
 {
     QFile file(path);
     if (!file.open(QIODevice::ReadOnly)) {
         if (error) *error = file.errorString();
         return false;
     }
-    QJsonParseError parseError;
-    const QJsonDocument json = QJsonDocument::fromJson(file.readAll(), &parseError);
-    if (parseError.error != QJsonParseError::NoError || !json.isObject()) {
-        if (error) *error = QStringLiteral("Invalid project JSON: %1").arg(parseError.errorString());
-        return false;
-    }
-    const QJsonObject root = json.object();
-    QJsonObject contents;
+    QVector<PageRange> pages;
+    const auto project = readProject(file, pages);
+    if (!project) return fail(error, project.error());
+    const auto &root = *project;
+    OcrDocument parsed;
     if (root.contains("recovery_checkpoint_version")) {
         auto checkpoint = SessionRecovery::readCheckpoint(projectTarget(path), root);
         if (!checkpoint) return fail(error, checkpoint.error());
-        contents = std::move(*checkpoint);
+        parsed = std::move(*checkpoint);
     } else {
         const int version = root.value("project_version").toInt();
         if ((version != 1 && version != 2) || !root.value("document").isObject())
             return fail(error, QStringLiteral("Unsupported project version or missing document."));
-        contents = root.value("document").toObject();
+        const auto metadata = root.value("document").toObject();
+        if (pages.isEmpty()) {
+            if (!OcrDocument::fromJson(metadata, &parsed, error)) return false;
+        } else {
+            const auto readPage = [&](qsizetype index) -> std::expected<QJsonObject, QString> {
+                const auto range = pages.at(index);
+                if (!file.seek(range.offset)) return std::unexpected(file.errorString());
+                const auto data = file.read(range.size);
+                if (data.size() != range.size)
+                    return std::unexpected(QStringLiteral("Could not read the entire project page."));
+                return parseObject(data);
+            };
+            if (!OcrDocument::fromJsonPages(metadata, pages.size(), readPage, &parsed, error)) return false;
+        }
     }
-    OcrDocument parsed;
-    if (!OcrDocument::fromJson(contents, &parsed, error))
-        return false;
     const auto absolutePath = [&](QString &source) {
         if (QDir::isRelativePath(source))
             source = QDir(QFileInfo(projectTarget(path)).absolutePath()).absoluteFilePath(source);
@@ -141,6 +245,8 @@ bool ProjectFile::load(const QString &path, OcrDocument *document, QString *erro
     if (!document) return fail(error, QStringLiteral("No output document."));
     *document = std::move(parsed);
     return true;
+} catch (const std::bad_alloc &) {
+    return fail(error, QStringLiteral("Not enough memory to open the project."));
 }
 
 bool ProjectFile::savePortable(const QString &directory, const OcrDocument &document, QString *error,

@@ -10,6 +10,7 @@
 #include <QSet>
 #include <QStandardPaths>
 #include <QUuid>
+#include <new>
 
 namespace yagf::core {
 namespace {
@@ -96,8 +97,8 @@ void SessionRecovery::removeSnapshot(const QString &snapshot)
     QFile::remove(lockPathFor(snapshot));
 }
 
-std::expected<QJsonObject, QString> SessionRecovery::readCheckpoint(const QString &snapshot,
-                                                                   const QJsonObject &manifest)
+std::expected<OcrDocument, QString> SessionRecovery::readCheckpoint(const QString &snapshot,
+                                                                  const QJsonObject &manifest)
 {
     auto document = manifest.value("document").toObject();
     const auto files = manifest.value("page_files");
@@ -107,13 +108,12 @@ std::expected<QJsonObject, QString> SessionRecovery::readCheckpoint(const QStrin
         total < 0 || !files.isArray() || references.size() > total)
         return std::unexpected(QStringLiteral("Invalid recovery checkpoint."));
 
-    QJsonArray pageItems;
     QSet<int> pageNumbers;
     const QDir pages = pagesFor(snapshot);
     if (QFileInfo(pages.absolutePath()).isSymLink())
         return std::unexpected(QStringLiteral("Invalid recovery page directory."));
-    for (const auto &value : references) {
-        const auto entry = value.toObject();
+    const auto readPage = [&](qsizetype index) -> std::expected<QJsonObject, QString> {
+        const auto entry = references.at(index).toObject();
         const int number = entry.value("number").toInt();
         const QString fileId = entry.value("id").toString();
         const QUuid uuid = QUuid::fromString(fileId);
@@ -130,10 +130,14 @@ std::expected<QJsonObject, QString> SessionRecovery::readCheckpoint(const QStrin
         if (page.value("number").toInt() != number)
             return std::unexpected(QStringLiteral("Invalid recovery page %1.").arg(number));
         pageNumbers.insert(number);
-        pageItems.append(page);
-    }
-    document.insert("pages", pageItems);
-    return document;
+        return page;
+    };
+    document.insert("pages", QJsonArray{});
+    OcrDocument parsed;
+    QString error;
+    if (!OcrDocument::fromJsonPages(document, references.size(), readPage, &parsed, &error))
+        return std::unexpected(error);
+    return parsed;
 }
 
 QString SessionRecovery::snapshotPath() const
@@ -158,7 +162,7 @@ bool SessionRecovery::ensureLocked(QString *error)
     return true;
 }
 
-bool SessionRecovery::save(const OcrDocument &document, const QString &originalProject, QString *error)
+bool SessionRecovery::save(const OcrDocument &document, const QString &originalProject, QString *error) try
 {
     if (!ensureLocked(error)) return false;
     const QString snapshot = snapshotPath();
@@ -231,6 +235,8 @@ bool SessionRecovery::save(const OcrDocument &document, const QString &originalP
         savedOrigin = origin;
     }
     return true;
+} catch (const std::bad_alloc &) {
+    return fail(error, QStringLiteral("Not enough memory to write the recovery copy."));
 }
 
 void SessionRecovery::discard()

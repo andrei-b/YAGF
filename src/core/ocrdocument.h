@@ -9,6 +9,8 @@
 #include "recognitionhistory.h"
 #include "layouttraining.h"
 
+#include <expected>
+#include <functional>
 #include <optional>
 #include <span>
 #include <QJsonArray>
@@ -190,6 +192,11 @@ public:
     QString nativeOcrUrl; // Validated model endpoint; authentication remains session-only.
 
     static bool fromJson(const QJsonObject &json, OcrDocument *result, QString *error);
+    // Load external pages through the same validation as inline JSON. The
+    // metadata contains an empty pages array and the reader supplies each page.
+    using PageReader = std::function<std::expected<QJsonObject, QString>(qsizetype)>;
+    static bool fromJsonPages(const QJsonObject &metadata, qsizetype count, const PageReader &readPage,
+                              OcrDocument *result, QString *error);
     OcrPage *page(int number);
     [[nodiscard]] const OcrPage *page(int number) const;
     void replacePage(OcrPage replacement);
