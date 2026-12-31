@@ -1,6 +1,7 @@
 #include "inlineexpression.h"
 #include "compactassignment.h"
 
+#include <QMap>
 #include <QRegularExpression>
 #include <algorithm>
 
@@ -19,7 +20,28 @@ namespace {
 constexpr int maxWords = 20;
 const QString opening = QStringLiteral("([{");
 const QString closing = QStringLiteral(")]}");
-const QString operators = QStringLiteral("+−-±×·*/=≠≤≥∈∉⊂⊆∪∩→↦<>_^");
+const QString binary = QStringLiteral("−±×·≠≤≥∈∉⊂⊆∪∩→↦≈≅≡<>");
+const QString operators = binary + QStringLiteral("+-*/=_^");
+
+QString visibleOperators(QString text)
+{
+    static const QMap<QString,QString> signs{
+        {"to","→"},{"rightarrow","→"},{"longrightarrow","→"},{"mapsto","↦"},
+        {"in","∈"},{"notin","∉"},{"subset","⊂"},{"subseteq","⊆"},{"cup","∪"},{"cap","∩"},
+        {"cdot","·"},{"times","×"},{"pm","±"},{"le","≤"},{"leq","≤"},{"ge","≥"},{"geq","≥"},
+        {"ne","≠"},{"neq","≠"},{"approx","≈"},{"cong","≅"},{"equiv","≡"},{"lt","<"},{"gt",">"},
+        {"sim","∼"},{"simeq","≃"},{"doteq","≐"}};
+    static const QRegularExpression command(R"(\\([a-zA-Z]+))");
+    auto matches=command.globalMatch(text);
+    QString result;
+    qsizetype start=0;
+    while (matches.hasNext()) {
+        const auto m=matches.next();
+        result+=text.mid(start,m.capturedStart()-start)+signs.value(m.captured(1),m.captured());
+        start=m.capturedEnd();
+    }
+    return inlineMathSurface(result+text.mid(start));
+}
 
 bool delimiter(QChar c, QString &expected)
 {
@@ -47,7 +69,7 @@ int expressionEnd(const QVector<core::OcrWord> &words, int first, int anchor, co
     QString expected;
     QChar previous;
     int best=-1, size=0;
-    bool plus=false, group=false, evidence=false, letter=false, relation=false;
+    bool plus=false, group=false, evidence=false, letter=false, relation=false, joined=false;
     for (int j=first; j<words.size() && j<first+maxWords; ++j) {
         const auto &word=words[j];
         const auto &s=j==anchor ? math : word.text;
@@ -89,8 +111,12 @@ int expressionEnd(const QVector<core::OcrWord> &words, int first, int anchor, co
                     if (relation) return best;
                     relation=true;
                 }
-                plus |= c=='+' && (previous.isLetterOrNumber() || closing.contains(previous) ||
-                    QStringLiteral("’′'").contains(previous));
+                const bool operand=previous.isLetterOrNumber() || closing.contains(previous) ||
+                    QStringLiteral("’′'").contains(previous);
+                plus |= c=='+' && operand;
+                // A separated minus can connect two terms. A hyphen
+                // internal to an OCR word is often ordinary prose.
+                joined |= operand && (binary.contains(c) || c=='=' || (c=='-' && s.size()==1));
                 evidence=true;
             } else if (c.isLetterOrNumber()) {
                 letter |= c.isLetter();
@@ -100,7 +126,7 @@ int expressionEnd(const QVector<core::OcrWord> &words, int first, int anchor, co
             previous=c;
         }
         if (expected.isEmpty() && !operators.contains(previous) &&
-            (plus || (letter && group && evidence))) best=j;
+            (plus || (letter && (joined || (group && evidence))))) best=j;
         if (stop) break;
     }
     return best;
@@ -128,8 +154,8 @@ InlineExpression surroundingExpression(const QVector<core::OcrWord> &words, int 
 {
     // Keep the seed's exposed operators and delimiters. Its internal
     // typesetting and command names are already recognized as math.
-    static const QRegularExpression term(R"([^()[\]{}+=,;:]+)");
-    const auto math=inlineMathSurface(latex).replace(term,"X");
+    static const QRegularExpression term(R"([^()[\]{}+=,;:−±×·≠≤≥∈∉⊂⊆∪∩→↦≈≅≡<>]+)");
+    const auto math=visibleOperators(latex).replace(term,"X");
     for (int first=std::max(0,anchor-maxWords+1); first<=anchor; ++first) {
         if (words[first].line!=words[anchor].line) continue;
         const int last=expressionEnd(words,first,anchor,math);
@@ -140,7 +166,6 @@ InlineExpression surroundingExpression(const QVector<core::OcrWord> &words, int 
 
 bool preservesInlineStructure(const QString &native, const QString &latex)
 {
-    if (!native.contains('+') && !native.contains('[') && !native.contains('{') && !native.contains('(')) return true;
     const auto structure=[](const QString &text) {
         QString expected, marks;
         for (const auto c : text) {
@@ -149,7 +174,20 @@ bool preservesInlineStructure(const QString &native, const QString &latex)
         }
         return expected.isEmpty() ? marks : QString{};
     };
-    const auto visible=inlineMathSurface(latex);
+    const auto visible=visibleOperators(latex);
+    // Text OCR often flattens a relation such as \cong to an equals sign.
+    // Require a relation with operands while allowing the specialist to
+    // recover its actual shape.
+    if (native.contains('=')) {
+        static const QRegularExpression relation(R"((?<=[^=([{])[=≅≈≡≠≤≥→↦∼≃≐](?=[^=)\]}.,;:]))");
+        if (visible.count(relation)<native.count('=')) return false;
+    }
+    for (const auto sign : binary) {
+        if (!native.contains(sign)) continue;
+        const auto rendered=sign==QChar(0x2212) ? QString(visible).replace('-',sign) : visible;
+        if (rendered.count(sign)<native.count(sign) || rendered.startsWith(sign) || rendered.endsWith(sign))
+            return false;
+    }
     const auto marks=structure(native);
     if (!marks.isEmpty() && structure(visible)!=marks) return false;
     if (native.contains('+')) {

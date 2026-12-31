@@ -178,6 +178,33 @@ that support formula recognition.
   line readers handle the remaining equations. Unresolved crops with ink
   can retry locally with Rapid LaTeX OCR if installed in the same environment.
 
+For small inline crops on an unmodified PDF or DjVu page, YAGF can render
+the source again at twice the page resolution. It retains the page coordinates
+and masks. The extra view is optional and limited to 24 million pixels per
+page. A higher rendering resolution cannot restore details missing from a scan.
+With a FastIMR build that provides `InlineVerifier.recover`, the inline path
+also checks raised marks, accents and stacked indices before local fallback.
+
+During batch recognition the [visual model](docs/benchmarks/book-glyphs.md)
+keeps samples of the book's typeface from reviewed words and confident
+readings. It checks printed indices first, then shrinks full-size letters
+to the height of the unknown mark. Clear matches on two other pages can restore missing
+script formatting when the characters already agree with the reader.
+For confusions such as `T(x)` versus `T(z)` or `L` versus `Z`, the visual
+model offers a review suggestion and keeps the original text. The model
+uses a fixed set of examples during the second pass so that suggestions
+cannot reinforce themselves.
+
+To teach the book model a recurring symbol, correct and mark it reviewed,
+then include that page in batch recognition with the other pages of the book.
+Keep the page dimensions and cropping consistent. A close match to one
+reviewed example on a different page can prompt a suggestion for an index
+or a letter's case. Samples stay in memory while the document is open.
+
+The bundled paired reader also uses `inline-detail.onnx` to check small
+letters at two ink thresholds. A script correction must already be among
+the reader's candidates and agree with the printed position.
+
 FastIMR 0.6.0 can retry long chains with missing operators and check
 uncertain terms in nested displays using a model trained on whole formulas.
 Its glyph classifier checks Fraktur, blackboard bold and calligraphic

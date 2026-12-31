@@ -38,8 +38,45 @@
 
 #include <algorithm>
 #include <cmath>
+#include <mutex>
 
 namespace yagf::processing {
+
+namespace {
+struct InlineRender {
+    std::once_flag attempted;
+    QImage pixels;
+};
+
+void prepareInlineDetail(OcrOptions &options, const QImage &input, const QString &path, int page)
+{
+    const auto size = input.size() * 2;
+    if (qint64(size.width()) * size.height() > 24000000) return;
+    options.inlineOriginal = input;
+    options.inlineDetail = [cache=std::make_shared<InlineRender>(), path, page, size](std::stop_token stop) {
+        std::call_once(cache->attempted, [&] {
+            QTemporaryDir dir;
+            if (!dir.isValid() || stop.stop_requested()) return;
+            const auto render = pagePreviewCommand(path, page, dir.filePath("detail"), size, QRect({},size));
+            QProcess process;
+            process.start(render.program, render.arguments);
+            QElapsedTimer timer;
+            timer.start();
+            while (!process.waitForFinished(50) && process.state()!=QProcess::NotRunning) {
+                if (stop.stop_requested() || timer.elapsed()>5000) {
+                    process.kill();
+                    process.waitForFinished();
+                    return;
+                }
+            }
+            if (process.exitStatus()!=QProcess::NormalExit || process.exitCode()!=0) return;
+            QImageReader reader(render.outputPath);
+            if (reader.size()==size) cache->pixels=reader.read().convertToFormat(QImage::Format_Grayscale8);
+        });
+        return cache->pixels;
+    };
+}
+}
 
 // Compare the processed pixels, excluding any uninitialized scanline padding.
 static QByteArray scanHash(const QImage &image)
@@ -480,6 +517,7 @@ void DocumentProcessor::startOcrImage(const QString &path, const QImage &image,
     auto savedCoordinates=batch?batchCoordinates:(savedPage?savedPage->coordinates:core::CoordinatePipeline{});
     auto preprocessing=batch?batchPages.at(batchIndex).preprocessing:(savedPage?savedPage->preprocessing:core::PreprocessSettings{});
     const QString sourcePath=book?book->sourceForPage(options.pageNumber).path:path;
+    const int sourceNumber=sourcePage(options.pageNumber);
     const int savedDpi = savedPage ? savedPage->renderDpi : jobDpi;
     if (book && engine->id() == "tesseract") {
         options.language = TesseractEngine::modelLanguage(options.language);
@@ -506,10 +544,12 @@ void DocumentProcessor::startOcrImage(const QString &path, const QImage &image,
     const bool localText = engine->id() == "tesseract";
     const bool rawOutput = !tableService && localText && book && book->useRawOcrOutput;
     options.refineInlineScripts = !rawOutput && !splitOnly;
-    if (options.refineInlineScripts && (!bookSubscripts.examples.isEmpty() || !bookSubscripts.powers.isEmpty())) {
+    if (options.refineInlineScripts && (!bookSubscripts.glyphs.empty() ||
+            !bookSubscripts.examples.isEmpty() || !bookSubscripts.powers.isEmpty())) {
         // Freeze independent evidence before starting any parallel reading.
         // Even a cropped or rescaled rerun must never confirm its own page.
         auto refs = std::make_shared<BookSubscripts>();
+        refs->glyphs = bookSubscripts.glyphs; // A lookup always excludes the target page.
         const auto otherPage = [&](const auto &ref) { return ref.page != options.pageNumber; };
         std::ranges::copy_if(bookSubscripts.examples, std::back_inserter(refs->examples), otherPage);
         std::ranges::copy_if(bookSubscripts.powers, std::back_inserter(refs->powers), otherPage);
@@ -574,7 +614,7 @@ void DocumentProcessor::startOcrImage(const QString &path, const QImage &image,
     const bool mathProject = pageScan && book && hasMathContent(*book);
     const auto layoutBase = (deskewLayout || pageScan || options.refineInlineScripts) && savedPage ? *savedPage : core::OcrPage{};
     const auto rawPath = pagedSource ? pageFile(options.pageNumber) : sourcePath;
-    ocrWatcher.setFuture(QtConcurrent::run([this, path, image, options, region, token, formulaRegions, pagedSource, jobDpi, savedImageSize, savedDpi, batch, blocks, smart, automatic, localText, splitOnly, selected, rawOutput, symbolRules, unicodeFormulas, layoutService, automaticLayout, deferredCompanions, parallelFormulas, savedCoordinates, preprocessing, sourcePath, rawPath, layoutBase, deskewLayout, tableService, pageScan, mathProject, subscripts=bookSubscripts, vocabulary=batchVocabulary]() mutable {
+    ocrWatcher.setFuture(QtConcurrent::run([this, path, image, options, region, token, formulaRegions, pagedSource, jobDpi, savedImageSize, savedDpi, batch, blocks, smart, automatic, localText, splitOnly, selected, rawOutput, symbolRules, unicodeFormulas, layoutService, automaticLayout, deferredCompanions, parallelFormulas, savedCoordinates, preprocessing, sourcePath, sourceNumber, rawPath, layoutBase, deskewLayout, tableService, pageScan, mathProject, subscripts=bookSubscripts, vocabulary=batchVocabulary]() mutable {
         const auto startedUtc=QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs);
         QElapsedTimer elapsed;elapsed.start();QImage auditInput;core::OcrPage auditPage;
         auto perform=[&]() -> OcrJobResult {
@@ -682,6 +722,9 @@ void DocumentProcessor::startOcrImage(const QString &path, const QImage &image,
             input.setDotsPerMeterX(qRound(dpi / 0.0254));
             input.setDotsPerMeterY(qRound(dpi / 0.0254));
         }
+        if (pagedSource && region.isEmpty() && preprocessing.isIdentity() && options.refineInlineScripts &&
+            selectedInlineService && selectedInlineService->provider=="fastimr")
+            prepareInlineDetail(options,input,sourcePath,sourceNumber);
         QVector<QRegion> comparisonAreas;
         QImage comparisonImage=input;
         if (selected.isEmpty()) {
@@ -975,18 +1018,22 @@ void DocumentProcessor::reviewNextBatchPage()
 {
     if (batchPages.isEmpty()) return;
     // Review against a frozen snapshot. Never feed repairs back into the book.
-    while (book && (!bookSubscripts.examples.isEmpty() || !bookSubscripts.powers.isEmpty() ||
+    while (book && (!bookSubscripts.glyphs.empty() || !bookSubscripts.examples.isEmpty() || !bookSubscripts.powers.isEmpty() ||
                     !bookSubscripts.runs.isEmpty()) && reviewIndex<batchPages.size()) {
         const int number=batchPages.at(reviewIndex++).number;
         const auto *saved=book->page(number);
         if (!saved || !batchScans.contains(number) || saved->words.isEmpty()) continue;
         auto scan=batchScans.take(number);
         const bool earlier=reviewIndex<batchPages.size();
-        if (!earlier && scan.pairs.isEmpty()) continue;
+        const bool reviewSymbols=!bookSubscripts.glyphs.empty() && BookGlyphModel::hasCandidates(*saved);
+        const bool reviewPatterns=earlier && (!bookSubscripts.examples.isEmpty() ||
+            !bookSubscripts.powers.isEmpty() || !bookSubscripts.runs.isEmpty());
+        if (!reviewPatterns && scan.pairs.isEmpty() && !reviewSymbols) continue;
         const auto path=isPagedSource(sourcePath(number)) ? pageFile(number) : sourcePath(number);
         job=Job::BatchReview;
         ocrStop=std::stop_source{};
-        auto review=[page=*saved, path, scan=std::move(scan), earlier, dictionary=bookSubscripts, unicode=book->unicodeFormulas,
+        auto review=[page=*saved, path, scan=std::move(scan), reviewPatterns, reviewSymbols,
+                     dictionary=bookSubscripts, unicode=book->unicodeFormulas,
                      token=ocrStop.get_token()]() mutable {
             OcrJobResult result;
             QImageReader reader(path);
@@ -996,10 +1043,12 @@ void DocumentProcessor::reviewNextBatchPage()
             const auto image=ImageProcessor::apply(source,page.preprocessing);
             if (!image || image->size()!=QSize(page.width,page.height) || scanHash(*image)!=scan.hash) return result;
             const auto original=page;
-            const bool patterns=earlier && revisitInlinePatterns(page,*image,dictionary,unicode,token);
+            const bool patterns=reviewPatterns && revisitInlinePatterns(page,*image,dictionary,unicode,token);
             const bool pairs=revisitInlinePairs(page,*image,dictionary,scan.pairs,token);
-            const bool scripts=earlier && revisitSubscripts(page,*image,dictionary,token);
-            if (!token.stop_requested() && (pairs || scripts || patterns)) {
+            const bool scripts=reviewPatterns && revisitSubscripts(page,*image,dictionary,token);
+            const bool symbols=reviewSymbols && dictionary.glyphs.suggestSymbols(
+                page,image->convertToFormat(QImage::Format_Grayscale8),token);
+            if (!token.stop_requested() && (pairs || scripts || patterns || symbols)) {
                 core::attachRecognitionCoordinates(page);
                 result.beforeReview=original;
                 result.outcome=std::move(page);

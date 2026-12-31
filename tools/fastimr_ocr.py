@@ -90,7 +90,22 @@ def same_styled_notation(text, plain):
 
 def book_choice(reading, hint):
     """The book can corroborate an actual candidate, never supply new text."""
-    if (not hint or not re.fullmatch(r"[a-zA-Z][_^][a-zA-Z0-9]", hint)
+    if isinstance(hint, dict):
+        mark = hint.get("mark")
+        original = re.fullmatch(r"([a-zA-Z])([_^])\{([a-zA-Z0-9])\}", reading.latex)
+        if (not isinstance(mark, str) or not re.fullmatch(r"[_^][a-zA-Z0-9]", mark)
+                or not original or original[2] != mark[0] or reading.math_score < .98
+                or original[3].isdigit() or original[3].lower() == mark[1].lower()):
+            return None
+        # A shape-only match cannot change the base or overturn a clear
+        # first choice. Require an independently competitive alternative.
+        target = original[1] + mark[0] + "{" + mark[1] + "}"
+        if reading.confidence < .70:
+            for choice in reading.alternatives:
+                if choice.latex == target and choice.confidence >= max(.50, reading.confidence-.08):
+                    return choice
+        return None
+    if (not isinstance(hint, str) or not re.fullmatch(r"[a-zA-Z][_^][a-zA-Z0-9]", hint)
             or reading.math_score < .98 or reading.confidence >= .70):
         return None
     target = hint[:2] + "{" + hint[2] + "}"
@@ -175,8 +190,24 @@ def fallback(path, boxes, entries, pending, deadline):
             entries[i]["error"] = reading["error"]
 
 
+def source_crops(directory, start, originals, deadline):
+    """Only accept the exact 2x crops supplied by the page renderer."""
+    details = {}
+    if directory:
+        for i, original in originals.items():
+            if time.monotonic() >= deadline:
+                break
+            try:
+                with Image.open(directory / f"detail-{start+i}.png") as crop:
+                    if crop.size == (2*original.width, 2*original.height):
+                        details[i] = crop.convert("L")
+            except OSError:
+                continue
+    return details
+
+
 def recognize(readers, image, boxes, deadline, retry_path=None, *,
-              book_pairs=None, verifier=None, spatial=None):
+              book_pairs=None, verifier=None, spatial=None, detail=None):
     results = []
     for start in range(0, len(boxes), 32):
         batch = boxes[start:start + 32]
@@ -192,6 +223,7 @@ def recognize(readers, image, boxes, deadline, retry_path=None, *,
                 crops[i] = crop.crop(bounds)
                 originals[i] = crop
         pending = list(crops)
+        details = source_crops(detail, start, originals, deadline) if "inline" in readers else {}
         alternatives = {}
         compact = {}
         uncertain = {}
@@ -202,8 +234,34 @@ def recognize(readers, image, boxes, deadline, retry_path=None, *,
             # Trimming first can lose the faint edge of a small Greek letter.
             inputs = originals if mode == "expression" else crops
             readings = reader.recognize_many(inputs[i] for i in pending)
+            extra = {}
+            if mode == "expression" and details and time.monotonic() < deadline:
+                missing = [i for i, reading in zip(pending, readings, strict=True)
+                           if i in details and (not reading or reading.confidence < .80)]
+                if missing:
+                    extra = dict(zip(missing, reader.recognize_many(details[i] for i in missing), strict=True))
             retry = []
             for i, reading in zip(pending, readings, strict=True):
+                if mode == "expression" and "inline" in readers and time.monotonic() < deadline:
+                    # Older FastIMR distributions only expose check().
+                    if verifier and hasattr(type(verifier), "recover"):
+                        text = reading.latex if reading else ""
+                        recovered = verifier.recover(originals[i], text)
+                        if i in details:
+                            high = verifier.recover(details[i], text)
+                            if high and (not recovered or high[0] == recovered[0]):
+                                recovered = high
+                            elif high:
+                                recovered = None
+                        if recovered and recovered[0] != text:
+                            entries[i].update(text=recovered[0], confidence=recovered[1],
+                                              mode=mode, verification="marks")
+                            continue
+                    second = extra.get(i)
+                    if second and second.confidence >= .92 and (not reading or second.latex == reading.latex):
+                        entries[i].update(text=second.latex, confidence=second.confidence,
+                                          mode=mode, verification="source")
+                        continue
                 # Old line logits can give very high scores to flattened,
                 # out-of-vocabulary notation. Prefer a general model there.
                 wide = crops[i].width > 7*crops[i].height
@@ -277,6 +335,7 @@ def main():
     parser.add_argument("--spelling", action="store_true")
     parser.add_argument("--local-fallback", action="store_true")
     parser.add_argument("--book-pairs", type=Path)
+    parser.add_argument("--detail", type=Path)
     args = parser.parse_args()
     deadline = time.monotonic() + args.time_budget
     try:
@@ -309,7 +368,7 @@ def main():
             if args.local_fallback and os.environ.get("YAGF_FASTIMR_SPATIAL_RETRY", "1") != "0":
                 spatial = SpatialRetry(Reader)
         results = recognize(readers, image, boxes, deadline, retry_path,
-                            book_pairs=book_pairs, verifier=verifier, spatial=spatial)
+                            book_pairs=book_pairs, verifier=verifier, spatial=spatial, detail=args.detail)
         print(json.dumps(results, allow_nan=False))
 
 

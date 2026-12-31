@@ -268,6 +268,38 @@ std::expected<core::OcrPage, OcrError> MathOcrEngine::recognizeBoxes(
     else if (fastImr) {
         if (auto result = prepareScript("math_ocr.py"); !result) return std::unexpected(result.error());
         arguments << "--local-fallback";
+        if (inlineOnly && options.inlineDetail && options.inlineOriginal.size()==image.size() && timeBudgetMs>=10000) {
+            QElapsedTimer preparing;
+            preparing.start();
+            QImage detail;
+            bool saved=false;
+            for (qsizetype i=0; i<boxes.size(); ++i) {
+                const auto box=boxes[i];
+                if (stop.stop_requested()) return std::unexpected(OcrError{{},true});
+                if (box.height()>32 || box.width()>8*box.height() || !image.rect().contains(box)) continue;
+                if (detail.isNull()) {
+                    detail=options.inlineDetail(stop);
+                    if (detail.size()!=image.size()*2) break;
+                }
+                auto crop=detail.copy(QRect(box.topLeft()*2,box.size()*2)).convertToFormat(QImage::Format_Grayscale8);
+                if (crop.isNull()) continue;
+                // Preserve exclusions from polygonal blocks and neighboring
+                // words. Never put masked ink back into the larger view.
+                if (image.cacheKey()!=options.inlineOriginal.cacheKey()) {
+                    for (int y=0; y<box.height(); ++y)
+                        for (int x=0; x<box.width(); ++x) {
+                            const auto p=box.topLeft()+QPoint(x,y);
+                            if (image.pixel(p)==options.inlineOriginal.pixel(p)) continue;
+                            for (int dy=0; dy<2; ++dy)
+                                crop.scanLine(2*y+dy)[2*x]=crop.scanLine(2*y+dy)[2*x+1]=255;
+                        }
+                }
+                saved |= crop.save(temporary.filePath(QStringLiteral("detail-%1.png").arg(i)));
+            }
+            if (saved) arguments << "--detail" << temporary.path();
+            timeBudgetMs=std::max(1,timeBudgetMs-int(preparing.elapsed()));
+            arguments[arguments.indexOf("--time-budget")+1]=QString::number(timeBudgetMs/1000.);
+        }
         if (inlineOnly && options.inlineBook && !boxes.isEmpty()) {
             const auto gray = image.convertToFormat(QImage::Format_Grayscale8);
             QJsonObject hints;
@@ -277,6 +309,11 @@ std::expected<core::OcrPage, OcrError> MathOcrEngine::recognizeBoxes(
                 if (box.width() > 3 * box.height()) continue;
                 const auto pair = bookPairCandidate(gray, box, {}, options.pageNumber, *options.inlineBook);
                 if (!pair.isEmpty()) hints.insert(QString::number(i), pair);
+                else {
+                    const auto glyph=options.inlineBook->glyphs.match(gray,box,options.pageNumber,{});
+                    if (glyph && glyph.strong)
+                        hints.insert(QString::number(i),QJsonObject{{"mark",QString(glyph.role)+glyph.index}});
+                }
             }
             if (!hints.isEmpty()) {
                 QFile file(temporary.filePath("pairs.json"));
@@ -287,6 +324,7 @@ std::expected<core::OcrPage, OcrError> MathOcrEngine::recognizeBoxes(
             }
         }
     }
+    if (stop.stop_requested()) return std::unexpected(OcrError{{},true});
     if (!fastImr) arguments << "--crop-timeout" << QString::number(cropTimeout);
     QByteArray diagnostics,progressBytes;
     const auto report=[&] {

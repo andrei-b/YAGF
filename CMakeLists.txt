@@ -114,6 +114,7 @@ add_library(yagf_ocr STATIC
     src/processing/pageformulas.cpp src/processing/pageformulas.h
     src/processing/inlinesymbols.cpp src/processing/inlinesymbols.h
     src/processing/pagesymbols.cpp src/processing/pagesymbols.h
+    src/processing/bookglyphmodel.cpp src/processing/bookglyphmodel.h
     src/processing/scriptanalysis.cpp src/processing/scriptanalysis.h
     src/processing/mathocrengine.cpp src/processing/mathocrengine.h
     src/processing/iocrengine.h
@@ -193,7 +194,7 @@ target_link_libraries(yagf2 PRIVATE yagf_pagepreview yagf_intelligence yagf_expe
 install(TARGETS yagf2 yagf2-benchmark RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 install(FILES models/inline-book-paired.onnx models/inline-script-stem.onnx
         models/inline-candidates.onnx models/inline-focus.onnx models/inline-ranker.onnx
-        models/inline-subscript.onnx
+        models/inline-subscript.onnx models/inline-detail.onnx
         DESTINATION ${CMAKE_INSTALL_DATADIR}/yagf2/models)
 install(PROGRAMS tools/export_layout_training.py DESTINATION ${CMAKE_INSTALL_BINDIR} RENAME yagf2-export-layout-training)
 install(FILES packaging/io.github.andrei_b.YAGF.desktop

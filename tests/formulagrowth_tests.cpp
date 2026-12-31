@@ -1,4 +1,5 @@
 #include "formulagrowth.h"
+#include "inlineexpression.h"
 
 #include <QPainter>
 #include <QProcess>
@@ -176,6 +177,17 @@ private slots:
             QCOMPARE(inlinePatternEnd(words({token}),0),-1);
         QCOMPARE(inlinePatternEnd(words({"a","(1)"}),0),-1);
         QCOMPARE(inlinePatternEnd(words({"x","∈","A","and"}),0),2);
+        QCOMPARE(inlinePatternEnd(words({"ct’", "=", "0,", "where"}),0),2);
+        QCOMPARE(inlinePatternEnd(words({"x", "−", "y", "≤", "z."}),0),4);
+        QCOMPARE(inlinePatternEnd(words({"A", "→", "B", "→", "C", "is"}),0),4);
+        QCOMPARE(inlinePatternEnd(words({"(x", "−", "y)", "×", "[a", "+", "b]"}),0),6);
+        QCOMPARE(inlinePatternEnd(words({"x", "−", "is"}),0),-1);
+        using yagf::processing::preservesInlineStructure;
+        QVERIFY(preservesInlineStructure("G→G’","G\\to G'"));
+        QVERIFY(!preservesInlineStructure("G→G’","G'"));
+        QVERIFY(!preservesInlineStructure("x≤y","x\\leq"));
+        QVERIFY(preservesInlineStructure("x−y≤z","x-y\\leq z"));
+        QVERIFY(!preservesInlineStructure("[x+y]∈A","[x+y]"));
         QCOMPARE(inlinePatternEnd(words({"f(x)", "+", "uv", "+g(z),", "where"}),0),3);
         QCOMPARE(inlinePatternEnd(words({"(", "xy", "+", "[a", "+", "{b,", "c}", "]", ")", "is"}),0),8);
         QCOMPARE(inlinePatternEnd(words({"[x1,", "xy]", "and"}),0),1);

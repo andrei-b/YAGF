@@ -1342,6 +1342,79 @@ def book_confidence(features):
     return 1. / (1. + math.exp(-logit))
 
 
+DETAIL_LABELS = string.ascii_letters + string.digits + "'*+-.,"
+
+
+def validate_detail(model):
+    if model.get_modelmeta().custom_metadata_map.get("labels") != " ".join(DETAIL_LABELS):
+        raise ValueError("incompatible detail classifier")
+
+
+def read_details(model, parts):
+    pixels = np.stack([part[1] for part in parts])[:, None]
+    scores, = model.run(None, {"ink": pixels})
+    return [(DETAIL_LABELS[p.argmax()], float(p.max())) for p in scores]
+
+
+def visual_choice(model, image, result):
+    """Check one glyph in an otherwise fixed hypothesis against two ink thresholds."""
+    entries = result["readings"]
+    if not entries or result["math"] < .98 or entries[0].get("stem"):
+        return
+    first = entries[0]
+    text = first["text"]
+    pair = parse_pair(text)
+    call = re.fullmatch(r"([a-zA-Z])\(([zxZL])\)", text)
+    if not call and not pair and text not in ("Z", "L", "x", "z"):
+        return
+    if pair and (first["confidence"] > .985 or len(entries) < 2):
+        return
+    votes = []
+    for threshold in (85, 115):
+        parts = separate_glyphs(image, threshold)
+        if pair:
+            if len(parts) != 2 or not any(role == pair[2] for role, _ in script_candidates(parts)):
+                return
+            (base, a), (mark, b) = read_details(model, parts)
+            if base != pair[0] or a < .90 or not mark.isalnum() or mark == pair[1]:
+                return
+            proposed = latex([token(base), token(mark, ROLES[pair[2]])])
+            # Stay within the decoder's actual candidates. A dot can merge
+            # with a thin stem at small sizes, so use two contrast cuts.
+            if b < (.60 if mark == "i" and pair[1] in "tl" else .93):
+                return
+            if pair[1].isdigit() and mark.isdigit() and first["confidence"] >= .95:
+                return
+            if not any(r["text"] == proposed and r["confidence"] >= .20 for r in entries[1:]):
+                return
+        else:
+            if call:
+                if len(parts) != 4 or any(w > .52*h or h < 17 for (_, _, w, h), _ in (parts[1], parts[3])):
+                    return
+                (base, a), (mark, b) = read_details(model, [parts[0], parts[2]])
+                if base != call[1] or a < .94:
+                    return
+                old = call[2]
+                proposed = base + "(" + mark + ")"
+            else:
+                if len(parts) != 1:
+                    return
+                (mark, b), = read_details(model, parts)
+                old, proposed = text, mark
+            # A normalized crop has lost its original point size. Only a
+            # distinctive lowercase shape can overturn a capital Z.
+            if old + mark == "Zz":
+                if b < .998:
+                    return
+            elif b < .985 or old + mark not in ("xz", "zx", "ZL", "LZ"):
+                return
+        votes.append((proposed, b))
+    if votes[0][0] != votes[1][0]:
+        return
+    chosen = {"text": votes[0][0], "confidence": min(.92, votes[0][1], votes[1][1])}
+    result["readings"] = [chosen, *(r for r in entries if r["text"] != chosen["text"])][:5]
+
+
 class Reader:
     def __init__(self, path, *, training_ranker=False):
         import onnxruntime as ort
@@ -1358,6 +1431,11 @@ class Reader:
         if (schema not in (SCHEMA, LEGACY_SCHEMA) or
                 ("glyph_schema" in metadata and (not self.glyphs or schema != SCHEMA))):
             raise ValueError("incompatible inline math model")
+        detail = Path(path).with_name("inline-detail.onnx")
+        self.detail = None
+        if self.pairs and not training_ranker and detail.is_file():
+            self.detail = ort.InferenceSession(str(detail), options, providers=["CPUExecutionProvider"])
+            validate_detail(self.detail)
         verifier = Path(path).with_name("inline-script-stem.onnx")
         self.stems = None
         if self.pairs and verifier.is_file():
@@ -1423,6 +1501,10 @@ class Reader:
                         variants = list(contrast_variants(pixels[i]))
                         if len(variants) >= 2:
                             chosen[i] = verify_relation(result, digits, self._pass(variants))
+            if self.detail is not None:
+                for i, result in enumerate(chosen):
+                    if not hints or not hints[i]:
+                        visual_choice(self.detail, pixels[i], result)
         return chosen
 
     def _candidates(self, pixels, chosen, groups, evidence, hints):

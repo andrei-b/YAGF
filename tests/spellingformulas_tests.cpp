@@ -626,6 +626,204 @@ private slots:
         QVERIFY(p.words[0].alternative.text.isEmpty());
     }
 
+    void scaledBookGlyphsConfirmScriptsOnNewBases()
+    {
+        QImage gray(150,70,QImage::Format_Grayscale8);
+        gray.fill(Qt::white);
+        QPainter ink(&gray);
+        ink.fillRect(6,5,8,20,Qt::black);
+        ink.fillRect(35,12,14,16,Qt::black);
+        ink.fillRect(51,22,4,10,Qt::black);
+        ink.fillRect(75,12,14,16,Qt::black);
+        ink.fillRect(91,5,4,10,Qt::black);
+        ink.end();
+        processing::BookSubscripts book;
+        auto ref=word("1",6);
+        ref.bounds={6,5,8,20};
+        auto p=page({word("A1",35),word("K1",75)},"eng");
+        p.words[0].bounds={35,12,20,20};
+        p.words[1].bounds={75,5,20,23};
+        auto &model=book.glyphs;
+        model.learnPage(1,gray,{ref});
+        model.learnPage(2,gray,{ref,ref});
+        QVERIFY(!model.match(gray,p.words[0].bounds,1,p.words[0]));
+        auto weak=ref;
+        weak.confidence=35;
+        model.learnPage(3,gray,{weak});
+        QVERIFY(!model.match(gray,p.words[0].bounds,1,p.words[0]));
+        model.learnPage(3,gray,{ref});
+        const auto raised=model.match(gray,p.words[1].bounds,1,p.words[1]);
+        QCOMPARE(raised.index,QChar('1'));
+        QCOMPARE(raised.role,QChar('^'));
+        QCOMPARE(raised.box,QRect(91,5,4,10));
+        QVector<processing::PendingInlinePair> pending{
+            {p.words[0].id,"A1",{},p.words[0].bounds,{{"A_1","A_{1}",true}}},
+            {p.words[1].id,"K1",{},p.words[1].bounds,{{"K^1","K^{1}",true}}}};
+        auto original=p;
+        QVERIFY(processing::revisitInlinePairs(p,gray,book,pending));
+        QCOMPARE(p.words[0].scripts.size(),1);
+        QCOMPARE(p.words[1].scripts.size(),1);
+        QCOMPARE(p.words[0].scripts.first().position,core::ScriptPosition::Subscript);
+        QCOMPARE(p.words[1].scripts.first().position,core::ScriptPosition::Superscript);
+        QCOMPARE(p.words[1].text,"K1");
+        auto conflicting=ref;
+        conflicting.text=conflicting.originalText="l";
+        model.learnPage(4,gray,{conflicting});
+        QVERIFY(!processing::revisitInlinePairs(original,gray,book,pending));
+        model.learnPage(4,gray,{});
+        model.learnPage(2,gray,{});
+        QVERIFY(!processing::revisitInlinePairs(original,gray,book,pending));
+    }
+
+    void glyphReviewPreservesFunctionAndManualEdits()
+    {
+        QImage gray(160,60,QImage::Format_Grayscale8);
+        gray.fill(Qt::white);
+        QPainter ink(&gray);
+        for (auto x : {5,73,114}) {
+            ink.fillRect(x,12,12,2,Qt::black);
+            ink.fillRect(x,26,12,2,Qt::black);
+            for (int i=0;i<14;++i) ink.fillRect(x+9-i*9/13,13+i,3,1,Qt::black);
+        }
+        ink.fillRect(48,10,11,20,Qt::black);
+        ink.fillRect(64,8,3,24,Qt::black);
+        ink.fillRect(90,8,3,24,Qt::black);
+        ink.end();
+        auto ref=word("z",5);
+        ref.bounds={5,12,12,16};
+        processing::BookGlyphModel model;
+        for (int n : {2,3}) model.learnPage(n,gray,{ref});
+        auto p=page({word("T(x)",48),word("L",114)},"eng");
+        p.words[0].bounds={48,8,45,24};
+        p.words[1].bounds={114,12,12,16};
+        p.words[1].layoutBlock=true;
+        auto reviewed=p;
+        reviewed.words[0].reviewed=true;
+        QVERIFY(!processing::BookGlyphModel::hasCandidates(reviewed));
+        QVERIFY(!model.suggestSymbols(reviewed,gray));
+        QVERIFY(processing::BookGlyphModel::hasCandidates(p));
+        QVERIFY(model.suggestSymbols(p,gray));
+        QCOMPARE(p.words[0].text,"T(x)");
+        QCOMPARE(p.words[0].alternative.text,"T(z)");
+        QVERIFY(p.words[1].alternative.text.isEmpty());
+        ref.text=ref.originalText="Z";
+        for (int n : {2,3}) model.learnPage(n,gray,{ref});
+        QVERIFY(!model.suggestSymbols(p,gray));
+        p.regions[0].type="equation";
+        QVERIFY(model.suggestSymbols(p,gray));
+        QCOMPARE(p.words[1].alternative.text,"Z");
+        QCOMPARE(p.words[0].alternative.text,"T(z)");
+        auto wrongCase=p;
+        auto &target=wrongCase.words[1];
+        target.alternative={};
+        target.text=target.originalText="z";
+        QVERIFY(!model.suggestSymbols(wrongCase,gray));
+        ref.reviewed=true;
+        model.learnCorrections(2,gray,{ref});
+        QVERIFY(model.suggestSymbols(wrongCase,gray));
+        QCOMPARE(target.text,"z");
+        QCOMPARE(target.alternative.text,"Z");
+    }
+
+    void reviewedIndexCanTeachAnotherPageWithoutChangingItsText()
+    {
+        QImage gray(150,60,QImage::Format_Grayscale8);
+        gray.fill(Qt::white);
+        QPainter ink(&gray);
+        ink.fillRect(6,12,16,16,Qt::black);
+        ink.fillRect(24,22,4,10,Qt::black);
+        ink.end();
+        auto ref=word("A_{t}",6);
+        ref.bounds={6,12,22,20};
+        ref.layoutBlock=true;
+        auto p=page({ref},"eng");
+        processing::BookSubscripts book;
+        auto &model=book.glyphs;
+        model.learnPage(2,gray,{ref});
+        QVERIFY(!model.suggestSymbols(p,gray));
+        ref.reviewed=true;
+        ref.text="A_{i}";
+        model.learnCorrections(2,gray,{ref});
+        QVERIFY(!model.match(gray,ref.bounds,2,p.words[0]));
+        auto vote=model.match(gray,ref.bounds,1,p.words[0]);
+        QVERIFY(vote.reviewedMatch);
+        QVERIFY(!vote.strong);
+        auto raised=p;
+        raised.words[0].text=raised.words[0].originalText="A^{t}";
+        QVERIFY(!model.suggestSymbols(raised,gray));
+        QVERIFY(model.suggestSymbols(p,gray));
+        QCOMPARE(p.words[0].alternative.text,"A_{i}");
+        QCOMPARE(p.words[0].text,"A_{t}");
+        QVERIFY(!model.suggestSymbols(p,gray));
+        auto native=page({word("Ki",6)},"eng");
+        native.words[0].bounds=ref.bounds;
+        QVector<processing::PendingInlinePair> pending{
+            {native.words[0].id,"Ki",{},ref.bounds,{{"K_i","K_{i}",true}}}};
+        QVERIFY(processing::revisitInlinePairs(native,gray,book,pending));
+        QVERIFY(native.words[0].scripts.isEmpty());
+        QCOMPARE(native.words[0].alternative.text,"K_{i}");
+        ref.text="not a formula";
+        model.learnCorrections(2,gray,{ref});
+        QVERIFY(model.empty());
+    }
+
+    void bookLearnsFromAlignedWordsWithDetachedDots()
+    {
+        QImage gray(90,60,QImage::Format_Grayscale8);
+        gray.fill(Qt::white);
+        QPainter ink(&gray);
+        ink.fillRect(4,4,12,20,Qt::black);
+        ink.fillRect(20,4,6,4,Qt::black);
+        ink.fillRect(20,12,6,12,Qt::black);
+        ink.fillRect(30,4,12,20,Qt::black);
+        ink.fillRect(50,12,14,16,Qt::black);
+        ink.fillRect(66,22,3,2,Qt::black);
+        ink.fillRect(66,26,3,6,Qt::black);
+        ink.end();
+        auto ref=word("did",4);
+        ref.bounds={4,4,38,20};
+        processing::BookGlyphModel model;
+        for (int n : {2,3}) model.learnPage(n,gray,{ref});
+        const QRect target(50,12,19,20);
+        const auto vote=model.match(gray,target,1,{});
+        QCOMPARE(vote.index,QChar('i'));
+        QCOMPARE(vote.role,QChar('_'));
+        ref.text=ref.originalText="dad";
+        model.learnPage(3,gray,{ref});
+        QVERIFY(!model.match(gray,target,1,{}));
+    }
+
+    void ambiguousPrintedIndicesLeaveTheNativeReadingUnchanged()
+    {
+        auto p=page({word("Hl",10)},"eng");
+        p.number=1;
+        p.words[0].bounds={10,10,23,20};
+        auto gray=image(p).convertToFormat(QImage::Format_Grayscale8);
+        gray.fill(Qt::white);
+        QPainter ink(&gray);
+        ink.fillRect(10,10,15,16,Qt::black);
+        ink.fillRect(27,20,6,10,Qt::black);
+        ink.end();
+        processing::BookSubscripts book;
+        auto ref=p.words[0];
+        ref.reviewed=ref.layoutBlock=true;
+        ref.text=ref.originalText="\\(H_{i}\\)";
+        processing::learnReviewedPairs(book,2,gray,{ref});
+        QCOMPARE(book.examples.size(),1);
+        // The same printed shape supports two different indices.
+        auto alternate=book.examples.first();
+        alternate.base='K';
+        alternate.index='j';
+        alternate.page=3;
+        book.examples.append(alternate);
+        QVector<processing::PendingInlinePair> pending{
+            {p.words[0].id,"Hl",{},p.words[0].bounds,{{"H_j","H_{j}",false},{"H_i","H_{i}",false}}}};
+        QVERIFY(!processing::revisitInlinePairs(p,gray,book,pending));
+        QCOMPARE(p.words.first().text,"Hl");
+        QVERIFY(p.words.first().alternative.text.isEmpty());
+        QVERIFY(p.words.first().scripts.isEmpty());
+    }
+
     void bookCanMatchAnIndexUnderAnUnrelatedBase()
     {
         auto p=page({word("Hl",10)},"eng");

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ocrdocument.h"
+#include "bookglyphmodel.h"
 #include <QImage>
 #include <stop_token>
 
@@ -50,6 +51,7 @@ struct BookSubscripts {
         QVector<core::OcrWord> readings;
     };
     QVector<PendingFormula> pending;
+    BookGlyphModel glyphs;
 };
 
 bool matchesBookBase(const core::OcrWord &reading, const QImage &gray, const BookSubscripts &book);

@@ -137,6 +137,30 @@ class DecoderTests(unittest.TestCase):
         result = FakeReader().read([np.zeros((1, 32, 128), np.float32)])
         self.assertEqual(result[0]["readings"][0]["text"], "B_{1}")
 
+    def test_small_glyph_vote_needs_a_matching_candidate_and_printed_position(self):
+        class Glyphs:
+            def run(self, outputs, inputs):
+                scores = np.zeros((2, len(reader.DETAIL_LABELS)))
+                for row, label in zip(scores, "Hi"):
+                    row[reader.DETAIL_LABELS.index(label)] = .99
+                return (scores,)
+
+        image = np.zeros((1, 32, 128), np.float32)
+        image[0, 4:24, 4:17] = 1
+        image[0, 17:29, 19:23] = 1
+
+        def verify(first, alternative, math=.99):
+            output = {"math": math, "readings": [{"text": first, "confidence": .89},
+                                                  {"text": alternative, "confidence": .55}]}
+            reader.visual_choice(Glyphs(), image, output)
+            return output["readings"][0]["text"]
+
+        self.assertEqual(verify("H_{t}", "H_{i}"), "H_{i}")
+        self.assertEqual(verify("H_{t}", "H_{1}"), "H_{t}")
+        self.assertEqual(verify("H^{t}", "H^{i}"), "H^{t}")
+        self.assertEqual(verify("H_{t}", "H_{i}", .5), "H_{t}")
+        self.assertEqual(verify("K_{t}", "K_{i}"), "K_{t}")
+
     def test_pair_never_changes_script_position_or_multiple_indices(self):
         parts = [((2, 9, 15, 20), None), ((18, 1, 8, 12), None)]
         votes = np.zeros((2, len(reader.GLYPHS)))

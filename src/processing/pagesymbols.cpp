@@ -1234,6 +1234,7 @@ void learnReviewedPairs(BookSubscripts &book, int page, const QImage &image,
 {
     if (reviewed.isEmpty()) return;
     const auto gray=image.convertToFormat(QImage::Format_Grayscale8);
+    book.glyphs.learnCorrections(page,gray,reviewed,stop);
     Examples powers;
     for (const auto &word : reviewed) {
         if (stop.stop_requested()) return;
@@ -1257,7 +1258,7 @@ void learnReviewedPairs(BookSubscripts &book, int page, const QImage &image,
 bool revisitInlinePairs(core::OcrPage &page, const QImage &image, const BookSubscripts &book,
                         const QVector<PendingInlinePair> &pending, std::stop_token stop)
 {
-    if (pending.isEmpty() || (book.examples.isEmpty() && book.powers.isEmpty())) return false;
+    if (pending.isEmpty() || (book.examples.isEmpty() && book.powers.isEmpty() && book.glyphs.empty())) return false;
     const auto gray=image.convertToFormat(QImage::Format_Grayscale8);
     QHash<QString,int> indices;
     for (int i=0; i<page.words.size(); ++i) indices.insert(page.words.at(i).id,i);
@@ -1275,6 +1276,38 @@ bool revisitInlinePairs(core::OcrPage &page, const QImage &image, const BookSubs
         candidate.alternative={};
         if (!editable(candidate) || !candidate.scripts.isEmpty() || word.text.size()<2) continue;
         const auto hint=bookPairCandidate(gray,word.bounds,word,page.number,book,true);
+        // The small glyph may be familiar even when its base never repeated.
+        // An independent visual vote can restore formatting of matching text.
+        // Let the reviewer resolve a change to the actual character.
+        if (word.text.size()==2 && !book.glyphs.empty() &&
+            (hint.isEmpty() || hint.front()=='?' || hint.endsWith('?'))) {
+            const auto ink=book.glyphs.match(gray,word.bounds,page.number,word);
+            const auto label=word.text.left(1)+ink.role+ink.index;
+            const auto mark=QString("?")+label.mid(1);
+            if (ink && (ink.strong || ink.reviewedMatch) &&
+                (hint.isEmpty() || hint==mark || hint==label.left(2)+"?")) {
+                const auto match=std::ranges::find(saved.choices,label,&PendingInlinePair::Choice::label);
+                // A reviewed shape alone cannot break a tie between decoder
+                // candidates. Leave those to the joint checks below.
+                if (match!=saved.choices.end() && match->unambiguous) {
+                    if (ink.strong && word.text[1]==ink.index &&
+                        (alt.text.isEmpty() || alt.text==match->latex)) {
+                        applyIndex(candidate,1,ink.index,ink.box,false,ink.role=='^' ?
+                            ScriptPosition::Superscript : ScriptPosition::Subscript);
+                        candidate.readingEngine=inlineMathEngine;
+                        page.words[i]=std::move(candidate);
+                        changed=true;
+                        continue;
+                    }
+                    if (alt.text.isEmpty() && hint.isEmpty() &&
+                        (!word.text[1].isDigit() || word.text[1]==ink.index)) {
+                        page.words[i].alternative={inlineMathEngine,match->latex,{word.text},true,{}};
+                        changed=true;
+                        continue;
+                    }
+                }
+            }
+        }
         if (hint.isEmpty()) continue;
         const bool markOnly=hint.startsWith('?');
         for (const auto &choice : saved.choices) {
@@ -1345,8 +1378,10 @@ bool revisitSubscripts(core::OcrPage &page, const QImage &image, const BookSubsc
 
 void refinePageSymbols(core::OcrPage &page, const QImage &image, std::stop_token stop, BookSubscripts *book)
 {
-    if (page.words.isEmpty() || image.isNull()) return;
+    if (image.isNull()) return;
     const auto gray = image.convertToFormat(QImage::Format_Grayscale8);
+    if (book) book->glyphs.learnPage(page.number,gray,page.words,stop);
+    if (page.words.isEmpty()) return;
 
     BookSubscripts local;
     auto &dictionary=book ? *book : local;

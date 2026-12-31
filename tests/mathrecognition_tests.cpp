@@ -138,7 +138,7 @@ private slots:
         QVERIFY(!processing::saveFormulaSample(folder,{},"x","test"));
         QVERIFY(!processing::saveFormulaSample(folder,scans[0],"","test"));
         auto first=processing::saveFormulaSample(folder,scans[0],"x=3","test");
-        QVERIFY(first);
+        QVERIFY2(first, qPrintable(first ? QString() : first.error()));
         auto second=processing::saveFormulaSample(folder,scans[0],"x=4","test");
         QVERIFY(second);
         QCOMPARE(*first,*second);
@@ -197,6 +197,49 @@ private slots:
         QCOMPARE(result->words.first().readingEngine, "fastimr-book");
         processing::refinePageSymbols(*result, scan, {}, dictionary.get());
         QCOMPARE(dictionary->powers.size(), 1);
+    }
+
+    void inlineDetailIsClippedAndKeepsMaskedInkOut()
+    {
+        const auto oldPython=qgetenv("YAGF_FASTIMR_PYTHON");
+        const auto restore=qScopeGuard([&]{
+            if (oldPython.isNull()) qunsetenv("YAGF_FASTIMR_PYTHON");
+            else qputenv("YAGF_FASTIMR_PYTHON",oldPython);
+        });
+        QFile runner(temporary.filePath("detail-reader"));
+        QVERIFY(runner.open(QIODevice::WriteOnly));
+        runner.write("#!/bin/sh\n"
+                     "while [ \"$#\" -gt 1 ]; do\n"
+                     "  if [ \"$1\" = \"--detail\" ]; then\n"
+                     "    cp \"$2/detail-0.png\" \"$0.png\" || exit 2\n"
+                     "    echo '[{\"box\":[4,3,18,16],\"text\":\"x^{2}\",\"confidence\":0.96,\"mode\":\"expression\"}]'\n"
+                     "    exit 0\n"
+                     "  fi\n"
+                     "  shift\n"
+                     "done\nexit 1\n");
+        runner.close();
+        QVERIFY(runner.setPermissions(QFile::ReadOwner|QFile::WriteOwner|QFile::ExeOwner));
+        qputenv("YAGF_FASTIMR_PYTHON",QFile::encodeName(runner.fileName()));
+        processing::MathOcrEngine engine(processing::MathOcrEngine::Backend::FastIMRInline);
+        QImage scan(30,25,QImage::Format_Grayscale8);
+        scan.fill(Qt::black);
+        processing::OcrOptions settings;
+        settings.inlineOriginal=scan;
+        settings.inlineDetail=[](std::stop_token) {
+            QImage source(60,50,QImage::Format_Grayscale8);
+            source.fill(qRgb(75,75,75));
+            return source;
+        };
+        scan.setPixelColor(5,6,Qt::white);
+        const QRect bounds(4,3,18,16);
+        auto result=engine.recognizeBoxes(scan,settings,{},{bounds});
+        QVERIFY2(result,qPrintable(result ? QString() : result.error().message));
+        QCOMPARE(result->words.first().bounds,bounds);
+        const QImage crop(runner.fileName()+".png");
+        QCOMPARE(crop.size(),bounds.size()*2);
+        QCOMPARE(crop.pixelColor(2,6),QColor(Qt::white));
+        QCOMPARE(crop.pixelColor(3,7),QColor(Qt::white));
+        QCOMPARE(crop.pixelColor(4,7).red(),75);
     }
 
     void fastImrReadsInlineScripts()

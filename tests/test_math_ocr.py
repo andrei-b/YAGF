@@ -21,6 +21,37 @@ spec.loader.exec_module(fastimr_ocr)
 
 
 class FastImrFallbackTests(unittest.TestCase):
+    def test_source_retry_keeps_coordinates_and_checks_geometry(self):
+        image = Image.new("L", (60, 16), 0)
+        boxes = [(x, 0, x+20, 16) for x in range(0, 60, 20)]
+        strong = SimpleNamespace(latex="x^{2}", confidence=.96, alternatives=())
+        reader = Mock()
+        reader.recognize_many.side_effect = [[None, strong, None], [strong]]
+        script = Mock()
+        script.recognize_many.return_value = [None]
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder)
+            for i, size in enumerate([(40, 32), (40, 32), (41, 32)]):
+                Image.new("L", size, 0).save(path / f"detail-{i}.png")
+            answers = fastimr_ocr.recognize({"expression": reader, "inline": script},
+                                              image, boxes, time.monotonic()+10, detail=path)
+        self.assertEqual(answers[0]["box"], [0, 0, 20, 16])
+        self.assertEqual(answers[0]["verification"], "source")
+        self.assertNotIn("verification", answers[1])
+        self.assertIn("error", answers[2])
+
+    def test_mark_recovery_on_abstention_only_in_inline_mode(self):
+        class Verifier:
+            def recover(self, crop, current):
+                return ("G'", .98)
+        image = Image.new("L", (20, 16), 0)
+        reader = Mock()
+        reader.recognize_many.return_value = [None]
+        for modes in (["expression"], ["expression", "line"], ["expression", "inline"]):
+            answer, = fastimr_ocr.recognize(dict.fromkeys(modes, reader), image, [(0, 0, 20, 16)],
+                                             time.monotonic()+10, verifier=Verifier())
+            self.assertEqual(answer.get("text"), "G'" if "inline" in modes else None)
+
     def test_expression_before_script_and_no_double_vote_in_spelling(self):
         create = lambda mode: mode
         self.assertEqual(fastimr_ocr.readers_for(create, True),
@@ -123,6 +154,12 @@ class FastImrFallbackTests(unittest.TestCase):
         self.assertIsNone(fastimr_ocr.book_choice(weak, "H^1"))
         self.assertIsNone(fastimr_ocr.book_choice(weak, "H_7"))
         self.assertIsNone(fastimr_ocr.book_choice(weak, "?_1"))
+        self.assertEqual(fastimr_ocr.book_choice(weak, {"mark": "_1"}).latex, "H_{1}")
+        for hint in ("^1", "_7", "_L", None):
+            self.assertIsNone(fastimr_ocr.book_choice(weak, {"mark": hint}))
+        numeric = SimpleNamespace(latex="H_{2}", confidence=.60, math_score=.99,
+                                  alternatives=weak.alternatives)
+        self.assertIsNone(fastimr_ocr.book_choice(numeric, {"mark": "_1"}))
         image = Image.new("L", (330, 10), 0)
         boxes = [(x, 0, x+10, 10) for x in range(0, 330, 10)]
         reader = SimpleNamespace(recognize_many=lambda crops: [weak for _ in crops])
