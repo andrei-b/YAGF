@@ -361,7 +361,11 @@ private slots:
         alternative->click(); QCOMPARE(type->currentData().toString(),"text");
         alternative->click(); QCOMPARE(type->currentData().toString(),"picture");
         auto *thumb=type->parentWidget()->findChild<QToolButton *>("layoutThumbnail"); QVERIFY(thumb && !thumb->icon().isNull());
-        dialog.findChild<QToolButton *>("layoutFitPage")->click(); const auto wholePage=preview->transform().m11(); thumb->click(); QVERIFY(preview->transform().m11()>wholePage);
+        auto *fit=dialog.findChild<QToolButton *>("layoutFitPage");
+        QVERIFY(fit && !fit->icon().isNull() && fit->text().isEmpty() && !fit->toolTip().isEmpty());
+        fit->click(); const auto wholePage=preview->transform().m11(); thumb->click(); QVERIFY(preview->transform().m11()>wholePage);
+        for (auto *item : preview->scene()->items())
+            if (auto *box=qgraphicsitem_cast<QGraphicsRectItem *>(item)) QVERIFY(box->pen().isCosmetic());
         QCOMPARE(automatic.id,"old"); QCOMPARE(manual.language,"rus");
         apply->click(); QCOMPARE(dialog.result(),int(QDialog::Accepted));
     }

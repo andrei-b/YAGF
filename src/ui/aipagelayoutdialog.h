@@ -1,5 +1,6 @@
 #pragma once
 #include "aipagelayout.h"
+#include "pagepreview.h"
 #include "regiongeometry.h"
 #include <QDialog>
 #include <QFutureWatcher>
@@ -25,7 +26,7 @@ class AiPageLayoutDialog : public QDialog {
 public:
     AiPageLayoutDialog(QImage image, QVector<core::ImageRegion> existing, QWidget *parent=nullptr, int pageNumber=0,
                        QString bearerToken={}, bool blockScope=false, double deskewAdjustment=0,
-                       bool hasAppliedLayout=false);
+                       bool hasAppliedLayout=false, const PagePreviewSource &previewSource={});
     ~AiPageLayoutDialog() override;
     QVector<core::ImageRegion> regions() const;
     const QVector<core::ImageRegion> &proposedRegions() const { return initialRegions; }

@@ -86,7 +86,8 @@ QToolButton *thumbnail(const QImage &image,const core::ImageRegion &block,QWidge
     return button;
 }
 }
-AiPageLayoutDialog::AiPageLayoutDialog(QImage source,QVector<core::ImageRegion> blocks,QWidget *parent,int pageNumber,QString bearerToken,bool blockScope,double deskewAdjustment,bool hasAppliedLayout)
+AiPageLayoutDialog::AiPageLayoutDialog(QImage source,QVector<core::ImageRegion> blocks,QWidget *parent,int pageNumber,QString bearerToken,bool blockScope,double deskewAdjustment,bool hasAppliedLayout,
+                                       const PagePreviewSource &previewSource)
     :QDialog(parent),image(std::move(source)),ink(image),existing(std::move(blocks)),blockScope(blockScope),
      hasAppliedLayout(hasAppliedLayout || std::ranges::any_of(existing, [](const auto &r){ return !r.detectedLabel.isEmpty(); }))
 {
@@ -152,10 +153,11 @@ AiPageLayoutDialog::AiPageLayoutDialog(QImage source,QVector<core::ImageRegion> 
     auto *splitter=new QSplitter(this); splitter->setChildrenCollapsible(false);
     auto *pagePanel=new QFrame(splitter); pagePanel->setObjectName("layoutPagePanel"); auto *pageLayout=new QVBoxLayout(pagePanel); pageLayout->setContentsMargins(10,8,10,10);
     auto *pageTools=new QHBoxLayout; auto *pageTitle=new QLabel(tr("CURRENT PAGE"),pagePanel); pageTitle->setObjectName("layoutPanelTitle"); pageTools->addWidget(pageTitle); pageTools->addStretch();
-    auto *fit=new QToolButton(pagePanel); fit->setText(tr("Fit page")); fit->setObjectName("layoutFitPage"); pageTools->addWidget(fit);
+    auto *fit=new QToolButton(pagePanel); fit->setIcon(fitPageIcon()); fit->setObjectName("layoutFitPage");
+    fit->setToolTip(tr("Fit page")); fit->setAccessibleName(fit->toolTip()); pageTools->addWidget(fit);
     auto *out=new QToolButton(pagePanel); out->setObjectName("layoutZoomOut"); out->setText(QStringLiteral("−")); out->setToolTip(tr("Zoom out")); pageTools->addWidget(out);
     auto *in=new QToolButton(pagePanel); in->setObjectName("layoutZoomIn"); in->setText("+"); in->setToolTip(tr("Zoom in")); pageTools->addWidget(in); pageLayout->addLayout(pageTools);
-    scene=new QGraphicsScene(this); scene->addPixmap(QPixmap::fromImage(image)); scene->setSceneRect(image.rect()); previewTarget=image.rect();
+    scene=new QGraphicsScene(this); addPagePreview(scene,image,previewSource); scene->setSceneRect(image.rect()); previewTarget=image.rect();
     preview=new QGraphicsView(scene,pagePanel); preview->setObjectName("layoutPreview"); preview->setDragMode(QGraphicsView::ScrollHandDrag); preview->setRenderHint(QPainter::SmoothPixmapTransform);
     preview->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff); preview->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff); preview->viewport()->installEventFilter(this); pageLayout->addWidget(preview,1);
     auto *scoreRow=new QHBoxLayout;
@@ -168,7 +170,7 @@ AiPageLayoutDialog::AiPageLayoutDialog(QImage source,QVector<core::ImageRegion> 
     connect(in,&QToolButton::clicked,this,[this]{previewTarget={}; preview->scale(1.25,1.25);});
     connect(out,&QToolButton::clicked,this,[this]{previewTarget={}; preview->scale(.8,.8);});
     for (const auto &region:existing) {
-        auto *box=new RegionOutline(region); scene->addItem(box); box->setPen(QPen(QColor(128,138,151),2,Qt::DashLine));
+        auto *box=new RegionOutline(region); scene->addItem(box); box->setPen(overlayPen(QColor(128,138,151),1.5,Qt::DashLine));
         box->setToolTip(region.autoDetected ? tr("Existing automatic block") : tr("Preserved manual block")); box->setZValue(1); preservedBoxes.append(box);
     }
     auto *blockPanel=new QWidget(splitter); blockPanel->setMinimumWidth(400); auto *blockLayout=new QVBoxLayout(blockPanel); blockLayout->setContentsMargins(8,0,0,0); blockLayout->setSpacing(8);
@@ -413,7 +415,7 @@ void AiPageLayoutDialog::updateSelection()
         const bool checked=areaItems[i]->checkState()==Qt::Checked; selected+=checked;
         QColor color=checked ? areaColor(areas[i].type) : QColor(143,152,164);
         const bool active=miniatures->currentItem()==areaItems[i];
-        QPen pen(color,active ? 2.5 : 1.5,checked ? Qt::SolidLine : Qt::DashLine); pen.setCosmetic(true); boxes[i]->setPen(pen);
+        boxes[i]->setPen(overlayPen(color,active ? 2.5 : 1.5,checked ? Qt::SolidLine : Qt::DashLine));
         color.setAlpha(checked ? 22 : 5); boxes[i]->setBrush(color); boxes[i]->setToolTip(tr("Block %1 · %2").arg(i+1).arg(typeLabel(areas[i].type))); updateCard(i);
     }
     blockCount->setText(hasAnalysis ? tr("%1 selected / %2 proposed").arg(selected).arg(areas.size()) : tr("%1 existing").arg(existing.size()));

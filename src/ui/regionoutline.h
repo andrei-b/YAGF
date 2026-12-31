@@ -6,6 +6,13 @@
 
 namespace yagf::ui {
 
+inline QPen overlayPen(const QColor &color, qreal width, Qt::PenStyle style = Qt::SolidLine)
+{
+    QPen pen(color, width, style);
+    pen.setCosmetic(true);
+    return pen;
+}
+
 // Keep the rectangular resize handles but paint and hit-test the actual block.
 class RegionOutline : public QGraphicsRectItem {
 public:

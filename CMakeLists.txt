@@ -166,6 +166,10 @@ set_property(SOURCE src/main.cpp src/experiments/main.cpp src/ui/mainwindow.cpp
 qt_add_executable(yagf2-benchmark src/experiments/main.cpp)
 target_link_libraries(yagf2-benchmark PRIVATE yagf_experiments)
 
+add_library(yagf_pagepreview STATIC src/ui/pagepreview.cpp src/ui/pagepreview.h)
+target_link_libraries(yagf_pagepreview PUBLIC yagf_imaging Qt6::Widgets PRIVATE Qt6::Concurrent)
+target_include_directories(yagf_pagepreview PUBLIC src/ui)
+
 qt_add_executable(yagf2
     src/ui/blockminiaturelist.cpp src/ui/blockminiaturelist.h
     src/ui/verificationcontroller.cpp src/ui/verificationcontroller.h
@@ -184,7 +188,7 @@ target_sources(yagf2 PRIVATE src/ui/aipagelayoutdialog.cpp src/ui/aipagelayoutdi
 target_sources(yagf2 PRIVATE src/ui/reviewchat.cpp src/ui/aireviewdialog.cpp src/ui/aireviewdialog.h)
 target_sources(yagf2 PRIVATE src/ui/spellhighlighter.cpp src/ui/spellhighlighter.h)
 target_sources(yagf2 PRIVATE src/ui/symbolrulesdialog.cpp src/ui/symbolrulesdialog.h)
-target_link_libraries(yagf2 PRIVATE yagf_intelligence yagf_experiments yagf_core yagf_processing yagf_export Qt6::Widgets Qt6::Concurrent Qt6::Network)
+target_link_libraries(yagf2 PRIVATE yagf_pagepreview yagf_intelligence yagf_experiments yagf_core yagf_processing yagf_export Qt6::Widgets Qt6::Concurrent Qt6::Network)
 
 install(TARGETS yagf2 yagf2-benchmark RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 install(FILES models/inline-book-paired.onnx models/inline-script-stem.onnx
@@ -262,11 +266,15 @@ if(BUILD_TESTING)
     target_link_libraries(nativetraining_tests PRIVATE yagf_processing yagf_export Qt6::Widgets Qt6::Concurrent Qt6::Network Qt6::Test)
     add_test(NAME nativetraining_tests COMMAND nativetraining_tests)
     set_tests_properties(nativetraining_tests PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+    qt_add_executable(pagepreview_tests tests/pagepreview_tests.cpp)
+    target_link_libraries(pagepreview_tests PRIVATE yagf_pagepreview Qt6::Test)
+    add_test(NAME pagepreview_tests COMMAND pagepreview_tests)
+    set_tests_properties(pagepreview_tests PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
     qt_add_executable(aipagelayout_tests tests/aipagelayout_tests.cpp
         src/ui/aipagelayoutdialog.cpp src/ui/aipagelayoutdialog.h
         src/ui/documentcommands.cpp src/ui/documentcommands.h)
     target_include_directories(aipagelayout_tests PRIVATE src/ui)
-    target_link_libraries(aipagelayout_tests PRIVATE yagf_processing yagf_export Qt6::Widgets Qt6::Concurrent Qt6::Network Qt6::Test)
+    target_link_libraries(aipagelayout_tests PRIVATE yagf_pagepreview yagf_processing yagf_export Qt6::Widgets Qt6::Concurrent Qt6::Network Qt6::Test)
     add_test(NAME aipagelayout_tests COMMAND aipagelayout_tests)
     set_tests_properties(aipagelayout_tests PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
     qt_add_executable(blockfont_tests tests/blockfont_tests.cpp)
@@ -387,7 +395,7 @@ if(BUILD_TESTING)
     target_sources(mainwindow_tests PRIVATE src/ui/reviewchat.cpp src/ui/aireviewdialog.cpp src/ui/aireviewdialog.h)
     target_sources(mainwindow_tests PRIVATE src/ui/spellhighlighter.cpp src/ui/spellhighlighter.h)
     target_sources(mainwindow_tests PRIVATE src/ui/symbolrulesdialog.cpp src/ui/symbolrulesdialog.h)
-    target_link_libraries(mainwindow_tests PRIVATE yagf_intelligence yagf_experiments yagf_processing yagf_export Qt6::Widgets Qt6::Concurrent Qt6::Network Qt6::Test)
+    target_link_libraries(mainwindow_tests PRIVATE yagf_pagepreview yagf_intelligence yagf_experiments yagf_processing yagf_export Qt6::Widgets Qt6::Concurrent Qt6::Network Qt6::Test)
     target_include_directories(mainwindow_tests PRIVATE src/ui)
     add_test(NAME mainwindow_tests COMMAND mainwindow_tests)
     set_tests_properties(mainwindow_tests PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")

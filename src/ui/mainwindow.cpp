@@ -13,6 +13,7 @@
 #include "overlapreading.h"
 #include "nestedformula.h"
 #include "regionoutline.h"
+#include "pagepreview.h"
 #include <QScopeGuard>
 #include "blockminiaturelist.h"
 #include "projectfile.h"
@@ -432,9 +433,9 @@ PageView::PageView(QWidget *parent) : QGraphicsView(parent), rubberBand(new QRub
     imageToolbar->setCursor(Qt::ArrowCursor);
     auto *out = imageToolbar->addAction(QIcon(":/legacy/smaller.png"), tr("Zoom out"), this, [this] { zoomBy(1.0/1.25); });
     out->setObjectName("zoomOutAction");
-    auto *fit = imageToolbar->addAction(style()->standardIcon(QStyle::SP_TitleBarMaxButton), tr("Fit page"), this, &PageView::fitPage);
+    auto *fit = imageToolbar->addAction(fitPageIcon(), tr("Fit page"), this, &PageView::fitPage);
     fit->setObjectName("fitPageAction");
-    qobject_cast<QToolButton *>(imageToolbar->widgetForAction(fit))->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+    qobject_cast<QToolButton *>(imageToolbar->widgetForAction(fit))->setToolButtonStyle(Qt::ToolButtonIconOnly);
     auto *in = imageToolbar->addAction(QIcon(":/legacy/larger.png"), tr("Zoom in"), this, [this] { zoomBy(1.25); });
     in->setObjectName("zoomInAction");
     selectWordsAction = imageToolbar->addAction(selectWordsIcon(), tr("Select words"));
@@ -3019,7 +3020,7 @@ void MainWindow::loadImage(const QString &path)
     regionOcrButton->setEnabled(false);
     scene->clear();
     view->setPageInk(image);
-    scene->addPixmap(QPixmap::fromImage(image));
+    addPagePreview(scene, image, {document.sourceForPage(currentPage), settings});
     if (currentPage >= 1 && currentPage <= pageList->count())
         pageList->item(currentPage - 1)->setIcon(QIcon(QPixmap::fromImage(
             image.scaled(pageList->iconSize(), Qt::KeepAspectRatio, Qt::SmoothTransformation))));
@@ -3793,7 +3794,7 @@ void MainWindow::showDocument()
         QPainterPath path;
         if (word.sourceBoxes.isEmpty()) path.addRect(word.bounds);
         else for (const QRect &fragment : word.sourceBoxes) path.addRect(fragment);
-        auto *box = scene->addPath(path, QPen(outline, 1.5));
+        auto *box = scene->addPath(path, overlayPen(outline, 1));
         box->setBrush(fill);
         box->setData(0, i);
         box->setZValue(1);
@@ -3802,7 +3803,7 @@ void MainWindow::showDocument()
             auto *marker = new QGraphicsRectItem(glyph.imageBox(word.bounds), box);
             marker->setData(0, i);
             marker->setData(1, glyph.start);
-            marker->setPen(QPen(QColor(185, 82, 0), 2));
+            marker->setPen(overlayPen(QColor(185, 82, 0), 1.5));
             marker->setBrush(QColor(255, 174, 45, 70));
             marker->setAcceptedMouseButtons(Qt::NoButton);
             marker->hide();
@@ -3826,7 +3827,7 @@ void MainWindow::showDocument()
         const ImageRegion &region = page->imageRegions.at(i);
         auto *box = new RegionOutline(region);
         scene->addItem(box);
-        box->setPen(QPen(QColor(25,135,55),2));
+        box->setPen(overlayPen(QColor(25,135,55), 1.5));
         box->setBrush(QColor(35,160,70,35));
         box->setData(1, i);
         box->setData(2, region.notText);
@@ -3985,7 +3986,7 @@ void MainWindow::refreshImageRegionSelection(bool updateWords)
         QColor color = kind == "picture" ? QColor(174, 109, 46) : notText ? QColor(110, 110, 110) : kind == "math" ? QColor(49, 93, 172) :
             kind == "mixed" ? QColor(127, 72, 153) : QColor(25, 135, 55);
         if (active) color = QColor(210, 65, 25);
-        imageRegionBoxes[i]->setPen(QPen(color, active ? 3 : 2, notText ? Qt::DashLine : Qt::SolidLine));
+        imageRegionBoxes[i]->setPen(overlayPen(color, active ? 2.5 : 1.5, notText ? Qt::DashLine : Qt::SolidLine));
         color.setAlpha(active ? 45 : 30);
         imageRegionBoxes[i]->setBrush(color);
     }
@@ -4220,7 +4221,8 @@ void MainWindow::classifyPageAreas()
     if (!prepared) { showError(prepared.error()); return; }
     AiPageLayoutDialog dialog(prepared->image, prepared->page.imageRegions, this, currentPage, layoutSessionToken,
                               false, prepared->page.preprocessing.deskewDegrees - displayedPreprocessing.deskewDegrees,
-                              !prepared->page.layoutTraining.splitId.isEmpty());
+                              !prepared->page.layoutTraining.splitId.isEmpty(),
+                              {document.sourceForPage(currentPage), prepared->page.preprocessing});
     processing::OcrOptions context; context.pageNumber = currentPage;
     context.historyCoordinates = prepared->page.coordinates;
     dialog.enableHistory(context, originalPath, core::preprocessingEvidence(prepared->page.preprocessing, prepared->page.renderDpi));
@@ -4632,10 +4634,10 @@ void MainWindow::updateSelection(const QVector<int> &indices, bool openEditor)
         const bool selected = selectedSet.contains(i);
         const bool uncertain = !displayedWords.at(i)->reviewed &&
                                displayedWords.at(i)->confidence >= 0 && displayedWords.at(i)->confidence < 70;
-        wordBoxes[i]->setPen(QPen(selected ? QColor(215, 65, 25) :
-                                   uncertain ? QColor(185, 108, 10) : QColor(20, 90, 220),
-                                   selected ? 2.5 : 1.5,
-                                   displayedWords.at(i)->sourceBoxes.isEmpty() ? Qt::DashLine : Qt::SolidLine));
+        wordBoxes[i]->setPen(overlayPen(selected ? QColor(215, 65, 25) :
+                                       uncertain ? QColor(185, 108, 10) : QColor(20, 90, 220),
+                                       selected ? 2 : 1,
+                                       displayedWords.at(i)->sourceBoxes.isEmpty() ? Qt::DashLine : Qt::SolidLine));
         wordBoxes[i]->setBrush(selected ? QColor(235, 95, 30, 50) :
                                    uncertain ? QColor(245, 170, 45, 45) : QColor(20, 90, 220, 35));
         if (selected) wordList->item(i)->setSelected(true);

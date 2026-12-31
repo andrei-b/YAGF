@@ -1670,6 +1670,9 @@ int main(int argc, char **argv)
     auto *correctSkew = pageView->findChild<QAction *>("correctSkewAction");
     auto *blockRecognize = pageView->findChild<QAction *>("imageRecognizeBlockAction");
     assert(imageTools && pinTools && rotateRight && rotateLeft && blockRecognize);
+    auto *fitPage = qobject_cast<QToolButton *>(imageTools->widgetForAction(pageView->findChild<QAction *>("fitPageAction")));
+    assert(fitPage && fitPage->toolButtonStyle() == Qt::ToolButtonIconOnly);
+    assert(!fitPage->icon().isNull() && !fitPage->toolTip().isEmpty());
     assert(correctSkew && correctSkew->isVisible() && correctSkew->isEnabled());
     assert(imageTools->actions().first() == pinTools);
     // Moving from block resize/drawing mode to overlay controls uses the standard arrow.
@@ -1744,7 +1747,8 @@ int main(int argc, char **argv)
     const qreal originalZoom = pageView->transform().m11();
     pageView->findChild<QAction *>("zoomInAction")->trigger();
     assert(pageView->transform().m11() > originalZoom);
-    pageView->findChild<QAction *>("fitPageAction")->trigger();
+    fitPage->click();
+    assert(qFuzzyCompare(pageView->transform().m11(), originalZoom));
     // The overlay stays at the top of the viewport while the image moves.
     const QRectF originalSceneRect = pageView->scene()->sceneRect();
     pageView->zoomBy(1);
@@ -1788,8 +1792,10 @@ int main(int argc, char **argv)
     const auto regionBox = [&](int index) {
         for (QGraphicsItem *item : pageView->scene()->items())
             if (auto *rect = qgraphicsitem_cast<QGraphicsRectItem *>(item);
-                rect && rect->data(1).isValid() && rect->data(1).toInt() == index)
+                rect && rect->data(1).isValid() && rect->data(1).toInt() == index) {
+                assert(rect->pen().isCosmetic());
                 return rect->rect().toAlignedRect();
+            }
         return QRect{};
     };
     drag({5, 5}, {90, 75});
@@ -1936,8 +1942,10 @@ int main(int argc, char **argv)
     }
     QVector<QRectF> wordBounds(2);
     for (const auto *item : pageView->scene()->items())
-        if (auto *word = qgraphicsitem_cast<const QGraphicsPathItem *>(item); word && word->data(0).isValid())
+        if (auto *word = qgraphicsitem_cast<const QGraphicsPathItem *>(item); word && word->data(0).isValid()) {
+            assert(word->pen().isCosmetic());
             wordBounds[word->data(0).toInt()] = word->sceneBoundingRect();
+        }
     assert(!wordBounds[0].isEmpty() && !wordBounds[1].isEmpty());
     QTest::mouseClick(pageView->viewport(), Qt::LeftButton, {}, pageView->mapFromScene(wordBounds[0].center()));
     assert(regionWords->selectedItems().size() == 1 && regionWords->item(0)->isSelected());

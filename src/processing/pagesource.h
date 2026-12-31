@@ -1,5 +1,6 @@
 #pragma once
 
+#include <QRect>
 #include <QString>
 #include <QStringList>
 
@@ -18,5 +19,7 @@ struct SourceCommand {
 SourceCommand pageCountCommand(const QString &path);
 SourceCommand pageRenderCommand(const QString &path, int page, const QString &outputPrefix,
                                bool thumbnail = false, int dpi = 150);
+SourceCommand pagePreviewCommand(const QString &path, int page, const QString &outputPrefix,
+                                QSize pagePixels, QRect crop);
 
 } // namespace yagf::processing

@@ -36,4 +36,27 @@ SourceCommand pageRenderCommand(const QString &path, int page, const QString &pr
     return {"pdftoppm", arguments, prefix + ".png"};
 }
 
+SourceCommand pagePreviewCommand(const QString &path, int page, const QString &prefix,
+                                 QSize pagePixels, QRect crop)
+{
+    const QString output = prefix + ".ppm";
+    if (pageSourceKind(path) == PageSourceKind::DjVu) {
+        // ddjvu measures the segment offset from the bottom left.
+        const int bottom = pagePixels.height() - crop.y() - crop.height();
+        return {"ddjvu", {"-format=ppm", "-page=" + QString::number(page),
+                          QStringLiteral("-size=%1x%2").arg(pagePixels.width()).arg(pagePixels.height()),
+                          "-aspect=no", QStringLiteral("-segment=%1x%2+%3+%4")
+                              .arg(crop.width()).arg(crop.height()).arg(crop.x()).arg(bottom),
+                          path, output}, output};
+    }
+    // The target dimensions already include any rotation encoded in the PDF.
+    return {"pdftoppm", {"-f", QString::number(page), "-l", QString::number(page), "-singlefile",
+                          "-scale-dimension-before-rotation",
+                          "-scale-to-x", QString::number(pagePixels.width()),
+                          "-scale-to-y", QString::number(pagePixels.height()),
+                          "-x", QString::number(crop.x()), "-y", QString::number(crop.y()),
+                          "-W", QString::number(crop.width()), "-H", QString::number(crop.height()),
+                          path, prefix}, output};
+}
+
 } // namespace yagf::processing
