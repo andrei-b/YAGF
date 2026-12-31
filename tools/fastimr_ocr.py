@@ -3,6 +3,7 @@
 import argparse
 import base64
 from contextlib import nullcontext
+from functools import partial
 from importlib.metadata import PackageNotFoundError, version
 import json
 import os
@@ -11,6 +12,7 @@ import re
 import sys
 import time
 
+import numpy as np
 from PIL import Image, ImageOps
 
 
@@ -241,22 +243,132 @@ def load_book(directory, source, page):
         return None
 
 
+def _edge_rows(band, cutoff, paper):
+    """Continue only strokes connected to the crop until their ink stops."""
+    active = band[0] < cutoff
+    extra = []
+    for row in band[1:]:
+        near = active.copy()
+        near[1:] |= active[:-1]
+        near[:-1] |= active[1:]
+        dark = row < cutoff
+        if not (near & dark).any():
+            return extra
+        active = np.zeros_like(near)
+        ends = np.flatnonzero(np.diff(dark, prepend=False, append=False))
+        for left, right in ends.reshape(-1, 2):
+            if near[left:right].any():
+                active[left:right] = True
+        extra.append(np.where(active, row, paper))
+    # No clear end to the mark before the limit or page boundary.
+    return []
+
+
+def _overline_rows(image, box, cutoff):
+    """Include a nearby rule only if it ends at both sides of this span."""
+    x, y, right, bottom = box
+    width, height = right-x, bottom-y
+    pad = max(3, round(.14*height))
+    top = y-round(.3*height)
+    if width < 1.15*height or top < 0 or x < pad or right+pad > image.width:
+        return []
+    band = np.asarray(image.crop((x-pad, top, right+pad, y)).convert("L"))
+    dark = band < cutoff
+    occupied = np.flatnonzero(dark[:, pad:-pad].any(axis=1))
+    if not len(occupied):
+        return []
+    end = int(occupied[-1])+1
+    start = end
+    while start and dark[start-1, pad:-pad].all():
+        start -= 1
+    if (not start or not 1 <= end-start <= max(2, .11*height)
+            or dark[start:end, [0, -1]].any() or dark[start-1].any()
+            or len(band)-end > .17*height):
+        return []
+    return list(band[start:, pad:-pad][::-1])
+
+
+def _print_crop(image, box, crop):
+    """Recover a clipped descender or accent from the original page."""
+    x, y, right, bottom = box
+    if not (10 <= crop.height <= 165 and 6 <= crop.width <= 1800):
+        return crop
+    gray = np.asarray(crop)
+    if min(gray[0].min(), gray[-1].min()) >= 185 and crop.width < 1.15*crop.height:
+        return crop
+    paper = int(np.searchsorted(np.bincount(gray.ravel(), minlength=256).cumsum(), .72*gray.size))
+    contrast = paper-int(gray.min())
+    if contrast < 45:
+        return crop
+    cutoff = paper-.38*contrast
+    margin = max(4, round(.35*crop.height)+1)
+    top = max(0, y-margin)
+    end = min(image.height, bottom+margin)
+    up, down = [], []
+    if y > top and gray[0].min() < cutoff:
+        band = np.asarray(image.crop((x, top, right, y+1)).convert("L"))
+        up = _edge_rows(band[::-1], cutoff, paper)
+    elif gray[0].min() >= cutoff:
+        up = _overline_rows(image, box, cutoff)
+    if bottom < end and gray[-1].min() < cutoff:
+        band = np.asarray(image.crop((x, bottom-1, right, end)).convert("L"))
+        down = _edge_rows(band, cutoff, paper)
+    if not up and not down:
+        return crop
+    return Image.fromarray(np.vstack([*reversed(up), gray, *down]).astype(np.uint8))
+
+
+def _read_print(reader, crop, extended, *args, detail=None):
+    """Keep the original if extending a clipped stroke does not help."""
+    answer = reader(crop, *args)
+    if extended is not crop:
+        other = reader(extended, *args)
+        if (other and other[1] >= .93 and answer
+                and other[0] == r"\overline{" + answer[0] + "}"):
+            return other
+        if other and other[1] >= .92 and (not answer or other[1] > answer[1]+.01):
+            return other
+    if not answer and detail is not None:
+        high = reader(detail, *args)
+        if high and _strong_layout(*high):
+            return high
+    return answer
+
+
+def _strong_layout(text, confidence, minimum=.96):
+    """Reserve the expensive retry for ambiguous letters and simpler layouts."""
+    return confidence >= minimum and (
+        any(text.count(c) >= 2 for c in "_=,")
+        or ("\\" in text and text.count("(") >= 2)
+        or bool(re.fullmatch(r"\(\d+(?:\^\{\d+\}\d*)*\)[.,;]?", text))
+    )
+
+
+def _use_print(entry, match):
+    entry.pop("error", None)
+    entry.update(text=match[0], confidence=match[1], mode="expression", verification="print")
+
+
 def recognize(readers, image, boxes, deadline, retry_path=None, *,
               book_pairs=None, verifier=None, spatial=None, detail=None, book=None):
     results = []
+    use_print = "inline" in readers and verifier and hasattr(type(verifier), "printed")
     for start in range(0, len(boxes), 32):
         batch = boxes[start:start + 32]
         entries = [{"box": [x, y, right-x, bottom-y]} for x, y, right, bottom in batch]
         crops = {}
         originals = {}
+        extended = {}
         for i, box in enumerate(batch):
             if time.monotonic() >= deadline:
                 break
             crop = image.crop(box).convert("L")
             bounds = ImageOps.invert(crop).point(lambda v: 255 if v > 65 else 0).getbbox()
             if bounds:
+                if use_print or (book is not None and "inline" in readers):
+                    extended[i] = _print_crop(image, box, crop)
                 if book is not None and "inline" in readers:
-                    match = book.recognize(crop)
+                    match = _read_print(book.recognize, crop, extended[i])
                     if match:
                         entries[i].update(text=match[0], confidence=match[1], mode="inline-book",
                                           verification="book-glyphs")
@@ -265,6 +377,17 @@ def recognize(readers, image, boxes, deadline, retry_path=None, *,
                 originals[i] = crop
         pending = list(crops)
         details = source_crops(detail, start, originals, deadline) if "inline" in readers else {}
+        # A low-resolution crop can join several indices into one blob.
+        # Try the renderer's original 2x ink before giving up on the book.
+        if book is not None and details:
+            for i, high in details.items():
+                if time.monotonic() >= deadline:
+                    break
+                match = book.recognize(high)
+                if match and _strong_layout(*match, minimum=.92):
+                    entries[i].update(text=match[0], confidence=match[1], mode="inline-book",
+                                      verification="book-glyphs")
+            pending = [i for i in pending if "text" not in entries[i]]
         alternatives = {}
         compact = {}
         uncertain = {}
@@ -342,6 +465,19 @@ def recognize(readers, image, boxes, deadline, retry_path=None, *,
                 reading = alternatives[i]
                 entries[i].update(text=reading.latex, confidence=reading.confidence, mode="expression")
         pending = [i for i in pending if i not in alternatives]
+        # A complete, strongly supported layout can avoid a much slower
+        # image-to-LaTeX retry. Keep the existing retry for uncertain words,
+        # individual scripts and any competing compact or spatial reading.
+        if retry_path and use_print:
+            for i in pending:
+                if time.monotonic() >= deadline:
+                    break
+                if i in compact or i in uncertain:
+                    continue
+                match = _read_print(verifier.printed, originals[i], extended[i], "", detail=details.get(i))
+                if match and _strong_layout(*match):
+                    _use_print(entries[i], match)
+            pending = [i for i in pending if "text" not in entries[i]]
         if retry_path:
             fallback(retry_path, batch, entries, pending, deadline)
         for i, reading in uncertain.items():
@@ -357,6 +493,22 @@ def recognize(readers, image, boxes, deadline, retry_path=None, *,
             if not same_styled_notation(entry.get("text", ""), reading.latex):
                 entry.pop("error", None)
                 entry.update(text=reading.latex, confidence=reading.confidence, mode="inline")
+        # Spelling proposals and standalone equations have different gates.
+        # Only the primary inline path can refine a complete span of print.
+        if use_print:
+            for i, crop in originals.items():
+                if time.monotonic() >= deadline:
+                    break
+                entry = entries[i]
+                if entry.get("mode") == "inline-book" or entry.get("verification") == "print":
+                    continue
+                read = verifier.printed
+                if entry.get("mode") in ("expression", "inline"):
+                    read = partial(read, sequence=True)
+                match = _read_print(read, crop, extended[i], entry.get("text", ""),
+                                    detail=details.get(i) if not entry.get("text") else None)
+                if match:
+                    _use_print(entry, match)
         for entry in entries:
             if "text" not in entry and "error" not in entry:
                 entry["error"] = ("Formula time budget exhausted" if time.monotonic() >= deadline

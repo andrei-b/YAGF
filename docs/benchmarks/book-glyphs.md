@@ -140,14 +140,171 @@ Keep it private along with the project.
 
 At recognition time the helper selects a profile using the source file's
 SHA-256 fingerprint. It excludes all examples from the current page before
-fitting the classifier. The profile supports single-digit subscripts,
-primes, comparisons, addition, lists and parentheses. The reader needs
-at least two distinct glyph labels. A match needs agreement across
-several ink thresholds. Unrecognized spans go through the ordinary
-readers. Spelling checks and standalone formulas keep their original
-paths. Unset `YAGF_FASTIMR_BOOK_DIR` to disable the profile.
+fitting the classifier. With the updated FastIMR model, the profile
+supports individual letters, Greek and styled print, primes, subscripts,
+superscripts, nested indices, lists and comparisons. Include whole
+expressions to demonstrate the script positions. The profile needs at
+least two distinct glyph labels and accepts up to 512 labeled glyphs
+before resizing. Each reading needs support from multiple ink thresholds
+and at least two content glyphs matched to this book. Other spans go
+through the ordinary readers. Spelling checks and standalone formulas
+keep their original paths. Unset `YAGF_FASTIMR_BOOK_DIR` to disable the profile.
 
-### Four-page DjVu replay
+### Use other pages of a DjVu book
+
+You can also supply reviewed regions directly from the source DjVu
+when the project contains few recognized pages. Use a separate directory
+for this form of `review.json`. Render a reference page at its native size
+and compute the source fingerprint with the following commands.
+
+```sh
+mkdir -p build/native-book
+ddjvu -format=pnm -page=3 book.djvu build/native-book/page3.pnm
+sha256sum book.djvu
+```
+
+Record the lowercase digest and the checked labels in
+`build/native-book/review.json`. Page numbers start at one. Each box
+contains the left and top offsets, width and height in pixels of the
+native page, measured from its top left. Replace the illustrative values
+below with your own. Use a different region for each example.
+
+```json
+{
+  "source_sha256": "REPLACE_WITH_THE_64_HEX_DIGITS",
+  "examples": [
+    {"page": 3, "box": [320, 420, 73, 42], "latex": "A_{1}"},
+    {"page": 5, "box": [540, 800, 82, 45], "latex": "B_{2}"},
+    {"page": 7, "box": [615, 270, 39, 43], "latex": "\\alpha"}
+  ]
+}
+```
+
+Build the profile using the original file and a Python environment
+containing the updated FastIMR package. This requires `ddjvu` on the path.
+
+```sh
+python tools/fastimr_book.py build-djvu book.djvu build/native-book
+export YAGF_FASTIMR_BOOK_DIR="$PWD/build/native-book/profiles"
+export YAGF_FASTIMR_PYTHON="$(command -v python)"
+yagf2
+```
+
+The builder verifies the fingerprint, renders each selected page once
+and checks the region boundaries and glyph alignment. A failed build
+leaves an existing profile intact. Profiles for different books can
+share one directory because the file name is the source fingerprint.
+The JSON contains readable labels and the original cropped pixels.
+
+### Four books with separate training and test pages
+
+The four local projects contained inline FastIMR requests and spelling
+checks. Their DjVu sources supplied more pages for training, profile
+fitting and evaluation. The original project files were left unchanged.
+The new FastIMR print model learned from 3,634 distinct glyph images on
+55 pages alongside other scanned symbols and rendered fonts. The four
+optional profiles used 689 references on 82 other pages.
+
+| Book | Shared training glyphs | Profile references | Reserved pages | Reserved formulas |
+| --- | ---: | ---: | ---: | ---: |
+| s01 | 675 | 177 | 7 | 40 |
+| s02 | 1,267 | 146 | 5 | 40 |
+| s03 | 1,444 | 240 | 3 | 40 |
+| s04 | 248 | 126 | 6 | 40 |
+| Total | 3,634 | 689 | 21 | 160 |
+
+The 160 hand-transcribed, multi-glyph formulas include 151 distinct
+readings. The test pages contributed no training or profile examples.
+The labels were fixed before testing the updated reader. The same 160
+spans were checked at native resolution (300 or 400 dpi) and at 150 dpi.
+At each resolution all 160 cropped ink masks were distinct. None exactly
+matched a four-book training glyph, a profile crop or a development
+example. Seven formulas shared a transcription with a profile example.
+The measurements are paired. Each tests selected inline expressions
+with known boundaries on other pages of the same four books.
+
+The baseline uses YAGF `bfce29b` and FastIMR `418e546` without profiles.
+All three columns at each resolution use the same local fallback setup.
+The updated YAGF helper can inspect the immediate edge of a cropped
+stroke. The following comparison keeps the optional 2× render disabled
+for every reader. The last column in each group enables the new book
+profiles on top of the updated YAGF reader.
+
+| Book | Before 150 | Updated 150 | Profile 150 | Before native | Updated native | Profile native |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| s01 | 15 | 19 | 25 | 9 | 19 | 24 |
+| s02 | 5 | 21 | 27 | 10 | 27 | 33 |
+| s03 | 16 | 25 | 29 | 20 | 27 | 32 |
+| s04 | 20 | 28 | 29 | 16 | 26 | 30 |
+| Total out of 160 | 56 | 93 | 110 | 55 | 99 | 119 |
+
+A match requires the whole expression with punctuation. The comparison
+ignores whitespace, spacing and delimiter sizing commands, braces around
+single alphanumeric indices and common aliases for primes, ellipses,
+inequalities, arrows and stars. A blank counts as a miss. The profiles
+corrected 20 misses and introduced three errors at 150 dpi. At native
+resolution they corrected 22 misses and introduced two errors. Letter
+case in small indices, lowercase l versus capital I and nested scripts
+are still difficult. Compare several separate pages before enabling a
+profile for a whole book.
+
+FastIMR's own inline API uses a math classifier and different retry
+rules. On these same crops its baseline, updated and profile-assisted
+scores were 37, 101 and 109 at 150 dpi, and 39, 110 and 119 at native
+resolution. Its profiles gained most on s02 and s03 and cost one match
+each on s01 and s04 at both resolutions.
+
+Of the 160 spans, 101 contained indices or exponents. The direct reader
+matched 27 of these at native resolution before the update, 62 after it
+and 67 with profiles. At 150 dpi the counts were 19, 53 and 59.
+
+In a separate replay, YAGF could request a freshly rendered 2× crop
+for 152 eligible spans at 150 dpi. The baseline, updated and profile
+scores were 57, 93 and 111 out of 160. Using the full native scan helped
+more than retrying small crops alone.
+
+### Development checks and regressions
+
+The four project histories supplied 200 distinct primary requests
+across 11 pages. A visual review retained 150 complete, non-overlapping
+inline formulas. With the saved input pixels, direct FastIMR inline
+recognition rose from 41 to 147. The other three were left blank.
+YAGF with local fallbacks went from 56 to 149. With a 2× render of
+eligible crops and the book profiles, YAGF matched 150. The compiled
+reader and the Python helper returned identical text on all 200 boxes
+in both profile-assisted replays. The historical masks cannot all be
+reconstructed for a new source render.
+
+The score excludes 14 overlapping requests, 28 partial or mixed spans
+and eight prose crops. Two mixed spans changed and remained incorrect.
+One included a word after a formula. The other included a closing
+parenthesis from the surrounding sentence. All eight prose crops
+and 121 separate spelling checks retained their
+previous readings. On 2,459 boxes the text OCR had labeled as words,
+FastIMR selected the same 15 before and after the change. Two changed
+readings were verified formulas. The profiles matched four actual
+formulas in that set.
+
+A further 190 formulas on 13 separate pages were inspected during
+development. The updated YAGF reader matched 171 at 150 dpi and 169 at
+native size. With book profiles it matched 186 and 188. These and the
+saved-page replay helped refine the reader. Use the reserved-page
+table above to judge how well the changes carry over.
+
+The previous 36-example s01 profile also loaded successfully. Keeping
+the previous fallback readings and excluding the target page before
+fitting raised the four-page result from 42/52 to 48/52.
+
+Older regression checks used no profiles. Exact matches on 211
+difficult book crops went from 106 to 157 for FastIMR and from
+134 to 153 for YAGF with local fallbacks. On 710 GTDB expressions
+FastIMR went from 693 to 698. On another 3,729 regression examples
+it went from 3,129 to 3,261. It retained every previously correct
+FastIMR reading on these checks, but also made 34 incorrect predictions
+on previously blank crops in the last set. The older checks were used
+during development and are reported separately.
+
+### Earlier four-page DjVu replay
 
 The s01 project contained four pages at 150 and 400 dpi. The saved
 history had 56 distinct primary inline requests after removing repeated

@@ -154,6 +154,16 @@ test -x "$math_env/bin/python" || python3 -m venv "$math_env"
 
 FastIMR 0.5.0 also works. It uses its scientific reader for longer inline expressions.
 
+The shared print classifier and expanded book profiles require the
+updated FastIMR source or a wheel built from it. To use a checkout next
+to YAGF, run the following from the YAGF repository root after setting
+up the Python environment above.
+
+```sh
+"$math_env/bin/python" -m pip install --upgrade ../fastimr
+"$math_env/bin/python" -c 'from fastimr import BookReader, InlineVerifier; assert hasattr(InlineVerifier, "printed")'
+```
+
 For a separate environment, set `YAGF_FASTIMR_PYTHON` to the absolute path
 of its Python executable before launching YAGF. In **Tools → Recognition settings…**
 select **Inline formulas** and **Standalone formulas** independently, then
@@ -201,11 +211,17 @@ Keep the page dimensions and cropping consistent. A close match to one
 reviewed example on a different page can prompt a suggestion for an index
 or a letter's case. Samples stay in memory while the document is open.
 
-For recurring misreadings such as a printed `α` read as `a`, a FastIMR
-build with `BookReader` also supports [local profiles made from checked
-formula crops](docs/benchmarks/book-glyphs.md#reviewed-formula-profiles).
-This optional reader uses the source file fingerprint to select the book
-and excludes examples from the page being recognized.
+The FastIMR inline reader can also verify whole expressions, including
+Greek letters, lists and nested scripts, with its shared print model. YAGF
+checks clipped strokes against the page and can retry a difficult span
+using the higher-resolution source rendering. The original crop coordinates
+stay unchanged.
+
+For recurring misreadings such as a printed `α` read as `a`, build a
+[local profile](docs/benchmarks/book-glyphs.md#reviewed-formula-profiles)
+from reviewed project crops or native DjVu regions. This optional reader
+selects a profile by source fingerprint and excludes examples from the
+page being recognized.
 
 The bundled paired reader also uses `inline-detail.onnx` to check small
 letters at two ink thresholds. A script correction must already be among

@@ -21,6 +21,102 @@ spec.loader.exec_module(fastimr_ocr)
 
 
 class FastImrFallbackTests(unittest.TestCase):
+    def test_clipped_scripts_use_only_strokes_connected_to_the_box(self):
+        image = Image.new("L", (48, 48), 215)
+        draw = ImageDraw.Draw(image)
+        box = (4, 12, 44, 36)
+        draw.rectangle((10, 9, 12, 16), fill=25)
+        draw.rectangle((26, 32, 27, 38), fill=25)
+        # Detached ink on adjacent lines and in other columns.
+        draw.rectangle((10, 4, 12, 6), fill=0)
+        draw.rectangle((34, 8, 39, 11), fill=0)
+        draw.rectangle((6, 36, 11, 42), fill=0)
+        crop = image.crop(box)
+        result = fastimr_ocr._print_crop(image, box, crop)
+        self.assertEqual(result.size, (40, 30))
+        self.assertEqual(result.crop((0, 3, 40, 27)).tobytes(), crop.tobytes())
+        self.assertEqual(result.getpixel((6, 0)), 25)
+        self.assertEqual(result.getpixel((22, 29)), 25)
+        self.assertEqual(result.getpixel((32, 1)), 215)
+        self.assertEqual(result.getpixel((4, 29)), 215)
+
+    def test_clipped_stroke_needs_a_clear_end_before_the_margin(self):
+        image = Image.new("L", (24, 80), 255)
+        ImageDraw.Draw(image).line((14, 0, 14, 79), fill=0, width=3)
+        box = (0, 30, 24, 50)
+        crop = image.crop(box)
+        self.assertIs(fastimr_ocr._print_crop(image, box, crop), crop)
+        self.assertIs(fastimr_ocr._print_crop(image, (0, 0, 24, 80), image), image)
+
+    def test_overline_requires_an_isolated_rule_matching_the_full_width(self):
+        box = (9, 15, 54, 43)
+        for start, end, extra in [(7, 54, True), (7, 59, False), (20, 54, False)]:
+            with self.subTest(start=start, end=end):
+                image = Image.new("L", (65, 50), 225)
+                draw = ImageDraw.Draw(image)
+                draw.rectangle((start, 11, end, 12), fill=0)
+                draw.rectangle((11, 16, 51, 36), fill=35)
+                crop = image.crop(box)
+                result = fastimr_ocr._print_crop(image, box, crop)
+                self.assertEqual(result.height, 32 if extra else 28)
+        reader = Mock(side_effect=[("A(x)", .999), (r"\overline{A(x)}", .99)])
+        self.assertEqual(fastimr_ocr._read_print(reader, crop, image)[0], r"\overline{A(x)}")
+
+    def test_print_retry_requires_a_confident_improvement(self):
+        crop = Image.new("L", (30, 22), 255)
+        more = Image.new("L", (30, 25), 255)
+        initial = ("x_{a}", .95)
+        for retry in (None, ("x_{q}", .952), ("x_{q}", .91)):
+            reader = Mock(side_effect=[initial, retry])
+            self.assertEqual(fastimr_ocr._read_print(reader, crop, more), initial)
+        reader = Mock(side_effect=[None, ("x_{q}", .89)])
+        self.assertIsNone(fastimr_ocr._read_print(reader, crop, more))
+        reader = Mock(side_effect=[initial, ("x_{q}", .99)])
+        self.assertEqual(fastimr_ocr._read_print(reader, crop, more), ("x_{q}", .99))
+
+    def test_book_recovery_preserves_page_coordinates(self):
+        image = Image.new("L", (52, 48), 255)
+        ImageDraw.Draw(image).rectangle((14, 32, 18, 38), fill=0)
+        book = Mock()
+        book.recognize.side_effect = [None, ("x_{q}", .99)]
+        reader = Mock()
+        answer, = fastimr_ocr.recognize({"inline": reader}, image, [(4, 12, 44, 36)],
+                                         time.monotonic()+10, book=book)
+        self.assertEqual([call.args[0].height for call in book.recognize.call_args_list], [24, 27])
+        self.assertEqual(answer["box"], [4, 12, 40, 24])
+        self.assertEqual(answer["text"], "x_{q}")
+        self.assertEqual(answer["mode"], "inline-book")
+        reader.recognize_many.assert_not_called()
+
+    def test_book_rechecks_merged_indices_at_source_resolution(self):
+        image = Image.new("L", (80, 16), 255)
+        ImageDraw.Draw(image).rectangle((1, 2, 78, 13), fill=0)
+        box = (0, 0, 80, 16)
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder)
+            image.resize((160, 32)).save(path / "detail-0.png")
+            for high, accepted in [(("A_{1},A_{2}", .94), True),
+                                   (("A_{1},A_{2}", .88), False), (("A_{1}", .99), False)]:
+                book = Mock()
+                book.recognize.side_effect = [None, high]
+                generic = Mock()
+                generic.recognize_many.return_value = [None]
+                answer, = fastimr_ocr.recognize({"inline": generic}, image, [box],
+                                                 time.monotonic()+10, detail=path, book=book)
+                self.assertEqual(book.recognize.call_args.args[0].size, (160, 32))
+                self.assertEqual(answer.get("mode") == "inline-book", accepted)
+                self.assertEqual(answer["box"], list(box))
+                self.assertEqual(generic.recognize_many.called, not accepted)
+
+    def test_printed_source_retry_needs_structural_evidence(self):
+        crop = Image.new("L", (80, 18), 255)
+        high = Image.new("L", (160, 36), 255)
+        for match, accepted in [(("P_{k},P_{n}", .97), True),
+                                (("P_{k}", .99), False), (("P_{k},P_{n}", .92), False)]:
+            reader = Mock(side_effect=[None, match])
+            found = fastimr_ocr._read_print(reader, crop, crop, "", detail=high)
+            self.assertEqual(found, match if accepted else None)
+
     def test_source_retry_keeps_coordinates_and_checks_geometry(self):
         image = Image.new("L", (60, 16), 0)
         boxes = [(x, 0, x+20, 16) for x in range(0, 60, 20)]
@@ -51,6 +147,59 @@ class FastImrFallbackTests(unittest.TestCase):
             answer, = fastimr_ocr.recognize(dict.fromkeys(modes, reader), image, [(0, 0, 20, 16)],
                                              time.monotonic()+10, verifier=Verifier())
             self.assertEqual(answer.get("text"), "G'" if "inline" in modes else None)
+
+    def test_printed_pass_sees_original_and_preserves_book_and_other_modes(self):
+        class Verifier:
+            def check(self, *args):
+                return None
+
+            def printed(self, crop, text, *, sequence=False):
+                self.request = crop.size, text
+                self.sequence = sequence
+                return ("B_{1},", .96)
+
+        verifier = Verifier()
+        image = Image.new("L", (40, 16), 255)
+        ImageDraw.Draw(image).rectangle((1, 2, 15, 10), fill=0)
+        image.paste(image.crop((0, 0, 20, 16)), (20, 0))
+        boxes = [(0, 0, 20, 16), (20, 0, 40, 16)]
+        reading = SimpleNamespace(latex="B_{1}", confidence=.95, alternatives=())
+        reader = Mock()
+        reader.recognize_many.side_effect = lambda images: [reading for _ in images]
+        for modes in (["expression"], ["expression", "line"]):
+            answer, = fastimr_ocr.recognize(dict.fromkeys(modes, reader), image, boxes[:1],
+                                             time.monotonic()+10, verifier=verifier)
+            self.assertEqual(answer["text"], "B_{1}")
+            self.assertFalse(hasattr(verifier, "request"))
+        book = Mock()
+        book.recognize.side_effect = [("A_{1}", .99), None]
+        answers = fastimr_ocr.recognize({"expression": reader, "inline": reader}, image, boxes,
+                                         time.monotonic()+10, verifier=verifier, book=book)
+        self.assertEqual(verifier.request, ((20, 16), "B_{1}"))
+        self.assertEqual([a["text"] for a in answers], ["A_{1}", "B_{1},"])
+        self.assertEqual([a["verification"] for a in answers], ["book-glyphs", "print"])
+        self.assertTrue(verifier.sequence)
+
+    def test_only_confident_complete_layouts_can_skip_the_expensive_retry(self):
+        class Verifier:
+            def printed(self, crop, text, *, sequence=False):
+                if text:
+                    return None
+                return ("a_{1}+b_{2}", .99 if crop.width == 60 else .90)
+
+        image = Image.new("L", (100, 25), 0)
+        boxes = [(0, 0, 60, 25), (60, 0, 100, 25)]
+        reader = Mock()
+        reader.recognize_many.side_effect = lambda images: [None for _ in images]
+        with patch.dict(sys.modules, {"math_ocr": math_ocr}), patch.object(
+                math_ocr, "recognize", return_value=[{"text": "B_{3}"}]) as rapid:
+            answers = fastimr_ocr.recognize({"inline": reader}, image, boxes,
+                                             time.monotonic()+10, "page.png", verifier=Verifier())
+        self.assertEqual(rapid.call_args.args, ("page.png", boxes[1:]))
+        self.assertEqual([a["text"] for a in answers], ["a_{1}+b_{2}", "B_{3}"])
+        self.assertEqual(answers[0]["verification"], "print")
+        self.assertEqual(answers[1]["mode"], "rapid-latex-ocr")
+        self.assertFalse(fastimr_ocr._strong_layout("a_{1}", .999))
 
     def test_expression_before_script_and_no_double_vote_in_spelling(self):
         create = lambda mode: mode

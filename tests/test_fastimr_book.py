@@ -70,6 +70,48 @@ class FastImrBookTests(unittest.TestCase):
             self.assertIsNone(fastimr_ocr.load_book(self.directory, self.source, 2))
         self.reader.assert_not_called()
 
+    def test_native_regions_use_the_correct_book_page_and_pixels(self):
+        source = self.directory / "scan.djvu"
+        source.write_bytes(b"the original document")
+        key = hashlib.sha256(source.read_bytes()).hexdigest()
+        rows = [dict(page=n, box=[1, 2, 20, 14], latex=text)
+                for n, text in [(3, "A_{1}"), (5, "B_{2}"), (4, "")]]
+        rows.append(dict(page=3, box=[22, 2, 20, 14], latex="B_{1}"))
+        manifest = self.directory / "review.json"
+        manifest.write_text(json.dumps(dict(source_sha256=key, examples=rows)))
+        with patch.object(fastimr_book, "_page",
+                          side_effect=lambda path, n: Image.new("L", (44, 18), n)) as render:
+            fastimr_book.build_djvu(source, self.directory)
+            self.assertEqual(render.call_count, 2)
+        profile = self.directory / "profiles" / (key + ".json")
+        before = profile.read_bytes()
+        fastimr_ocr.load_book(profile.parent, key, 3)
+        samples, = self.reader.call_args.args
+        (crop, text), = samples
+        self.assertEqual((text, crop.size, crop.getextrema()), ("B_{2}", (20, 14), (5, 5)))
+
+        source.write_bytes(b"different document")
+        with patch.object(fastimr_book, "_page") as render, self.assertRaises(ValueError):
+            fastimr_book.build_djvu(source, self.directory)
+        render.assert_not_called()
+        self.assertEqual(profile.read_bytes(), before)
+
+    def test_bad_native_regions_do_not_produce_a_profile(self):
+        path = self.directory / "scan.djvu"
+        path.write_bytes(b"scan")
+        key = hashlib.sha256(path.read_bytes()).hexdigest()
+        sample = dict(page=1, box=[0, 0, 20, 14], latex="X_{1}")
+        for rows in ([sample, sample], [dict(sample, page=0)], [dict(sample, page=True)],
+                     [dict(sample, box=[1, 1, 50, 14])], [dict(sample, box=[0, 0, -3, 10])],
+                     [dict(sample, box=[0, 0, 2, 2])], [dict(sample, latex="  ")]):
+            with self.subTest(rows=rows), self.assertRaises(ValueError):
+                (self.directory / "review.json").write_text(json.dumps(
+                    dict(source_sha256=key, examples=rows)))
+                with patch.object(fastimr_book, "_page", return_value=Image.new("L", (40, 20))):
+                    fastimr_book.build_djvu(path, self.directory)
+        self.assertFalse((self.directory / "profiles").exists())
+        self.reader.assert_not_called()
+
     def test_fallback_keeps_the_correct_crop_and_display_skips_profile(self):
         scan = Image.new("L", (40, 16), 0)
         boxes = [(0, 0, 20, 16), (20, 0, 40, 16)]
@@ -87,3 +129,14 @@ class FastImrBookTests(unittest.TestCase):
             fastimr_ocr.recognize({mode: generic}, scan, boxes, time.monotonic()+10,
                                   book=self.reader)
         self.assertEqual(self.reader.recognize.call_count, 2)
+
+    def test_failed_replace_leaves_only_the_previous_profile(self):
+        folder = self.directory / "profiles"
+        folder.mkdir()
+        profile = folder / (self.source + ".json")
+        profile.write_text("previous")
+        reviewed = [(1, Image.new("L", (24, 14), 180), "x_{2}")]
+        with patch.object(Path, "replace", side_effect=OSError("cannot write")), self.assertRaises(OSError):
+            fastimr_book._save(self.directory, self.source, reviewed)
+        self.assertEqual(profile.read_text(), "previous")
+        self.assertEqual(list(folder.iterdir()), [profile])

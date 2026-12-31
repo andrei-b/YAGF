@@ -65,6 +65,15 @@ To use the original setup, choose **Original inline reader** and the standalone 
 
 With **FastIMR 0.6.0 · Inline**, YAGF checks short scripts against other text in the book. FastIMR also checks Greek letters and two-letter indices and reads longer expressions at several image sizes. Unresolved formulas can retry locally with Rapid LaTeX OCR, which may take a few extra seconds. Spelling checks skip that retry. For a missed expression, select just the formula and choose **Mark as inline formula**.
 
+The updated FastIMR reader checks the layout of complete inline spans and
+can recover clipped indices from the page. If a book repeatedly confuses
+the same letters, [build a private book profile](benchmarks/book-glyphs.md#reviewed-formula-profiles)
+from checked examples on several pages. You can use the original DjVu
+even when the project only contains one recognized page. Start YAGF with
+`YAGF_FASTIMR_BOOK_DIR` pointing to the profiles folder and recognize
+the page again. The reader selects the matching book automatically and
+excludes that page's examples from the fit.
+
 Draw a **Math** block around a printed equation, a bracketed matrix or a system of equations. Leave out surrounding prose and equation numbers. For a system, keep one equals sign per row and leave clear space between rows. Select the block and click **Recognize**.
 
 **Full formulas** uses the expression reader for arrows, blackboard-bold letters and indexed operators as well as dedicated readers for structured equations. FastIMR 0.6.0 checks long chains and nested displays using a model trained on whole formulas. Unresolved crops can retry locally with Rapid LaTeX OCR. New recognition history entries include the installed FastIMR version when the Python package reports it. Check the result against the scan, especially small fraction bars, similar letters, scripts and matrix entries. A high score can still accompany an incorrect result.
