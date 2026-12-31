@@ -201,6 +201,12 @@ Keep the page dimensions and cropping consistent. A close match to one
 reviewed example on a different page can prompt a suggestion for an index
 or a letter's case. Samples stay in memory while the document is open.
 
+For recurring misreadings such as a printed `α` read as `a`, a FastIMR
+build with `BookReader` also supports [local profiles made from checked
+formula crops](docs/benchmarks/book-glyphs.md#reviewed-formula-profiles).
+This optional reader uses the source file fingerprint to select the book
+and excludes examples from the page being recognized.
+
 The bundled paired reader also uses `inline-detail.onnx` to check small
 letters at two ink thresholds. A script correction must already be among
 the reader's candidates and agree with the printed position.

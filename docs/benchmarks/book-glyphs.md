@@ -105,3 +105,76 @@ confirmed that reading. The replay used saved word boxes and kept the
 other readers fixed. A separate check of the final visual model on the
 same project reproduced the page 30 match and produced no symbol
 suggestions on 960 eligible crops. Whole-book accuracy remains unmeasured.
+
+## Reviewed formula profiles
+
+Use a FastIMR checkout or wheel that provides `BookReader` in the same
+Python environment as the inline helper. The feature is opt-in. The
+following commands use the YAGF repository root and a local project with
+saved FastIMR inline recognition history.
+
+```sh
+python tools/fastimr_book.py extract my-book.yagf.json build/my-book
+```
+
+Compare the exported images with the original page. In
+`build/my-book/review.json`, fill in only the `latex` fields of clear,
+separated formulas. Leave other fields intact. Leave uncertain readings
+empty. Enter literal LaTeX with JSON escaping, for example
+`"\\alpha>\\beta"`, `"a'_{1}=b'_{2}"` and `"(A_{1},A_{2})"`. Include
+printed punctuation. Pick examples from multiple pages. Then run
+
+```sh
+python tools/fastimr_book.py build my-book.yagf.json build/my-book
+export YAGF_FASTIMR_BOOK_DIR="$PWD/build/my-book/profiles"
+export YAGF_FASTIMR_PYTHON="$(command -v python)"
+yagf2
+```
+
+Select FastIMR for inline recognition and rerun recognition on the
+target page. The build tool reads the original pixels from the saved
+history, checks the input checksum and checks that every labeled crop
+can be split into the expected glyphs. Remove labels on touching print
+if alignment fails. The profile contains grayscale crops and labels.
+Keep it private along with the project.
+
+At recognition time the helper selects a profile using the source file's
+SHA-256 fingerprint. It excludes all examples from the current page before
+fitting the classifier. The profile supports single-digit subscripts,
+primes, comparisons, addition, lists and parentheses. The reader needs
+at least two distinct glyph labels. A match needs agreement across
+several ink thresholds. Unrecognized spans go through the ordinary
+readers. Spelling checks and standalone formulas keep their original
+paths. Unset `YAGF_FASTIMR_BOOK_DIR` to disable the profile.
+
+### Four-page DjVu replay
+
+The s01 project contained four pages at 150 and 400 dpi. The saved
+history had 56 distinct primary inline requests after removing repeated
+runs. Four included prose and were left out of the formula score. All
+four retained their previous readings. Another 32 spelling checks were
+kept separate. A visual transcription supplied the labels because the
+project had no reviewed words.
+
+The local baseline reproduced the saved primary readings. The profile
+used 36 checked formulas across the four pages. Each row below excludes
+that page's own examples before fitting. The comparison uses the same
+crop boundaries and local fallback readers. It ignores spacing commands,
+whitespace and equivalent prime notation, and counts alphabet, case,
+index and punctuation differences as errors.
+
+| Source page | Correct before | Correct with profile |
+| --- | ---: | ---: |
+| 22 | 4/18 | 16/18 |
+| 23 | 3/9 | 9/9 |
+| 24 | 1/5 | 3/5 |
+| 26 | 7/20 | 14/20 |
+| Total | 15/52 | 42/52 |
+
+In a second comparison, 18 references on pages 22 and 24 supplied
+52 glyphs from 10 classes. On pages 23 and 26, exact readings rose
+from 10/29 to 23/29. The recovered spans included primed equalities,
+Greek comparisons and numbered Fraktur letters. The set was inspected
+during development. Both comparisons measure a single book with known
+formula boundaries. They provide no estimate of full-page detection
+or general FastIMR accuracy.

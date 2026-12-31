@@ -1,6 +1,7 @@
 """Read YAGF formula crops with FastIMR and a local-only Rapid LaTeX fallback."""
 
 import argparse
+import base64
 from contextlib import nullcontext
 from importlib.metadata import PackageNotFoundError, version
 import json
@@ -206,8 +207,42 @@ def source_crops(directory, start, originals, deadline):
     return details
 
 
+def load_book(directory, source, page):
+    """Fit only reviewed examples for this exact source, excluding the target page."""
+    if not directory or not source or not re.fullmatch("[0-9a-f]{64}", source) or not page or page < 1:
+        return None
+    path = Path(directory) / (source + ".json")
+    if not path.is_file():
+        return None
+    try:
+        from fastimr import BookReader
+
+        if path.stat().st_size > 8 * 1024 * 1024:
+            raise ValueError("Book profile is too large")
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if data["source_sha256"] != source or data["version"] != 1:
+            raise ValueError("Wrong book or profile version")
+        examples = []
+        for item in data["examples"]:
+            if type(item["page"]) is not int or item["page"] < 1:
+                raise ValueError("Invalid reference page")
+            if item["page"] == page:
+                continue
+            width, height = item["size"]
+            if not (10 <= height <= 180 and 6 <= width <= 10*height):
+                raise ValueError("Invalid reference size")
+            pixels = base64.b64decode(item["gray"], validate=True)
+            if len(pixels) != width*height or not isinstance(item["latex"], str):
+                raise ValueError("Invalid reference data")
+            examples.append((Image.frombytes("L", (width, height), pixels), item["latex"]))
+        return BookReader(examples) if examples else None
+    except (ImportError, OSError, TypeError, KeyError, ValueError, RuntimeError) as error:
+        print(f"Skipping optional FastIMR book profile: {error}", file=sys.stderr)
+        return None
+
+
 def recognize(readers, image, boxes, deadline, retry_path=None, *,
-              book_pairs=None, verifier=None, spatial=None, detail=None):
+              book_pairs=None, verifier=None, spatial=None, detail=None, book=None):
     results = []
     for start in range(0, len(boxes), 32):
         batch = boxes[start:start + 32]
@@ -220,6 +255,12 @@ def recognize(readers, image, boxes, deadline, retry_path=None, *,
             crop = image.crop(box).convert("L")
             bounds = ImageOps.invert(crop).point(lambda v: 255 if v > 65 else 0).getbbox()
             if bounds:
+                if book is not None and "inline" in readers:
+                    match = book.recognize(crop)
+                    if match:
+                        entries[i].update(text=match[0], confidence=match[1], mode="inline-book",
+                                          verification="book-glyphs")
+                        continue
                 crops[i] = crop.crop(bounds)
                 originals[i] = crop
         pending = list(crops)
@@ -335,6 +376,8 @@ def main():
     parser.add_argument("--spelling", action="store_true")
     parser.add_argument("--local-fallback", action="store_true")
     parser.add_argument("--book-pairs", type=Path)
+    parser.add_argument("--book-source")
+    parser.add_argument("--book-page", type=int)
     parser.add_argument("--detail", type=Path)
     args = parser.parse_args()
     deadline = time.monotonic() + args.time_budget
@@ -355,8 +398,9 @@ def main():
             if not (0 <= x < right <= image.width and 0 <= y < bottom <= image.height):
                 sys.exit("Invalid FastIMR equation crop.")
         retry_path = args.image if args.local_fallback and not args.spelling else None
-        verifier = spatial = book_pairs = None
+        verifier = spatial = book_pairs = book = None
         if args.inline and not args.spelling:
+            book = load_book(os.environ.get("YAGF_FASTIMR_BOOK_DIR"), args.book_source, args.book_page)
             if args.book_pairs:
                 book_pairs = json.loads(args.book_pairs.read_text())
             try:
@@ -368,7 +412,8 @@ def main():
             if args.local_fallback and os.environ.get("YAGF_FASTIMR_SPATIAL_RETRY", "1") != "0":
                 spatial = SpatialRetry(Reader)
         results = recognize(readers, image, boxes, deadline, retry_path,
-                            book_pairs=book_pairs, verifier=verifier, spatial=spatial, detail=args.detail)
+                            book_pairs=book_pairs, verifier=verifier, spatial=spatial, detail=args.detail,
+                            book=book)
         print(json.dumps(results, allow_nan=False))
 
 

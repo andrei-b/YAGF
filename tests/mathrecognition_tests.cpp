@@ -154,13 +154,20 @@ private slots:
     void fastImrUsesIndependentBookPairsOnce()
     {
         const auto oldPython = qgetenv("YAGF_FASTIMR_PYTHON");
+        const auto oldProfiles = qgetenv("YAGF_FASTIMR_BOOK_DIR");
         const auto restore = qScopeGuard([&] {
             if (oldPython.isNull()) qunsetenv("YAGF_FASTIMR_PYTHON");
             else qputenv("YAGF_FASTIMR_PYTHON", oldPython);
+            if (oldProfiles.isNull()) qunsetenv("YAGF_FASTIMR_BOOK_DIR");
+            else qputenv("YAGF_FASTIMR_BOOK_DIR", oldProfiles);
         });
         QFile runner(temporary.filePath("book-reader"));
         QVERIFY(runner.open(QIODevice::WriteOnly));
         runner.write("#!/bin/sh\n"
+                     "case \" $* \" in\n"
+                     "  *' --book-source test-source --book-page 2 '*) ;;\n"
+                     "  *) exit 3 ;;\n"
+                     "esac\n"
                      "while [ \"$#\" -gt 1 ]; do\n"
                      "    if [ \"$1\" = \"--book-pairs\" ]; then\n"
                      "        grep -Fq '\"0\":\"S^3\"' \"$2\" || exit 2\n"
@@ -173,6 +180,7 @@ private slots:
         runner.close();
         QVERIFY(runner.setPermissions(QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner));
         qputenv("YAGF_FASTIMR_PYTHON", QFile::encodeName(runner.fileName()));
+        qputenv("YAGF_FASTIMR_BOOK_DIR", QFile::encodeName(temporary.path()));
         QImage scan(48, 40, QImage::Format_Grayscale8);
         scan.fill(Qt::white);
         QPainter ink(&scan);
@@ -189,6 +197,7 @@ private slots:
         QCOMPARE(dictionary->powers.size(), 1);
         processing::OcrOptions settings;
         settings.pageNumber = 2;
+        settings.history = std::make_shared<processing::RecognitionRecorder>("test-source", QJsonObject{});
         settings.inlineBook = dictionary;
         processing::MathOcrEngine engine(processing::MathOcrEngine::Backend::FastIMRInline);
         auto result = engine.recognizeBoxes(scan, settings, {}, {bounds});

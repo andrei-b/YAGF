@@ -268,6 +268,11 @@ std::expected<core::OcrPage, OcrError> MathOcrEngine::recognizeBoxes(
     else if (fastImr) {
         if (auto result = prepareScript("math_ocr.py"); !result) return std::unexpected(result.error());
         arguments << "--local-fallback";
+        if (inlineOnly && options.history && !options.history->sourceHash.isEmpty()
+                && !qEnvironmentVariableIsEmpty("YAGF_FASTIMR_BOOK_DIR")) {
+            arguments << "--book-source" << options.history->sourceHash
+                      << "--book-page" << QString::number(options.pageNumber);
+        }
         if (inlineOnly && options.inlineDetail && options.inlineOriginal.size()==image.size() && timeBudgetMs>=10000) {
             QElapsedTimer preparing;
             preparing.start();
