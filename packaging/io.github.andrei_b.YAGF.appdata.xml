@@ -18,7 +18,7 @@
   <releases>
     <release version="3.0b" date="2026-12-30" type="development">
       <description>
-        <p>Choose separate readers for inline and standalone formulas, including FastIMR 0.5.1. Optionally save corrected formula crops locally for training.</p>
+        <p>Choose separate readers for inline and standalone formulas, including FastIMR 0.6.0. Optionally save corrected formula crops locally for training.</p>
       </description>
     </release>
     <release version="2.2.0" date="2026-11-19">

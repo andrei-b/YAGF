@@ -178,7 +178,7 @@ QString MathOcrEngine::fastImrName()
     // Read wheel metadata without launching Python on the UI thread. A
     // custom interpreter can report its actual version during recognition.
     const auto python = fastImrPythonPath();
-    if (!QFileInfo(python).isExecutable()) return QStringLiteral("FastIMR 0.5.1");
+    if (!QFileInfo(python).isExecutable()) return QStringLiteral("FastIMR 0.6.0");
     const auto bin = QFileInfo(python).absoluteDir();
     const QDir lib(bin.filePath("../lib"));
     for (const auto &folder : lib.entryList({"python3.*"}, QDir::Dirs)) {
@@ -230,7 +230,7 @@ std::expected<core::OcrPage, OcrError> MathOcrEngine::recognizeBoxes(
     if (!fastImr) structuredOutput["crop_timeout_seconds"] = cropTimeout;
     const QString python = fastImr ? fastImrPythonPath() : pythonPath();
     if (fastImr && !QFileInfo(python).isExecutable())
-        return std::unexpected(OcrError{QStringLiteral("Install FastIMR 0.5.1 or set YAGF_FASTIMR_PYTHON to its Python executable.")});
+        return std::unexpected(OcrError{QStringLiteral("Install FastIMR 0.6.0 or set YAGF_FASTIMR_PYTHON to its Python executable.")});
     if (!QFileInfo(python).isExecutable())
         return std::unexpected(OcrError{QStringLiteral("Local math OCR is not installed. See Local math OCR in the YAGF README.")});
     QTemporaryDir temporary;

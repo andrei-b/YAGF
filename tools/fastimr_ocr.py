@@ -283,7 +283,7 @@ def main():
         from fastimr import Reader
         readers = readers_for(Reader, args.inline, args.spelling)
     except (ImportError, TypeError, ValueError) as error:
-        sys.exit(f"Install FastIMR 0.5.1 in the selected Python environment ({error}).")
+        sys.exit(f"Install FastIMR 0.6.0 in the selected Python environment ({error}).")
     try:
         installed = version("fastimr")
     except PackageNotFoundError:
