@@ -9,6 +9,9 @@ set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 find_package(OpenCV 4.4 REQUIRED COMPONENTS core imgproc features2d calib3d)
+find_package(PkgConfig REQUIRED)
+pkg_check_modules(OPENJPEG REQUIRED IMPORTED_TARGET libopenjp2>=2.4)
+pkg_check_modules(LIBZIP REQUIRED IMPORTED_TARGET libzip)
 find_package(Qt6 6.2 REQUIRED COMPONENTS Core Gui Widgets Concurrent Network)
 qt_standard_project_setup()
 set(CMAKE_AUTORCC ON)
@@ -76,6 +79,12 @@ add_library(yagf_intelligence STATIC
 target_link_libraries(yagf_intelligence PUBLIC yagf_core)
 target_include_directories(yagf_intelligence PUBLIC src/intelligence)
 
+# Register the same JPEG 2000 handler in the editor, benchmark CLI and tests.
+qt_add_plugin(yagf_jp2 STATIC CLASS_NAME YagfJp2Plugin PLUGIN_TYPE imageformats)
+target_sources(yagf_jp2 PRIVATE src/processing/jp2plugin.cpp src/processing/jp2.json
+    src/processing/jp2metadata.cpp src/processing/jp2metadata.h)
+target_link_libraries(yagf_jp2 PRIVATE Qt6::Gui PkgConfig::OPENJPEG)
+
 # Image/source operations have no OCR, network, or job-controller dependency.
 add_library(yagf_imaging STATIC
     src/processing/mathsymbols.cpp src/processing/mathsymbols.h
@@ -83,9 +92,10 @@ add_library(yagf_imaging STATIC
     src/processing/inlineexpression.cpp src/processing/inlineexpression.h
     src/processing/pagerestoration.cpp src/processing/pagerestoration.h
     src/processing/pagesource.cpp src/processing/pagesource.h
+    src/processing/jp2book.cpp src/processing/jp2book.h
     src/processing/imageprocessor.cpp src/processing/imageprocessor.h src/processing/pagebend.cpp
     src/processing/symbolshape.cpp src/processing/symbolshape.h)
-target_link_libraries(yagf_imaging PUBLIC yagf_core Qt6::Gui PRIVATE ${OpenCV_LIBS})
+target_link_libraries(yagf_imaging PUBLIC yagf_core Qt6::Gui PRIVATE ${OpenCV_LIBS} yagf_jp2 PkgConfig::LIBZIP)
 target_include_directories(yagf_imaging PUBLIC src/processing)
 
 # Symbol augmentation uses source pixels and optional character-box OCR without
@@ -426,6 +436,9 @@ if(BUILD_TESTING)
     qt_add_executable(imageprocessor_tests tests/imageprocessor_tests.cpp)
     target_link_libraries(imageprocessor_tests PRIVATE yagf_imaging)
     add_test(NAME imageprocessor_tests COMMAND imageprocessor_tests)
+    qt_add_executable(jp2_tests tests/jp2_tests.cpp)
+    target_link_libraries(jp2_tests PRIVATE yagf_processing yagf_export Qt6::Test PkgConfig::LIBZIP)
+    add_test(NAME jp2_tests COMMAND jp2_tests)
     qt_add_executable(scientificbook_tests tests/scientificbook_tests.cpp)
     target_link_libraries(scientificbook_tests PRIVATE yagf_export)
     add_test(NAME scientificbook_tests COMMAND scientificbook_tests)

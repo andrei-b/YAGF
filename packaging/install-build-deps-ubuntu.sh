@@ -2,7 +2,7 @@
 set -euo pipefail
 
 packages=(build-essential cmake ninja-build pkg-config qt6-base-dev qmake6 qt6-wayland
-          libopencv-dev curl file dpkg-dev fakeroot desktop-file-utils appstream python3)
+          libopencv-dev libopenjp2-7-dev libzip-dev curl file dpkg-dev fakeroot desktop-file-utils appstream python3)
 case "${1:-}" in
     --help)
         echo "Usage: packaging/install-build-deps-ubuntu.sh [--print]"

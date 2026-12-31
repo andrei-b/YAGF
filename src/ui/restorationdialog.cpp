@@ -316,7 +316,7 @@ void RestorationDialog::run(std::function<restore::Result()> operation, bool cha
 void RestorationDialog::mergeCapture()
 {
     const auto path = QFileDialog::getOpenFileName(this, tr("Second capture of this page"), {},
-        tr("Images (*.jpg *.jpeg *.png *.tif *.tiff *.bmp *.webp);;All files (*)"));
+        tr("Images (*.jpg *.jpeg *.jp2 *.jpg2 *.j2k *.j2c *.jpc *.png *.tif *.tiff *.bmp *.webp);;All files (*)"));
     if (path.isEmpty()) return;
     run([page=working, path]() -> restore::Result {
         QImageReader reader(path);

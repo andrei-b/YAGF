@@ -54,7 +54,7 @@ public:
     void openDocument(const QString &path);
     void renderDocumentPage(int pageNumber, int dpiOverride = 0);
     int renderedDpi(int pageNumber) const;
-    void startThumbnails(int pageCount);
+    void startThumbnails(int pageCount, int firstPage = 1);
     void splitBlocks(const QString &imagePath, const QString &language, int pageNumber);
     void recognize(const QString &imagePath, const QString &language, int pageNumber);
     void recognizeTypedRegions(const QString &imagePath, const QString &language, int pageNumber,
@@ -67,7 +67,7 @@ signals:
     void busyChanged(bool busy);
     void documentOpened(int pageCount);
     void pageRendered(int pageNumber, const QString &imagePath);
-    void thumbnailReady(int pageNumber, const QString &imagePath);
+    void thumbnailReady(int pageNumber, const QImage &image);
     void blocksSplit(core::OcrPage page);
     void recognized(core::OcrPage page, const QPoint &offset, const QRect &region, const QString &blockId);
     void recognitionHistoryReady(core::OcrPage page);

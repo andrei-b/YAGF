@@ -1,6 +1,7 @@
 #include "exportpage.h"
 #include "detail/exportcommand.h"
 #include "imageprocessor.h"
+#include "jp2book.h"
 #include "pagesource.h"
 
 #include <QImageReader>
@@ -65,11 +66,10 @@ std::expected<QImage, ExportResult> readExportPage(const core::OcrDocument &docu
         if (rendered.status != ExportResult::Status::Success) return std::unexpected(rendered);
         imagePath = outputPath;
     }
-    QImageReader reader(imagePath);
-    reader.setAutoTransform(true);
-    QImage source = reader.read();
-    if (source.isNull())
-        return std::unexpected(failure(QStringLiteral("Could not read page %1: %2").arg(number).arg(reader.errorString())));
+    auto decoded = readImagePage(imagePath, sourceReference.page);
+    if (!decoded)
+        return std::unexpected(failure(QStringLiteral("Could not read page %1: %2").arg(number).arg(decoded.error())));
+    auto &source = *decoded;
     if (!page && document.rendering.adaptive && isPagedSource(sourcePath)) {
         dpi = ImageProcessor::recommendedRenderDpi(source);
         while (dpi > 150 && double(source.width()) * source.height() * dpi * dpi / 22500 > 80000000)
@@ -89,7 +89,8 @@ std::expected<QImage, ExportResult> readExportPage(const core::OcrDocument &docu
     if (!processed) return std::unexpected(failure(processed.error()));
     if (page && (processed->width() != page->width || processed->height() != page->height))
         return std::unexpected(failure(QStringLiteral("Processed dimensions changed on page %1.").arg(number)));
-    if (preserveImageDpi && !isPagedSource(sourcePath)) return std::move(*processed);
+    if ((preserveImageDpi && !isPagedSource(sourcePath)) || isJp2Image(sourcePath) || isJp2Archive(sourcePath))
+        return std::move(*processed);
     const int outputDpi = isPagedSource(sourcePath) ? dpi : 150;
     processed->setDotsPerMeterX(qRound(outputDpi / 0.0254));
     processed->setDotsPerMeterY(qRound(outputDpi / 0.0254));

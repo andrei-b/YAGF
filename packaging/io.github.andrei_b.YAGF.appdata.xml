@@ -11,13 +11,14 @@
   <content_rating type="oars-1.1" />
   <url type="homepage">https://github.com/andrei-b/YAGF</url>
   <description>
-    <p>Open scanned images, PDFs and DjVu documents, recognize text with Tesseract, and correct words against the source page. Edit page regions and reading order, convert DjVu to PDF, then export text, structured data, and searchable PDFs.</p>
+    <p>Open scanned images, JPEG 2000 books, PDFs and DjVu documents, recognize text with Tesseract, and correct words against the source page. Edit page regions and reading order, convert DjVu to PDF, then export text, structured data, and searchable PDFs.</p>
     <p>Choose separate text and formula models, discover optional remote OCR and page-layout services, and preview corrected LaTeX formulas with host-installed TeX tools.</p>
   </description>
   <launchable type="desktop-id">io.github.andrei_b.YAGF.desktop</launchable>
   <releases>
     <release version="3.0b" date="2026-12-30" type="development">
       <description>
+        <p>Open JPEG 2000 scans individually, in folders, or in ZIP archives. Export processed pages as lossless JP2 images.</p>
         <p>Choose separate readers for inline and standalone formulas, including FastIMR 0.6.0. Optionally save corrected formula crops locally for training.</p>
       </description>
     </release>

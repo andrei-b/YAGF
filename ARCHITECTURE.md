@@ -26,6 +26,8 @@ YAGF/
     processing/tesseractengine.{h,cpp}    Tesseract subprocess and TSV adapter
     processing/remoteocrengine.{h,cpp}   HTTP client for PaddleOCR and docTR services
     processing/imageprocessor.{h,cpp}     deskew detection, contrast, denoise, rotation
+    processing/jp2plugin.cpp        static Qt JPEG 2000 reader and lossless writer
+    processing/jp2book.{h,cpp}      image ordering and ZIP page access
     export/exporttypes.h            shared export result and progress contract
     export/exportpage.{h,cpp}        oriented/preprocessed source-page loading
     export/pdfexporter.{h,cpp}       PDF lifecycle, PDF/A conversion, atomic output
@@ -63,6 +65,7 @@ graph TD
     yagf2 --> yagf_export
     yagf_processing --> yagf_ocr
     yagf_processing --> yagf_imaging
+    yagf_imaging --> yagf_jp2
     yagf_export --> yagf_ocr
     yagf_export --> yagf_imaging
     yagf_export --> yagf_core
@@ -70,11 +73,12 @@ graph TD
     yagf_imaging --> yagf_core
 ```
 
-| Target | Owns | Qt dependencies |
+| Target | Owns | Dependencies |
 | --- | --- | --- |
 | `yagf_core` | Document model, geometry, corrections, projects and raster comparison | Core and Gui |
 | `yagf_intelligence` | Document graph, evidence ranking, model preference and review decisions | Core and Gui through yagf_core |
-| `yagf_imaging` | Image preprocessing, source commands, symbol rasters | Gui |
+| `yagf_imaging` | Image preprocessing, source commands, JP2 books, symbol rasters | Gui, libzip |
+| `yagf_jp2` | JPEG 2000 codec for Qt image readers and writers | Gui, OpenJPEG |
 | `yagf_ocr` | OCR providers, specialist readings, font estimation | Gui; Network private to provider implementation |
 | `yagf_processing` | Async document jobs, thumbnails, batching | Concurrent |
 | `yagf_export` | Export orchestration, source loading, layout preparation, painting | Gui; imaging and OCR support private |
@@ -85,7 +89,7 @@ Neither imaging nor OCR providers depend on `DocumentProcessor`. Export depends 
 
 ## Data ownership
 
-The `OcrDocument` is the current in-memory source of truth. Unmodified documents use one source file. After appending a scan or removing a page, `pageSources` maps each logical page to its source file and physical page number; rendering, OCR, export, and project persistence share that mapping. Portable projects copy and verify every referenced source asset. It contains numbered pages with user-drawn image regions and recognized regions, paragraphs, lines, and words. Image regions are independent of OCR words, so they can be drawn before recognition and survive OCR page rebuilds. Stable IDs connect each line to its words; the project file also records an explicit word-ID reading order for each page. Each word stores a union box and source fragments, original reading, corrected reading, source word IDs, confidence, review state, and font family, bold/italic/size styling, and source pixel-size estimates. Plain text, layout HTML, JSON, and the project file read from this document. The UI draws the current page's boxes and word list from it. `WordEditor` aligns unchanged words and maps split, merged, inserted, and deleted text onto page geometry. Qt undo commands keep before/after page snapshots and restore hierarchy and reading order together. Pages also retain source-linked deletions and pending corrections. `retainCorrections` groups related verified words and matches contiguous fresh OCR spans using text similarity and geometry, with ambiguity thresholds; unmatched work remains pending. `restorePendingCorrection` applies a user-approved reading to current words or restores it at its saved position. The verification analyzer deduplicates reasons per word and accepts an injected spelling callback; it needs no widgets or Enchant itself. `SpellChecker` dynamically loads optional Enchant 2 through Qt Core's QLibrary. The dock controller owns the list model, filters, coalesced refreshes, and navigation signals; MainWindow owns page loading and undoable document changes.
+The `OcrDocument` is the current in-memory source of truth. A PDF, DjVu, or JP2 ZIP starts with one source file. For a folder, a selection of images, or an edited page sequence, `pageSources` maps each logical page to its source file and physical page number. Rendering, OCR, export, and project persistence share that mapping. Portable projects copy and verify each distinct source once. It contains numbered pages with user-drawn image regions and recognized regions, paragraphs, lines, and words. Image regions are independent of OCR words, so they can be drawn before recognition and survive OCR page rebuilds. Stable IDs connect each line to its words; the project file also records an explicit word-ID reading order for each page. Each word stores a union box and source fragments, original reading, corrected reading, source word IDs, confidence, review state, and font family, bold/italic/size styling, and source pixel-size estimates. Plain text, layout HTML, JSON, and the project file read from this document. The UI draws the current page's boxes and word list from it. `WordEditor` aligns unchanged words and maps split, merged, inserted, and deleted text onto page geometry. Qt undo commands keep before/after page snapshots and restore hierarchy and reading order together. Pages also retain source-linked deletions and pending corrections. `retainCorrections` groups related verified words and matches contiguous fresh OCR spans using text similarity and geometry, with ambiguity thresholds; unmatched work remains pending. `restorePendingCorrection` applies a user-approved reading to current words or restores it at its saved position. The verification analyzer deduplicates reasons per word and accepts an injected spelling callback; it needs no widgets or Enchant itself. `SpellChecker` dynamically loads optional Enchant 2 through Qt Core's QLibrary. The dock controller owns the list model, filters, coalesced refreshes, and navigation signals; MainWindow owns page loading and undoable document changes.
 
 Project files keep the version 2 JSON schema. The writer emits compact
 page objects into a temporary file beside the destination, then syncs

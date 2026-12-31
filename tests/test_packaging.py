@@ -147,6 +147,8 @@ class DebPackagingTests(unittest.TestCase):
         result=subprocess.run(['bash',str(SCRIPT.with_name('install-build-deps-ubuntu.sh')),'--print'],
                               capture_output=True,text=True,check=True)
         self.assertIn('libopencv-dev',result.stdout)
+        self.assertIn('libopenjp2-7-dev',result.stdout)
+        self.assertIn('libzip-dev',result.stdout)
         self.assertIn('dpkg-dev',result.stdout)
 
 

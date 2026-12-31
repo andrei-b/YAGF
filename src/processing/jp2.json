@@ -1,0 +1,4 @@
+{
+    "Keys": ["jp2", "jpg2", "j2k", "j2c", "jpc"],
+    "MimeTypes": ["image/jp2", "image/jp2", "image/x-jp2-codestream", "image/x-jp2-codestream", "image/x-jp2-codestream"]
+}

@@ -30,7 +30,8 @@ approve corrections before exporting your document.
 - **Page preparation and batch OCR.** Rotate, deskew, improve contrast, restore
   damaged scans, edit regions, and recognize individual blocks or entire books.
   Saved coordinate transforms preserve text and corrections as geometry changes.
-  Import images, PDFs, DjVu files, scanner pages, and clipboard images.
+  Import images, PDFs, DjVu files, scanner pages, and clipboard images. Open a
+  JPEG 2000 scan, a folder of JP2 pages, or a ZIP of JP2 scans as one book.
 - **Learning and evaluation.** Teach recurring symbol errors, adapt native OCR
   profiles from reviewed examples, and compare pipelines using CER/WER and timing
   measurements in the experiments window or `yagf2-benchmark` CLI.
@@ -252,8 +253,10 @@ for opt-in correction storage.
 
 ## First document
 
-1. **Open** an image, PDF, or DjVu file, **Scan** a page, or paste an image with
-   **Ctrl+Shift+V**.
+1. **Open** an image, PDF, DjVu file, or JP2 ZIP. For an unpacked book, choose
+   **File → Open JP2 folder…**. You can also **Scan** a page or paste an image
+   with **Ctrl+Shift+V**. When you open more images, choose **Add to Project**
+   to append them or **Open as New Project** to work on them separately.
 2. Open **Tools → Recognition settings…**. Select the text model and language,
    then choose a formula model independently. **Refresh models** checks configured
    hosts and service URLs. Selections take effect when you save.
@@ -312,7 +315,7 @@ configuration. You can check staged content manually with
 `python3 packaging/check-public-files.py --staged`.
 
 On Ubuntu, `packaging/install-build-deps-ubuntu.sh` installs the compiler, CMake,
-Ninja, Qt 6 development packages, OpenCV, and packaging tools. Use `--print` to
+Ninja, Qt 6 development packages, OpenCV, OpenJPEG, libzip, and packaging tools. Use `--print` to
 inspect the package list first.
 
 ```sh
@@ -338,8 +341,9 @@ xdg-mime default io.github.andrei_b.YAGF.desktop application/x-yagf-project
 ```
 
 Ensure `~/.local/bin` is on your desktop session's PATH. Build requirements are
-CMake 3.21+, a C++23 compiler, Qt 6.2+, and OpenCV 4.4+ with core, imgproc,
-features2d, and calib3d. Build `.deb` and AppImage artifacts with the scripts in
+CMake 3.21+, a C++23 compiler, Qt 6.2+, OpenCV 4.4+ with core, imgproc,
+features2d, and calib3d, and pkg-config with OpenJPEG 2.4+ and libzip
+(`libopenjp2-7-dev` and `libzip-dev` on Ubuntu). Build `.deb` and AppImage artifacts with the scripts in
 [packaging](packaging/README.md); additional CMake arguments are supported.
 
 ## Documentation and license

@@ -130,7 +130,6 @@ namespace {
 class ExportSaveDialog : public QFileDialog {
 public:
     using QFileDialog::QFileDialog;
-    bool imageExport = false;
     QHash<QString, QStringList> pageExtensions;
     void accept() override
     {
@@ -138,22 +137,14 @@ public:
             const auto extensions = pageExtensions.value(selectedNameFilter());
             setDefaultSuffix(extensions.first());
             const QFileInfo file(selectedFiles().value(0));
-            if (!file.isDir() && !extensions.contains(file.suffix().toLower())) {
+            const auto ext = file.suffix().toLower();
+            if (!file.isDir() && !extensions.contains(ext) &&
+                std::ranges::any_of(pageExtensions, [&](const auto &list) { return list.contains(ext); })) {
+                selectFile(file.dir().filePath(file.completeBaseName() + "." + defaultSuffix()));
+            } else if (!file.isDir() && !extensions.contains(ext)) {
                 QMessageBox::information(this, windowTitle(), tr("Choose a filename ending in .%1 for this format.").arg(extensions.first()));
                 return;
             }
-        }
-        if (imageExport) {
-            const bool jpeg = selectedNameFilter() == nameFilters().last();
-            setDefaultSuffix(jpeg ? "jpg" : "png");
-            const QFileInfo file(selectedFiles().value(0));
-            const auto ext = file.suffix().toLower();
-            if (!file.isDir() && ext != "png" && ext != "jpg" && ext != "jpeg") {
-                QMessageBox::information(this, tr("Export scanned page"), tr("Choose a PNG or JPEG filename."));
-                return;
-            }
-            if (!file.isDir() && ((ext == "png") == jpeg))
-                selectFile(file.dir().filePath(file.completeBaseName() + "." + defaultSuffix()));
         }
         QFileDialog::accept();
     }
@@ -192,11 +183,11 @@ void MainWindow::exportDocument(ExportFormat format)
         chooseExportPath(tr("Export LaTeX document"), tr("LaTeX document (*.tex)"), "tex", format);
 }
 
-void MainWindow::exportCurrentPage()
+void MainWindow::exportCurrentPage(bool imageOnly)
 {
     if (processor.isBusy() || exportBusy || projectLoading || imagePath.isEmpty() || !maybeApplyEditor()) return;
     const int number = currentPage;
-    ExportSaveDialog dialog(this, tr("Export current page"));
+    ExportSaveDialog dialog(this, imageOnly ? tr("Export scanned page") : tr("Export current page"));
     dialog.setOption(QFileDialog::DontUseNativeDialog);
     dialog.setAcceptMode(QFileDialog::AcceptSave);
     QStringList filters;
@@ -207,7 +198,7 @@ void MainWindow::exportCurrentPage()
         dialog.pageExtensions.insert(filter, std::move(extensions));
     };
     const auto *page = document.page(number);
-    if (page && processing::hasExportContent(*page)) {
+    if (!imageOnly && page && processing::hasExportContent(*page)) {
         add(ExportFormat::Docx, tr("Word document (*.docx)"), {"docx"});
         add(ExportFormat::PlainText, tr("Plain text (*.txt)"), {"txt"});
         add(ExportFormat::LayoutHtml, tr("Layout HTML (*.html)"), {"html"});
@@ -215,15 +206,17 @@ void MainWindow::exportCurrentPage()
         add(ExportFormat::LatexDocument, tr("LaTeX document (*.tex)"), {"tex"});
         add(ExportFormat::Json, tr("Structured OCR (*.json)"), {"json"});
     }
-    add(ExportFormat::Pdf, tr("Page as PDF (*.pdf)"), {"pdf"});
+    if (!imageOnly) add(ExportFormat::Pdf, tr("Page as PDF (*.pdf)"), {"pdf"});
     add(ExportFormat::ScanImage, tr("PNG image (*.png)"), {"png"});
     add(ExportFormat::ScanImage, tr("JPEG image (*.jpg *.jpeg)"), {"jpg", "jpeg"});
+    add(ExportFormat::ScanImage, tr("JPEG 2000 image (*.jp2)"), {"jp2"});
     dialog.setNameFilters(filters);
     dialog.setDefaultSuffix(dialog.pageExtensions.value(filters.first()).first());
     connect(&dialog, &QFileDialog::filterSelected, &dialog, [&](const QString &filter) {
         dialog.setDefaultSuffix(dialog.pageExtensions.value(filter).first());
     });
-    dialog.selectFile(tr("%1-page-%2.%3").arg(QFileInfo(originalPath).completeBaseName()).arg(number).arg(dialog.defaultSuffix()));
+    if (!imageOnly)
+        dialog.selectFile(tr("%1-page-%2.%3").arg(QFileInfo(originalPath).completeBaseName()).arg(number).arg(dialog.defaultSuffix()));
     if (dialog.exec() == QDialog::Accepted)
         startExport(dialog.selectedFiles().value(0), formats.value(dialog.selectedNameFilter()), false, number);
 }
@@ -275,11 +268,10 @@ void MainWindow::exportVerifiedSamples()
 void MainWindow::chooseExportPath(const QString &title, const QString &filter, const QString &suffix, ExportFormat format)
 {
     ExportSaveDialog dialog(this, title, {}, filter);
-    dialog.imageExport = format == ExportFormat::ScanImage;
     const bool formatted = format == ExportFormat::FormattedPdf;
-    if (dialog.imageExport || formatted) dialog.setOption(QFileDialog::DontUseNativeDialog);
+    if (formatted) dialog.setOption(QFileDialog::DontUseNativeDialog);
     dialog.setAcceptMode(QFileDialog::AcceptSave);
-    if (!dialog.imageExport) dialog.setDefaultSuffix(suffix);
+    dialog.setDefaultSuffix(suffix);
     QCheckBox *typeset = nullptr;
     QSettings settings(QStringLiteral("YAGF"), QStringLiteral("YAGF Revival"));
     const QString typesetKey = QStringLiteral("export/typesetFormulas");
@@ -306,7 +298,9 @@ void MainWindow::chooseExportPath(const QString &title, const QString &filter, c
 void MainWindow::startExport(const QString &path, ExportFormat format, bool typesetFormulas, std::optional<int> onlyPage)
 {
     if (path.isEmpty() || exportBusy || processor.isBusy() || projectLoading) return;
-    if (QFileInfo(path) == QFileInfo(originalPath) || (!projectPath.isEmpty() && QFileInfo(path) == QFileInfo(projectPath))) {
+    const QFileInfo destination(path);
+    if (destination == QFileInfo(document.sourcePath) || (!projectPath.isEmpty() && destination == QFileInfo(projectPath)) ||
+        std::ranges::any_of(document.pageSources, [&](const auto &source) { return destination == QFileInfo(source.path); })) {
         showError(tr("Choose a destination separate from the source and project files."));
         return;
     }
@@ -330,9 +324,11 @@ void MainWindow::startExport(const QString &path, ExportFormat format, bool type
         const auto progress = [this](qsizetype completed, qsizetype total) {
             emit exportProgress(completed, total);
         };
-        if (format == ExportFormat::ScanImage)
-            return processing::writeScanPage(snapshot, pageNumber, path,
-                QFileInfo(path).suffix().compare("png", Qt::CaseInsensitive) == 0 ? "PNG" : "JPEG", *cancel);
+        if (format == ExportFormat::ScanImage) {
+            auto imageFormat = QFileInfo(path).suffix().toUpper().toLatin1();
+            if (imageFormat == "JPG") imageFormat = "JPEG";
+            return processing::writeScanPage(snapshot, pageNumber, path, imageFormat, *cancel);
+        }
         if (format == ExportFormat::ScanPdf)
             return processing::PdfExporter::write(snapshot, path, false, *cancel, progress,
                                                   processing::PdfExporter::Mode::ImageOnly);

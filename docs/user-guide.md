@@ -4,6 +4,26 @@ See the [README](../README.md) for installation, builds and screenshots.
 
 ## Current workflow
 
+### Adding images to an open project
+
+Open another image with **Open**, drag it onto the preview, or paste it with **Ctrl+Shift+V**. If the project already has pages, choose **Add to Project** to put the image at the end. YAGF keeps the existing text, blocks, and corrections and displays the newly added page.
+
+You can select several images together or open a JP2 folder. YAGF sorts the new pages by filename, keeps the existing pages in place, and selects the first new page. **Undo** removes the whole addition and returns to the page you were viewing. **Redo** restores it. Save the project to keep the new pages.
+
+Choose **Open as New Project** to work on the images separately. YAGF offers to save any unsaved changes first. **Cancel** leaves the current project as it is.
+
+### Opening JPEG 2000 scans
+
+Choose **File → Open images, PDF, DjVu or JP2 ZIP…** to open a JPEG 2000 scan (`.jp2` or `.jpg2`), a raw codestream (`.j2k`, `.j2c`, or `.jpc`), or a ZIP of JP2 pages. You can also drag a file onto the preview. For an unpacked book, choose **File → Open JP2 folder…** or drag the folder into YAGF. To work with just a few pages, select those images together in the Open dialog.
+
+YAGF orders the pages by filename, placing `page2.jp2` before `page10.jp2`. A folder contributes the JPEG 2000 files directly inside it. A ZIP can contain subfolders. YAGF reads the ZIP on demand and keeps the original scans intact. Use **Recognize all** to process the book.
+
+Use an unencrypted ZIP with up to 100,000 entries. Each extracted JP2 file can be up to 256 MiB. The reader accepts up to 80 million pixels per scan, subject to Qt's image allocation limit.
+
+A regular project links to the ZIP or the selected files. Keep those sources in place. Choose **Save portable project folder…** to include the sources when moving the project.
+
+### Page tools
+
 When the page preview is narrow, the **»** arrow at the right of the floating toolbar opens **More page tools**. It contains the commands that no longer fit, including **Smart split options** when the split button is hidden.
 
 The **Recognize** split button runs recognition on the current page or selected blocks. Its arrow menu contains **Recognize all** and **Math only**; single-page and whole-document actions have different icons. **Cancel** appears only during recognition. **Languages** opens the OCR language selector. With local Tesseract, choose **Add language…** to search for a language by name.
@@ -271,7 +291,7 @@ Unicode output uses Greek letters, operators, supported superscript/subscript ch
 
 **File → Export → Word document (.docx)…** creates an editable Word document in the reviewed reading order. It carries over headings, paragraphs, tables and figure crops, and starts each source page on a new Word page. Supported inline and display formulas become editable Word equations. This export uses Pandoc locally. On Ubuntu, install it with `sudo apt install pandoc`.
 
-**File → Export current page…** exports the page shown in the editor. Choose Word, plain text, layout HTML, scientific book HTML, LaTeX or structured OCR JSON for recognized content. PDF, PNG and JPEG are also available before recognition. The PDF includes searchable text when the page has OCR. The suggested filename includes the source page number.
+**File → Export current page…** exports the page shown in the editor. Choose Word, plain text, layout HTML, scientific book HTML, LaTeX or structured OCR JSON for recognized content. PDF, PNG, JPEG, and lossless JPEG 2000 (`.jp2`) are also available before recognition. The PDF includes searchable text when the page has OCR. The suggested filename includes the source page number.
 
 **File → Export → Text and HTML → Document as LaTeX…** exports recognized pages in their reviewed reading order, with headings, prose, inline/display math, tables, figure crops, and source page breaks. It uses retained LaTeX even when Unicode output is selected. Figure PNGs are placed in a generated `yagf-assets-…` directory beside the `.tex` file; keep that directory with the document. Exports run in the background, support cancellation, and preserve the previous destination if preparation fails. Prose is escaped and formula commands are validated before publication.
 

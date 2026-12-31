@@ -5,6 +5,7 @@
 #include "fontestimator.h"
 
 #include "imageprocessor.h"
+#include "jp2book.h"
 #include "textguidedanalysis.h"
 #include "tesseractengine.h"
 #include "mathocrengine.h"
@@ -245,7 +246,7 @@ DocumentProcessor::DocumentProcessor(QObject *parent, const core::OcrDocument *s
         const QString path = pageRenderCommand(sourcePath(completed), sourcePage(completed),
             temporaryDir.filePath(renderPrefix + QStringLiteral("thumb-") + QString::number(completed)), true).outputPath;
         if (status == QProcess::NormalExit && exitCode == 0 && QFileInfo::exists(path))
-            emit thumbnailReady(completed, path);
+            emit thumbnailReady(completed, QImage(path));
         startNextThumbnail();
     });
 }
@@ -383,6 +384,12 @@ void DocumentProcessor::openDocument(const QString &path)
     }
     documentSource = path;
     renderPrefix = QUuid::createUuid().toString(QUuid::WithoutBraces) + QLatin1Char('-');
+    if (isJp2Archive(path)) {
+        const auto count = jp2ArchivePageCount(path);
+        if (count) emit documentOpened(*count);
+        else emit failed(count.error());
+        return;
+    }
     const auto command = pageCountCommand(path);
     start(Job::DocumentInfo, command.program, command.arguments);
 }
@@ -405,10 +412,10 @@ void DocumentProcessor::resetSource()
     adaptivePilot = false;
 }
 
-void DocumentProcessor::startThumbnails(int pageCount)
+void DocumentProcessor::startThumbnails(int pageCount, int firstPage)
 {
     thumbnailCount = pageCount;
-    nextThumbnail = 1;
+    nextThumbnail = firstPage;
     startNextThumbnail();
 }
 
@@ -420,8 +427,18 @@ void DocumentProcessor::startNextThumbnail()
                                                  QString::number(nextThumbnail));
     if (!isPagedSource(sourcePath(nextThumbnail))) {
         const int completed = nextThumbnail++;
-        emit thumbnailReady(completed, sourcePath(completed));
-        QMetaObject::invokeMethod(this, &DocumentProcessor::startNextThumbnail, Qt::QueuedConnection);
+        // Keep only one decode in flight, even for books with hundreds of scans.
+        // A reset can replace the source while the worker is still decoding.
+        auto *watcher = new QFutureWatcher<QImage>(this);
+        connect(watcher, &QFutureWatcher<QImage>::finished, this, [this, watcher, completed, prefix = renderPrefix] {
+            watcher->deleteLater();
+            if (prefix != renderPrefix) return;
+            emit thumbnailReady(completed, watcher->result());
+            startNextThumbnail();
+        });
+        watcher->setFuture(QtConcurrent::run([path = sourcePath(completed), page = sourcePage(completed)] {
+            return readImagePage(path, page, QSize(160, 160)).value_or(QImage{});
+        }));
         return;
     }
     const auto command = pageRenderCommand(sourcePath(nextThumbnail), sourcePage(nextThumbnail), output, true);
@@ -478,6 +495,21 @@ bool DocumentProcessor::adaptRenderedPage(int number)
 void DocumentProcessor::renderDocumentPage(int pageNumber, int dpiOverride)
 {
     if (isBusy() || sourcePath(pageNumber).isEmpty() || pageNumber < 1) return;
+    if (isJp2Archive(sourcePath(pageNumber))) {
+        // The editor and its region tools expect a local image path. Keep only the
+        // current compressed page in the private work directory, never a ZIP name.
+        auto data = jp2ArchivePage(sourcePath(pageNumber), sourcePage(pageNumber));
+        if (!data) { emit failed(data.error()); return; }
+        QFile page(temporaryDir.filePath(QStringLiteral("current.jp2")));
+        if (!temporaryDir.isValid() || !page.open(QIODevice::WriteOnly) ||
+            page.write(*data) != data->size() || !page.flush()) {
+            emit failed(tr("Could not prepare JPEG 2000 page %1.").arg(pageNumber));
+            return;
+        }
+        page.close();
+        emit pageRendered(pageNumber, page.fileName());
+        return;
+    }
     requestedPage = pageNumber;
     selectRenderDpi(pageNumber, dpiOverride);
     if (QFileInfo::exists(pageFile(pageNumber))) adaptRenderedPage(pageNumber);
@@ -667,9 +699,7 @@ void DocumentProcessor::startOcrImage(const QString &path, const QImage &image,
         if (deskewLayout) {
             QImage raw = input;
             if (!preprocessing.isIdentity()) {
-                QImageReader reader(rawPath);
-                reader.setAutoTransform(true);
-                raw = reader.read();
+                raw = readImagePage(rawPath, sourceNumber).value_or(QImage{});
             }
             auto base = layoutBase;
             base.number = options.pageNumber;
@@ -1032,13 +1062,11 @@ void DocumentProcessor::reviewNextBatchPage()
         const auto path=isPagedSource(sourcePath(number)) ? pageFile(number) : sourcePath(number);
         job=Job::BatchReview;
         ocrStop=std::stop_source{};
-        auto review=[page=*saved, path, scan=std::move(scan), reviewPatterns, reviewSymbols,
+        auto review=[page=*saved, path, sourceNumber = sourcePage(number), scan=std::move(scan), reviewPatterns, reviewSymbols,
                      dictionary=bookSubscripts, unicode=book->unicodeFormulas,
                      token=ocrStop.get_token()]() mutable {
             OcrJobResult result;
-            QImageReader reader(path);
-            reader.setAutoTransform(true);
-            const auto source=reader.read();
+            const auto source=readImagePage(path, sourceNumber).value_or(QImage{});
             if (source.isNull() || token.stop_requested()) return result;
             const auto image=ImageProcessor::apply(source,page.preprocessing);
             if (!image || image->size()!=QSize(page.width,page.height) || scanHash(*image)!=scan.hash) return result;
@@ -1068,13 +1096,13 @@ void DocumentProcessor::reviewNextBatchPage()
 
 void DocumentProcessor::prepareBatchImage(const QString &path)
 {
-    QImageReader reader(path);
-    reader.setAutoTransform(true);
-    const QImage source = reader.read();
-    if (source.isNull()) {
-        finishBatchError(tr("Could not read rendered page %1.").arg(batchPages.at(batchIndex).number));
+    const int number = batchPages.at(batchIndex).number;
+    const auto decoded = readImagePage(path, sourcePage(number));
+    if (!decoded) {
+        finishBatchError(tr("Could not read page %1: %2").arg(number).arg(decoded.error()));
         return;
     }
+    const auto &source = *decoded;
     const auto processed = ImageProcessor::apply(source, batchPages.at(batchIndex).preprocessing);
     if (!processed) { finishBatchError(processed.error()); return; }
     readyDpis[batchPages.at(batchIndex).number] = selectedRenderDpi(batchPages.at(batchIndex).number);

@@ -43,7 +43,8 @@ result without installing it.
 ## AppImages
 
 The AppImage contains YAGF, the `yagf2-benchmark` CLI, Qt 6 (including X11,
-Wayland and offscreen platform plugins), and the linked OpenCV libraries.
+Wayland and offscreen platform plugins), OpenCV, OpenJPEG and libzip. Both
+executables include YAGF's JPEG 2000 image handler.
 The output is `YAGF-VERSION-ARCH.AppImage` plus a SHA256 checksum. VERSION comes
 from CMake; ARCH is the build host's `x86_64` or `aarch64` architecture.
 

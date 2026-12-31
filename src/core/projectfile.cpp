@@ -8,9 +8,11 @@
 #include <QCryptographicHash>
 #include <QDir>
 #include <QFileInfo>
+#include <QHash>
 #include <QJsonDocument>
 #include <QRegularExpression>
 #include <QSaveFile>
+#include <QSet>
 
 #include <algorithm>
 #include <new>
@@ -268,7 +270,14 @@ bool ProjectFile::savePortable(const QString &directory, const OcrDocument &docu
     // are credited at once so the bar still ends at the end of the step.
     qint64 assetWork = 0;
     qint64 assetDone = 0;
-    const auto budget = [&](const QString &source) { assetWork += 4 * std::max<qint64>(1, QFileInfo(source).size()); };
+    // Editing a book's page sequence can reference the same large JP2 ZIP
+    // or PDF on every page. Copy and verify each distinct source just once.
+    QHash<QString, QString> copies;
+    const auto budget = [&](const QString &source) {
+        if (copies.contains(source)) return;
+        copies.insert(source, {});
+        assetWork += 4 * std::max<qint64>(1, QFileInfo(source).size());
+    };
     budget(document.sourcePath);
     for (const auto &source : document.pageSources) budget(source.path);
     const auto advance = [&](qint64 bytes) {
@@ -276,6 +285,11 @@ bool ProjectFile::savePortable(const QString &directory, const OcrDocument &docu
         report(progress, 0, 850, assetDone, assetWork, CopyingSource);
     };
     const auto copyAsset = [&](QString &source) -> bool {
+        auto &copy = copies[source];
+        if (!copy.isEmpty()) {
+            source = copy;
+            return true;
+        }
         const qint64 size = std::max<qint64>(1, QFileInfo(source).size());
         const qint64 startedAt = assetDone;
         const QByteArray digest = fileHash(source, advance);
@@ -307,7 +321,8 @@ bool ProjectFile::savePortable(const QString &directory, const OcrDocument &docu
         }
         // Credit whatever part of this asset's budget was not needed.
         advance(std::max<qint64>(0, startedAt + 4 * size - assetDone));
-        source = QFileInfo(assetPath).absoluteFilePath();
+        copy = QFileInfo(assetPath).absoluteFilePath();
+        source = copy;
         return true;
     };
     OcrDocument portable = document;
@@ -328,15 +343,18 @@ bool ProjectFile::loadPortable(const QString &directory, OcrDocument *document, 
     OcrDocument loaded;
     if (!load(portableManifest(directory), &loaded, error)) return false;
     const QString assets = QFileInfo(QDir(directory).filePath(QStringLiteral("assets"))).canonicalFilePath();
+    QSet<QString> verified;
     const auto validateAsset = [&](const QString &path) {
         const QString source = QFileInfo(path).canonicalFilePath();
         if (assets.isEmpty() || source.isEmpty() ||
             !source.startsWith(assets + QLatin1Char('/')))
             return fail(error, QStringLiteral("The portable project source is outside its assets directory."));
+        if (verified.contains(source)) return true;
         const QByteArray expected = QFileInfo(source).completeBaseName().toLatin1();
         if (expected.size() != 64 || !QRegularExpression(QStringLiteral("^[0-9a-f]{64}$"))
                 .match(QString::fromLatin1(expected)).hasMatch() || fileHash(source) != expected)
             return fail(error, QStringLiteral("The portable project source failed its integrity check."));
+        verified.insert(source);
         return true;
     };
     if (!validateAsset(loaded.sourcePath)) return false;

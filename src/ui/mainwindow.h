@@ -126,6 +126,7 @@ public:
     MainWindow();
     ~MainWindow() override;
     void loadSource(const QString &path);
+    void loadSources(QStringList paths);
     void loadProject(const QString &path);
     void restoreLastSession();
     // Restore the newest unsaved work left by a session that ended unexpectedly.
@@ -141,10 +142,11 @@ protected:
 private:
     void newProject();
     void openFile();
+    void appendImagePages(const QStringList &paths);
     void scanPage();
     bool appendScannedPage(const QString &path, const core::ScanSettings &settings);
     void removeDocumentPage(int number);
-    void refreshPageSequence(int number);
+    void refreshPageSequence(int number, bool keepThumbnails = false, const QImage &decoded = {});
     void pasteImage();
     void importMimeData(const QMimeData *mime);
     QString saveImportedImage(const QImage &image);
@@ -160,8 +162,8 @@ private:
     void markDirty();
     void updateTitle();
     void refreshDirty();
-    void loadImage(const QString &path);
-    void showPage(int number);
+    void loadImage(const QString &path, const QImage &decoded = {});
+    void showPage(int number, const QImage &decoded = {});
     void updatePageControls();
     void runOcr();
     std::expected<processing::LayoutPage, QString> prepareCurrentLayoutPage(const QImage &image, core::OcrPage page);
@@ -259,7 +261,7 @@ private:
     void exportJson();
     enum class ExportFormat : quint8 { Pdf, FormattedPdf, ArchivalPdf, Samples, ScientificBook, LatexDocument, Docx, PlainText, LayoutHtml, Json, ScanImage, ScanPdf };
     void exportDocument(ExportFormat format);
-    void exportCurrentPage();
+    void exportCurrentPage(bool imageOnly);
     void exportPdf(bool archive, bool formatted = false);
     void convertDjVuToPdf();
     void exportVerifiedSamples();

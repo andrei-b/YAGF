@@ -111,7 +111,7 @@ int main(int argc, char **argv)
     QObject::connect(&processor, &processing::DocumentProcessor::pageRendered, &app,
         [&](int page, const QString &path) { rendered.insert(page, QImage(path)); });
     QObject::connect(&processor, &processing::DocumentProcessor::thumbnailReady, &app,
-        [&](int page, const QString &path) { thumbnails.insert(page, QImage(path)); });
+        [&](int page, const QImage &image) { thumbnails.insert(page, image); });
     processor.openDocument(source);
     waitFor([&] { return count || !error.isEmpty(); });
     assert(error.isEmpty() && count == 2);

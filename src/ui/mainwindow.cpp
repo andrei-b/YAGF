@@ -45,6 +45,7 @@
 #include "spellhighlighter.h"
 #include "verificationcontroller.h"
 #include "pagesource.h"
+#include "jp2book.h"
 #include "symbolrulesdialog.h"
 #include "formulatext.h"
 #include "formulasamples.h"
@@ -140,6 +141,8 @@ using processing::ImageProcessor;
 using processing::BatchPageOptions;
 
 namespace {
+constexpr int maxImagePages = 100'000;
+
 // A service describes the engine. A language used on an older project
 // must not silently become the default for every subsequent document.
 QString localLanguagePreference()
@@ -948,7 +951,10 @@ MainWindow::MainWindow()
     newProjectAction->setObjectName(QStringLiteral("newProjectAction"));
     newProjectAction->setShortcuts(QKeySequence::New);
     addAction(newProjectAction);
-    fileMenu->addAction(tr("Open image, PDF or DjVu…"), this, &MainWindow::openFile);
+    fileMenu->addAction(tr("Open images, PDF, DjVu or JP2 ZIP…"), this, &MainWindow::openFile);
+    fileMenu->addAction(tr("Open JP2 folder…"), this, [this] {
+        loadSource(QFileDialog::getExistingDirectory(this, tr("Open JP2 folder")));
+    });
     auto *openAction = toolbar->addAction(style()->standardIcon(QStyle::SP_DialogOpenButton),
                                           tr("Open"), this, &MainWindow::openFile);
     openAction->setToolTip(tr("Open an image, PDF or DjVu"));
@@ -992,7 +998,7 @@ MainWindow::MainWindow()
     toolbar->addAction(queueAction);
     connect(previousButton, &QPushButton::clicked, this, [this] { showPage(currentPage - 1); });
     connect(nextButton, &QPushButton::clicked, this, [this] { showPage(currentPage + 1); });
-    connect(pageSpin, &QSpinBox::valueChanged, this, &MainWindow::showPage);
+    connect(pageSpin, &QSpinBox::valueChanged, this, [this](int number) { showPage(number); });
     updatePageControls();
     addToolbarSeparator(toolbar);
     improveAction = toolbar->addAction(tr("Improve page…"), this, &MainWindow::improveCurrentPage);
@@ -1230,15 +1236,13 @@ MainWindow::MainWindow()
     updateLanguageButton();
     fileMenu->addSeparator();
     auto *exportMenu = fileMenu->addMenu(tr("Export"));
-    currentPageExportAction = fileMenu->addAction(tr("Export current page…"), this, &MainWindow::exportCurrentPage);
+    currentPageExportAction = fileMenu->addAction(tr("Export current page…"), this, [this] { exportCurrentPage(false); });
     currentPageExportAction->setObjectName("exportCurrentPageAction");
     currentPageExportAction->setEnabled(false);
     auto *scanMenu = exportMenu->addMenu(tr("Scans"));
     scanExportAction = scanMenu->menuAction();
     scanExportAction->setEnabled(false);
-    scanMenu->addAction(tr("Current page as image…"), this, [this] {
-        chooseExportPath(tr("Export scanned page"), tr("PNG image (*.png);;JPEG image (*.jpg *.jpeg)"), "png", ExportFormat::ScanImage);
-    });
+    scanMenu->addAction(tr("Current page as image…"), this, [this] { exportCurrentPage(true); });
     scanMenu->addAction(tr("All pages as PDF…"), this, [this] {
         chooseExportPath(tr("Export scanned document"), tr("PDF files (*.pdf)"), "pdf", ExportFormat::ScanPdf);
     });
@@ -1735,7 +1739,8 @@ MainWindow::MainWindow()
             QTimer::singleShot(0, this, &MainWindow::finishInterruptedRecognition);
     });
     connect(&processor, &DocumentProcessor::documentOpened, this, [this](int count) {
-        if (!document.pages.isEmpty() && document.totalPages != count) {
+        if ((!document.pages.isEmpty() || (projectLoading && processing::isJp2Archive(originalPath))) &&
+            document.totalPages != count) {
             // Version 1 projects described only the first rendered page.
             if (document.totalPages == 1 && document.pages.size() == 1 && document.pages.first().number == 1)
                 markDirty();
@@ -1750,9 +1755,8 @@ MainWindow::MainWindow()
         processor.startThumbnails(count);
         showPage(1);
     });
-    connect(&processor, &DocumentProcessor::thumbnailReady, this, [this](int number, const QString &path) {
+    connect(&processor, &DocumentProcessor::thumbnailReady, this, [this](int number, QImage miniature) {
         if (number < 1 || number > pageList->count()) return;
-        QImage miniature(path);
         if (const OcrPage *page = document.page(number); page && !page->preprocessing.isIdentity()) {
             const auto processed = ImageProcessor::apply(miniature, page->preprocessing);
             if (processed) miniature = *processed;
@@ -2188,11 +2192,9 @@ void MainWindow::updatePageControls()
     pageSpin->setEnabled(available && pageCount > 1);
     if (pageList) {
         const QSignalBlocker listBlocker(pageList);
-        if (pageList->count() != pageCount) {
-            pageList->clear();
-            for (int number = 1; number <= pageCount; ++number)
-                pageList->addItem(tr("Page %1").arg(number));
-        }
+        while (pageList->count() > pageCount) delete pageList->takeItem(pageList->count() - 1);
+        for (int number = pageList->count() + 1; number <= pageCount; ++number)
+            pageList->addItem(tr("Page %1").arg(number));
         pageList->setCurrentRow(currentPage - 1);
         pageList->setEnabled(available);
     }
@@ -2249,9 +2251,33 @@ void MainWindow::newProject()
 
 void MainWindow::openFile()
 {
-    const QString path = QFileDialog::getOpenFileName(this, tr("Open document"), {},
-        tr("Documents (*.pdf *.djvu *.djv *.png *.jpg *.jpeg *.tif *.tiff *.bmp *.webp *.avif *.heic);;All files (*)"));
-    loadSource(path);
+    loadSources(QFileDialog::getOpenFileNames(this, tr("Open document"), {},
+        tr("Documents (*.pdf *.djvu *.djv *.png *.jpg *.jpeg *.jp2 *.JP2 *.jpg2 *.j2k *.j2c *.jpc *.zip *.ZIP "
+           "*.tif *.tiff *.bmp *.webp *.avif *.heic);;JPEG 2000 (*.jp2 *.JP2 *.jpg2 *.j2k *.j2c *.jpc);;"
+           "JP2 books (*.zip *.ZIP);;All files (*)")));
+}
+
+void MainWindow::appendImagePages(const QStringList &paths)
+{
+    if (paths.size() > maxImagePages - document.totalPages) { showError(tr("Too many image pages.")); return; }
+    // canRead() only identifies the format. Check the first page before leaving the current one.
+    auto image = processing::readImagePage(paths.first(), 1);
+    if (!image) {
+        showError(tr("Could not read image: %1").arg(image.error()));
+        return;
+    }
+    if (!maybeApplyEditor()) return;
+    const int first = document.totalPages + 1;
+    auto after = document;
+    after.materializePageSources();
+    for (const auto &path : paths) after.pageSources.append({path, 1});
+    after.totalPages = after.pageSources.size();
+    undoStack.push(new ChangePageSequenceCommand(document, std::move(after), currentPage, first,
+        [this, decoded = std::move(*image)](int selectedPage) mutable {
+            // Use this decode on the initial push without retaining full scans in undo history.
+            refreshPageSequence(selectedPage, true, std::exchange(decoded, {}));
+        },
+        paths.size() == 1 ? tr("Add image page") : tr("Add image pages")));
 }
 
 void MainWindow::scanPage()
@@ -2301,11 +2327,11 @@ bool MainWindow::appendScannedPage(const QString &path, const core::ScanSettings
         externalDirty = true;
     }
     undoStack.push(new ChangePageSequenceCommand(document, std::move(after), currentPage, number,
-        [this](int selectedPage) { refreshPageSequence(selectedPage); }, tr("Add scanned page")));
+        [this](int selectedPage) { refreshPageSequence(selectedPage, true); }, tr("Add scanned page")));
     return true;
 }
 
-void MainWindow::refreshPageSequence(int number)
+void MainWindow::refreshPageSequence(int number, bool keepThumbnails, const QImage &decoded)
 {
     processor.resetSource();
     verificationTarget.reset();
@@ -2313,14 +2339,16 @@ void MainWindow::refreshPageSequence(int number)
     correctionMemory.reset();
     pageCount = document.totalPages;
     currentPage = pageCount ? std::clamp(number, 1, pageCount) : 0;
-    // Rebuild even when undo/redo keeps the count but changes the sources.
-    pageList->clear();
+    // Appending and undoing an append leave the common prefix unchanged.
+    if (!keepThumbnails) pageList->clear();
     rawImagePath.clear();
     if (pageCount) {
         originalPath = document.sourceForPage(currentPage).path;
         updatePageControls();
-        processor.startThumbnails(pageCount);
-        showPage(currentPage);
+        showPage(currentPage, decoded);
+        int first = 1;
+        while (first <= pageCount && !pageList->item(first - 1)->icon().isNull()) ++first;
+        processor.startThumbnails(pageCount, first);
     } else {
         originalPath.clear();
         imagePath.clear();
@@ -2385,9 +2413,10 @@ void MainWindow::importMimeData(const QMimeData *mime)
 {
     if (!mime || processor.isBusy() || exportBusy) return;
     if (mime->hasUrls()) {
-        for (const QUrl &url : mime->urls()) {
-            if (url.isLocalFile()) { loadSource(url.toLocalFile()); return; }
-        }
+        QStringList paths;
+        for (const QUrl &url : mime->urls())
+            if (url.isLocalFile()) paths.append(url.toLocalFile());
+        if (!paths.isEmpty()) { loadSources(paths); return; }
     }
     if (mime->hasImage()) {
         const auto image = qvariant_cast<QImage>(mime->imageData());
@@ -2419,19 +2448,68 @@ QString MainWindow::saveImportedImage(const QImage &image)
 
 void MainWindow::loadSource(const QString &path)
 {
-    if (path.isEmpty()) return;
-    if (processor.isBusy() || exportBusy || projectLoading) return;
-    const QFileInfo source(path);
-    if (!source.isFile() || (!processing::isPagedSource(path) &&
-                              !QImageReader(path).canRead())) {
-        showError(tr("This file is not a readable image, PDF or DjVu: %1").arg(path));
-        return;
+    if (!path.isEmpty()) loadSources({path});
+}
+
+void MainWindow::loadSources(QStringList paths)
+{
+    if (paths.isEmpty()) return;
+    if (processor.isBusy() || exportBusy || projectLoading || projectSaving) return;
+    if (paths.size() == 1 && QFileInfo(paths.first()).isDir()) {
+        const auto directory = paths.first();
+        if (QFileInfo::exists(QDir(directory).filePath("project.yagf.json"))) {
+            loadProject(directory);
+            return;
+        }
+        paths = processing::jp2FolderPages(directory);
+        if (paths.isEmpty()) { showError(tr("No JPEG 2000 pages found in %1.").arg(directory)); return; }
+    } else if (paths.size() > 1) {
+        processing::sortImagePages(paths);
+    }
+    if (paths.size() > maxImagePages) { showError(tr("Too many image pages.")); return; }
+    int count = paths.size();
+    for (auto &path : paths) {
+        path = QFileInfo(path).absoluteFilePath();
+        if (paths.size() > 1 && (processing::isPagedSource(path) || processing::isJp2Archive(path))) {
+            showError(tr("Select multiple image files or open one PDF, DjVu or JP2 archive."));
+            return;
+        }
+        if (!QFileInfo(path).isFile()) {
+            showError(tr("This file is not readable: %1").arg(path));
+            return;
+        }
+        if (processing::isJp2Archive(path)) {
+            const auto pages = processing::jp2ArchivePageCount(path);
+            if (!pages) { showError(pages.error()); return; }
+            count = *pages;
+        } else if (!processing::isPagedSource(path) && !QImageReader(path).canRead()) {
+            showError(tr("This file is not a readable image, PDF or DjVu: %1").arg(path));
+            return;
+        }
+    }
+    const bool images = !processing::isPagedSource(paths.first()) && !processing::isJp2Archive(paths.first());
+    if (images && !document.sourcePath.isEmpty() && document.totalPages > 0) {
+        const auto first = qsizetype(document.totalPages) + 1;
+        const QString question = count == 1
+            ? tr("Add this image as page %1 of the current project?").arg(first)
+            : tr("Add %1 images as pages %2–%3 of the current project?").arg(count).arg(first).arg(first + count - 1);
+        QMessageBox choice(QMessageBox::Question, tr("Open images"), question, QMessageBox::Cancel, this);
+        auto *add = choice.addButton(tr("Add to Project"), QMessageBox::AcceptRole);
+        auto *open = choice.addButton(tr("Open as New Project"), QMessageBox::ActionRole);
+        choice.setDefaultButton(add);
+        choice.setEscapeButton(QMessageBox::Cancel);
+        choice.exec();
+        if (choice.clickedButton() == add) {
+            appendImagePages(paths);
+            return;
+        }
+        if (choice.clickedButton() != open) return;
     }
     if (!maybeSave()) return;
     discardRecoverySnapshot();
     processor.resetSource();
     verificationTarget.reset();
-    originalPath = QFileInfo(path).absoluteFilePath();
+    originalPath = paths.first();
     projectPath.clear();
     document = {};
     verification->invalidate(1);
@@ -2443,7 +2521,13 @@ void MainWindow::loadSource(const QString &path)
     document.unicodeFormulas=unicodeFormulasAction->isChecked();
     correctionMemory.reset();
     document.sourcePath = originalPath;
-    undoStack.clear();
+    document.totalPages = count;
+    if (paths.size() > 1)
+        for (const auto &path : std::as_const(paths)) document.pageSources.append({path, 1});
+    {
+        const QSignalBlocker blocker(undoStack);
+        undoStack.clear();
+    }
     externalDirty = false;
     dirty = false;
     updateTitle();
@@ -2474,9 +2558,13 @@ void MainWindow::loadSource(const QString &path)
     pdfAction->setEnabled(false);
     pdfaAction->setEnabled(false);
     currentPage = 1;
-    pageCount = 1;
+    pageCount = count;
+    pageList->clear();
     updatePageControls();
-    if (processing::isPagedSource(originalPath)) {
+    if (count > 1 || processing::isJp2Archive(originalPath)) {
+        processor.startThumbnails(count);
+        showPage(1);
+    } else if (processing::isPagedSource(originalPath)) {
         status->setText(tr("Reading document…"));
         processor.openDocument(originalPath);
     } else {
@@ -2658,7 +2746,7 @@ bool MainWindow::loadProjectFile(const QString &path, bool recovered, const QStr
     if (!document.pageSources.isEmpty() || document.totalPages == 0) {
         refreshPageSequence(1);
         if (document.totalPages == 0) finishProjectLoading();
-    } else if (processing::isPagedSource(originalPath)) {
+    } else if (processing::isPagedSource(originalPath) || processing::isJp2Archive(originalPath)) {
         projectLoadingProgress->setLabelText(tr("Rendering the first page…"));
         status->setText(tr("Reading project source document…"));
         processor.openDocument(originalPath);
@@ -2865,8 +2953,8 @@ void MainWindow::refreshDirty()
 
 void MainWindow::scheduleRecoverySnapshot()
 {
-    // Keep a recovery copy whenever there are changes not yet in a project file.
-    if (dirty && !document.pages.isEmpty() && !document.sourcePath.isEmpty()) {
+    // Image pages can have unsaved changes to their order before any OCR exists.
+    if (dirty && document.totalPages > 0 && !document.sourcePath.isEmpty()) {
         if (recoveryWriteActive) {
             recoveryWritePending = true;
         } else if (recoveryTimer && !recoveryTimer->isActive()) {
@@ -2880,7 +2968,7 @@ void MainWindow::scheduleRecoverySnapshot()
 void MainWindow::writeRecoverySnapshot()
 {
     if (recoveryTimer) recoveryTimer->stop();
-    if (!dirty || document.pages.isEmpty() || document.sourcePath.isEmpty()) return;
+    if (!dirty || document.totalPages == 0 || document.sourcePath.isEmpty()) return;
     if (recoveryWriteActive) {
         recoveryWritePending = true;
         return;
@@ -2943,12 +3031,12 @@ void MainWindow::closeEvent(QCloseEvent *event)
     else event->ignore();
 }
 
-void MainWindow::loadImage(const QString &path)
+void MainWindow::loadImage(const QString &path, const QImage &decoded)
 {
     QImageReader reader(path);
     reader.setAutoTransform(true);
     const bool oriented = reader.transformation() != QImageIOHandler::TransformationNone;
-    const QImage source = reader.read();
+    const QImage source = decoded.isNull() ? reader.read() : decoded;
     if (source.isNull()) {
         showError(tr("Could not read image: %1").arg(reader.errorString()));
         return;
@@ -3028,13 +3116,14 @@ void MainWindow::loadImage(const QString &path)
     view->fitPage();
     showDocument();
     setBusy(false);
-    status->setText(tr("Page ready: %1 × %2 · %3 DPI%4").arg(image.width()).arg(image.height()).arg(dpi)
+    const int displayDpi = processing::isJp2Image(path) ? qRound(source.dotsPerMeterY() * 0.0254) : dpi;
+    status->setText(tr("Page ready: %1 × %2 · %3 DPI%4").arg(image.width()).arg(image.height()).arg(displayDpi)
                     .arg(settings.isIdentity() ? QString() : tr(" · improved")));
     finishVerification();
     finishProjectLoading();
 }
 
-void MainWindow::showPage(int number)
+void MainWindow::showPage(int number, const QImage &decoded)
 {
     if (number < 1 || number > pageCount || processor.isBusy() || exportBusy) return;
     if (!maybeApplyEditor()) return;
@@ -3068,11 +3157,11 @@ void MainWindow::showPage(int number)
     restoreAction->setEnabled(false);
     layoutAction->setEnabled(false);
     createRegionAction->setEnabled(false);
-    if (processing::isPagedSource(originalPath)) {
+    if (processing::isPagedSource(originalPath) || processing::isJp2Archive(originalPath)) {
         status->setText(tr("Rendering page %1 of %2…").arg(number).arg(pageCount));
         processor.renderDocumentPage(number);
     } else {
-        loadImage(originalPath);
+        loadImage(originalPath, decoded);
     }
 }
 
@@ -3822,7 +3911,8 @@ void MainWindow::showDocument()
     }
     QImageReader regionPreviewReader(imagePath);
     regionPreviewReader.setAutoTransform(true);
-    const QImage regionPreview = page->imageRegions.isEmpty() ? QImage() : regionPreviewReader.read();
+    const QImage regionPreview = page->imageRegions.isEmpty() ? QImage()
+        : imagePath == rawImagePath ? rawImage : regionPreviewReader.read();
     for (int i = 0; i < page->imageRegions.size(); ++i) {
         const ImageRegion &region = page->imageRegions.at(i);
         auto *box = new RegionOutline(region);

@@ -306,6 +306,12 @@ static void testUnrecognizedProjectSaving(const QTemporaryDir &directory)
     };
     const auto imagePath = directory.filePath("unrecognized.png");
     QImage image(200, 100, QImage::Format_RGB32); image.fill(Qt::red); assert(image.save(imagePath));
+    const auto folder = directory.filePath("JP2 pages");
+    assert(QDir().mkpath(folder));
+    const auto jp2Path = QDir(folder).filePath("page2.JP2");
+    assert(image.save(jp2Path, "JP2"));
+    image.fill(Qt::blue);
+    assert(image.save(QDir(folder).filePath("page10.jp2")));
     const auto pdfPath = directory.filePath("unrecognized.pdf");
     {
         QPdfWriter writer(pdfPath);
@@ -317,14 +323,14 @@ static void testUnrecognizedProjectSaving(const QTemporaryDir &directory)
         assert(writer.newPage());
         painter.fillRect(0, 0, writer.width(), writer.height(), Qt::blue);
     }
-    for (const auto &source : {imagePath, pdfPath}) {
+    for (const auto &source : {imagePath, pdfPath, jp2Path, folder}) {
         yagf::ui::MainWindow window;
         window.show();
         window.loadSource(source);
         auto *pages = window.findChild<QListWidget *>("pageMiniatures");
         auto *recognize = window.findChild<QAction *>("recognizeAllAction");
         auto *view = window.findChild<yagf::ui::PageView *>();
-        const int count = source == pdfPath ? 2 : 1;
+        const int count = source == pdfPath || source == folder ? 2 : 1;
         wait([&] { return recognize->isEnabled() && pages->count() == count; });
         QAction *save = nullptr;
         for (auto *action : window.findChildren<QAction *>())
@@ -377,6 +383,153 @@ static void testUnrecognizedProjectSaving(const QTemporaryDir &directory)
             }
         }
     }
+}
+
+static void chooseImageDestination(yagf::ui::MainWindow &window, QMessageBox::ButtonRole role,
+                                   std::function<void(QMessageBox *)> followup = {})
+{
+    QTimer::singleShot(0, &window, [role, followup, &window] {
+        auto *box = qobject_cast<QMessageBox *>(QApplication::activeModalWidget());
+        assert(box && box->windowTitle() == "Open images");
+        assert(box->defaultButton()->text() == "Add to Project");
+        assert(box->escapeButton() == box->button(QMessageBox::Cancel));
+        if (role == QMessageBox::RejectRole) { QTest::keyClick(box, Qt::Key_Escape); return; }
+        if (followup) QTimer::singleShot(0, &window, [followup] {
+            auto *dialog = qobject_cast<QMessageBox *>(QApplication::activeModalWidget());
+            assert(dialog);
+            followup(dialog);
+        });
+        for (auto *button : box->buttons())
+            if (box->buttonRole(button) == role) { button->click(); return; }
+        assert(false);
+    });
+}
+
+static void testAppendImagePages(const QTemporaryDir &directory)
+{
+    using namespace yagf;
+    QApplication::setAttribute(Qt::AA_DontUseNativeDialogs);
+    const auto first = directory.filePath("first.png");
+    const auto second = directory.filePath("page2.jp2");
+    const auto third = directory.filePath("page10.png");
+    const auto project = directory.filePath("appended.yagf.json");
+    QImage image(200, 100, QImage::Format_RGB32);
+    image.fill(Qt::white);
+    assert(image.save(first));
+    assert(image.scaled(100, 120).save(second));
+    assert(image.scaled(125, 150).save(third));
+
+    ui::MainWindow window;
+    window.show();
+    auto *pages = window.findChild<QListWidget *>("pageMiniatures");
+    auto *view = window.findChild<ui::PageView *>();
+    auto *words = window.findChild<QListWidget *>("recognizedWords");
+    auto *editor = window.findChild<QTextEdit *>("recognizedTextEditor");
+    auto *apply = window.findChild<QPushButton *>("applyButton");
+    QAction *undo = nullptr, *redo = nullptr, *save = nullptr;
+    for (auto *action : window.findChildren<QAction *>()) {
+        if (action->shortcut() == QKeySequence::Undo) undo = action;
+        if (action->shortcut() == QKeySequence::Redo) redo = action;
+        if (action->text() == "Save project") save = action;
+    }
+    assert(pages && view && words && editor && apply && undo && redo && save);
+
+    // A batch extends an unrecognized image, even when no project has been saved yet.
+    window.loadSource(first);
+    assert(pages->count() == 1 && !undo->isEnabled());
+    const auto thumbnail = pages->item(0)->icon().cacheKey();
+    QMimeData drop;
+    drop.setUrls({QUrl::fromLocalFile(third), QUrl::fromLocalFile(second)});
+    chooseImageDestination(window, QMessageBox::AcceptRole);
+    view->inputDropped(&drop);
+    assert(pages->count() == 3 && pages->currentRow() == 1 && window.windowTitle().endsWith('*'));
+    assert(thumbnail && pages->item(0)->icon().cacheKey() == thumbnail);
+    assert(view->scene()->sceneRect().size() == QSizeF(100, 120));
+    undo->trigger();
+    assert(pages->count() == 1 && pages->currentRow() == 0 && !window.windowTitle().endsWith('*'));
+    redo->trigger();
+    assert(pages->count() == 3 && pages->currentRow() == 1);
+    core::OcrDocument saved;
+    QString error;
+    const auto checkSources = [&] {
+        return saved.sourcePath == first && saved.totalPages == 3 && saved.pages.isEmpty()
+            && saved.sourceForPage(1).path == first && saved.sourceForPage(2).path == second
+            && saved.sourceForPage(3).path == third && saved.sourceForPage(3).page == 1;
+    };
+    const QDir recovery(core::SessionRecovery::defaultDirectory());
+    assert(QTest::qWaitFor([&] {
+        for (const auto &path : recovery.entryList({"*.yagf.json"}, QDir::Files))
+            if (core::ProjectFile::load(recovery.filePath(path), &saved, &error) && checkSources()) return true;
+        return false;
+    }, 5000));
+    QTimer::singleShot(0, &window, [&] {
+        auto *dialog = qobject_cast<QFileDialog *>(QApplication::activeModalWidget()); assert(dialog);
+        dialog->selectFile(project);
+        QMetaObject::invokeMethod(dialog, "accept", Qt::DirectConnection);
+    });
+    save->trigger();
+    assert(core::ProjectFile::load(project, &saved, &error) && checkSources());
+
+    // Cancel leaves the pending edit alone. Append applies it and keeps the existing project.
+    core::OcrPage page;
+    page.width = page.sourceWidth = image.width();
+    page.height = page.sourceHeight = image.height();
+    core::OcrWord word;
+    word.block = word.paragraph = word.line = 1;
+    word.bounds = {10, 10, 60, 12};
+    word.originalText = word.text = "original";
+    word.confidence = 90;
+    page.words.append(word);
+    saved.replacePage(page);
+    assert(core::ProjectFile::save(project, saved, &error));
+    window.loadProject(project);
+    words->setCurrentRow(0, QItemSelectionModel::ClearAndSelect);
+    editor->setPlainText("corrected");
+    assert(apply->isEnabled());
+    chooseImageDestination(window, QMessageBox::RejectRole);
+    window.loadSource(second);
+    assert(pages->count() == 3 && pages->currentRow() == 0 && !window.windowTitle().endsWith('*'));
+    assert(apply->isEnabled() && editor->toPlainText() == "corrected");
+    const auto damaged = directory.filePath("truncated.png");
+    assert(QFile::copy(first, damaged) && QFile::resize(damaged, 33) && QImageReader(damaged).canRead());
+    chooseImageDestination(window, QMessageBox::AcceptRole, [](QMessageBox *warning) {
+        assert(warning->text().startsWith("Could not read image"));
+        warning->accept();
+    });
+    window.loadSource(damaged);
+    assert(pages->count() == 3 && pages->currentRow() == 0 && !window.windowTitle().endsWith('*'));
+    assert(apply->isEnabled() && editor->toPlainText() == "corrected");
+    QMimeData paste;
+    paste.setImageData(image);
+    chooseImageDestination(window, QMessageBox::AcceptRole);
+    view->inputDropped(&paste);
+    assert(pages->count() == 4 && pages->currentRow() == 3 && words->count() == 0);
+    assert(window.windowTitle().endsWith("appended.yagf.json *"));
+    undo->trigger();
+    assert(pages->count() == 3 && pages->currentRow() == 0 && words->count() == 1);
+    redo->trigger();
+    save->trigger();
+    assert(core::ProjectFile::load(project, &saved, &error) && saved.totalPages == 4);
+    assert(saved.page(1)->words.first().text == "corrected" && !saved.page(4));
+    assert(QImage(saved.sourceForPage(4).path).size() == image.size());
+    window.loadProject(project);
+    assert(pages->count() == 4 && words->count() == 1);
+
+    // Opening separately still goes through the unsaved-changes guard.
+    chooseImageDestination(window, QMessageBox::AcceptRole);
+    window.loadSource(third);
+    assert(pages->count() == 5 && pages->currentRow() == 4);
+    chooseImageDestination(window, QMessageBox::ActionRole, [](QMessageBox *guard) {
+        assert(guard->windowTitle() == "Unsaved changes");
+        guard->button(QMessageBox::Cancel)->click();
+    });
+    window.loadSource(second);
+    assert(pages->count() == 5 && pages->currentRow() == 4);
+    undo->trigger();
+    chooseImageDestination(window, QMessageBox::ActionRole);
+    window.loadSource(second);
+    assert(pages->count() == 1 && pages->currentRow() == 0 && window.windowTitle().endsWith("Untitled"));
+    assert(!undo->isEnabled() && !redo->isEnabled() && view->scene()->sceneRect().size() == QSizeF(100, 120));
 }
 
 static void testScannedPages(const QTemporaryDir &directory)
@@ -1222,6 +1375,9 @@ int main(int argc, char **argv)
     QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, directory.path());
     testTextSearch();
     if (app.arguments().contains("--text-search-only")) return 0;
+    if (app.arguments().size() == 1 || app.arguments().contains("--append-images-only"))
+        testAppendImagePages(directory);
+    if (app.arguments().contains("--append-images-only")) return 0;
     if (app.arguments().size() == 1 || app.arguments().contains("--formula-navigation-only"))
         testStartupAndFormulaNavigation(directory);
     if (app.arguments().contains("--formula-navigation-only")) return 0;
@@ -1334,8 +1490,8 @@ int main(int argc, char **argv)
     assert(words && editor);
     // Export a fresh scan before OCR produces any page records.
     QApplication::setAttribute(Qt::AA_DontUseNativeDialogs);
-    const QStringList titles{"Current page as image…", "Current page as image…", "All pages as PDF…"};
-    const QStringList suffixes{"png", "jpg", "pdf"};
+    const QStringList titles{"Current page as image…", "Current page as image…", "Current page as image…", "All pages as PDF…"};
+    const QStringList suffixes{"png", "jpg", "jp2", "pdf"};
     for (int i = 0; i < titles.size(); ++i) {
         QAction *action = nullptr;
         for (auto *candidate : window.findChildren<QAction *>())
@@ -1353,11 +1509,11 @@ int main(int argc, char **argv)
         QTimer::singleShot(0, &window, [&] {
             auto *dialog = qobject_cast<QFileDialog *>(QApplication::activeModalWidget());
             assert(dialog);
-            if (i < 2) {
-                assert(dialog->nameFilters().size() == 2);
+            if (i < 3) {
+                assert(dialog->nameFilters().size() == 3);
                 dialog->selectNameFilter(dialog->nameFilters().at(i));
             }
-            dialog->selectFile(i < 2 ? stem : destination);
+            dialog->selectFile(i < 3 ? stem : destination);
             QMetaObject::invokeMethod(dialog, "accept", Qt::DirectConnection);
         });
         action->trigger();
@@ -1370,9 +1526,9 @@ int main(int argc, char **argv)
             QThread::msleep(5);
         }
         QApplication::processEvents();
-        if (i < 2) {
+        if (i < 3) {
             QImageReader reader(destination);
-            assert(reader.format().toLower() == (i == 0 ? "png" : "jpeg"));
+            assert(reader.format().toLower() == (i == 1 ? "jpeg" : suffixes[i].toLatin1()));
             assert(reader.read().size() == image.size());
         } else {
             QFile pdf(destination);
@@ -2261,7 +2417,14 @@ int main(int argc, char **argv)
         });
         formattedPdf->trigger();
     }
-    // Loading a different source resets the book-specific description and inference setting.
+    // Adding a page preserves the book context. A separate project starts with fresh context.
+    chooseImageDestination(contextWindow, QMessageBox::AcceptRole);
+    contextWindow.loadSource(sourcePath);
+    inspectContext("A Qt programming manual", false, false, false);
+    assert(preserveFormat->isChecked() && contextRawOcr->isChecked());
+    contextUndo->trigger();
+    assert(!contextWindow.windowTitle().endsWith(" *"));
+    chooseImageDestination(contextWindow, QMessageBox::ActionRole);
     contextWindow.loadSource(sourcePath);
     inspectContext({}, true, false, false);
     // Keep the original fixture for the independent correction-memory checks below.

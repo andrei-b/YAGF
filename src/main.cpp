@@ -2,7 +2,6 @@
 
 #include <QApplication>
 #include <QCommandLineParser>
-#include <QFileInfo>
 #include <QIcon>
 #include <QTimer>
 #include <QUrl>
@@ -23,10 +22,9 @@ int main(int argc, char **argv)
     parser.addVersionOption();
     parser.addOption({QStringLiteral("paddleocr-vl-url"),
         QStringLiteral("Use a PaddleOCR-VL YAGF bridge as the page OCR backend."), QStringLiteral("url")});
-    parser.addPositionalArgument(QStringLiteral("document"), QStringLiteral("Image, PDF, DjVu or YAGF project to open."),
-                                 QStringLiteral("[document]"));
+    parser.addPositionalArgument(QStringLiteral("document"), QStringLiteral("Images, JP2 folder or ZIP, PDF, DjVu or YAGF project to open."),
+                                 QStringLiteral("[document ...]"));
     parser.process(app);
-    if (parser.positionalArguments().size() > 1) parser.showHelp(2);
 
     yagf::ui::MainWindow window;
     if (parser.isSet(QStringLiteral("paddleocr-vl-url")) &&
@@ -35,10 +33,12 @@ int main(int argc, char **argv)
         return 2;
     }
     if (!parser.positionalArguments().isEmpty()) {
-        const QString path = parser.positionalArguments().first();
-        if (QFileInfo(path).isDir() || path.endsWith(QStringLiteral(".yagf.json"), Qt::CaseInsensitive))
+        const auto paths = parser.positionalArguments();
+        const QString path = paths.first();
+        if (paths.size() == 1 && (path.endsWith(QStringLiteral(".yagf.json"), Qt::CaseInsensitive) ||
+                                  path.endsWith(QStringLiteral(".yagfproj"), Qt::CaseInsensitive)))
             window.loadProject(path);
-        else window.loadSource(path);
+        else window.loadSources(paths);
     }
     window.show();
     if (parser.positionalArguments().isEmpty())
