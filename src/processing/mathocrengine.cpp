@@ -18,6 +18,25 @@
 namespace yagf::processing {
 
 namespace {
+// An explicit directory takes precedence, including an empty value to
+// disable installed profiles. Only the matching helper inherits a default.
+bool useBookProfile(QProcess &process, const QString &source)
+{
+    if (qEnvironmentVariableIsSet("YAGF_FASTIMR_BOOK_DIR"))
+        return !qEnvironmentVariableIsEmpty("YAGF_FASTIMR_BOOK_DIR");
+
+    static const QRegularExpression fingerprint(QStringLiteral("\\A[0-9a-f]{64}\\z"));
+    if (!fingerprint.match(source).hasMatch()) return false;
+    const auto data = QStandardPaths::writableLocation(QStandardPaths::GenericDataLocation);
+    if (data.isEmpty()) return false;
+    const QDir profiles(QDir(data).filePath(QStringLiteral("yagf2/fastimr-books")));
+    if (!QFileInfo(profiles.filePath(source + ".json")).isFile()) return false;
+    auto environment = QProcessEnvironment::systemEnvironment();
+    environment.insert(QStringLiteral("YAGF_FASTIMR_BOOK_DIR"), profiles.absolutePath());
+    process.setProcessEnvironment(environment);
+    return true;
+}
+
 QString unwrapFormula(QString text)
 {
     text = text.trimmed();
@@ -269,7 +288,7 @@ std::expected<core::OcrPage, OcrError> MathOcrEngine::recognizeBoxes(
         if (auto result = prepareScript("math_ocr.py"); !result) return std::unexpected(result.error());
         arguments << "--local-fallback";
         if (inlineOnly && options.history && !options.history->sourceHash.isEmpty()
-                && !qEnvironmentVariableIsEmpty("YAGF_FASTIMR_BOOK_DIR")) {
+                && useBookProfile(process, options.history->sourceHash)) {
             arguments << "--book-source" << options.history->sourceHash
                       << "--book-page" << QString::number(options.pageNumber);
         }

@@ -208,6 +208,59 @@ private slots:
         QCOMPARE(dictionary->powers.size(), 1);
     }
 
+    void installedBookProfileRequiresMatchingSource()
+    {
+        QTemporaryDir home;
+        QVERIFY(home.isValid());
+        const auto previous = QProcessEnvironment::systemEnvironment();
+        const auto restore = qScopeGuard([&] {
+            for (const auto *name : {"XDG_DATA_HOME", "YAGF_FASTIMR_PYTHON", "YAGF_FASTIMR_BOOK_DIR"}) {
+                if (previous.contains(name)) qputenv(name, previous.value(name).toLocal8Bit());
+                else qunsetenv(name);
+            }
+        });
+        qputenv("XDG_DATA_HOME", QFile::encodeName(home.path()));
+        qunsetenv("YAGF_FASTIMR_BOOK_DIR");
+        const auto folder = home.filePath("yagf2/fastimr-books");
+        QVERIFY(QDir().mkpath(folder));
+        const QString fingerprint(64, 'a');
+        QFile profile(QDir(folder).filePath(fingerprint + ".json"));
+        QVERIFY(profile.open(QIODevice::WriteOnly));
+        profile.close();
+        QFile runner(home.filePath("reader"));
+        QVERIFY(runner.open(QIODevice::WriteOnly));
+        runner.write(R"SH(#!/bin/sh
+mode=inline
+case " $* " in
+    *" --book-source "*)
+        [ "$YAGF_FASTIMR_BOOK_DIR" = "$XDG_DATA_HOME/yagf2/fastimr-books" ] || exit 3
+        mode=inline-book ;;
+    *) [ -z "$YAGF_FASTIMR_BOOK_DIR" ] || exit 4 ;;
+esac
+printf '[{"box":[10,10,23,20],"text":"S^{3}","confidence":0.95,"mode":"%s"}]\n' "$mode"
+)SH");
+        runner.close();
+        QVERIFY(runner.setPermissions(QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner));
+        qputenv("YAGF_FASTIMR_PYTHON", QFile::encodeName(runner.fileName()));
+        processing::MathOcrEngine engine(processing::MathOcrEngine::Backend::FastIMRInline);
+        QImage scan(48, 40, QImage::Format_Grayscale8);
+        scan.fill(Qt::white);
+        const auto check = [&](const QString &source, bool expected) {
+            processing::OcrOptions settings;
+            settings.pageNumber = 2;
+            settings.history = std::make_shared<processing::RecognitionRecorder>(source, QJsonObject{});
+            auto result = engine.recognizeBoxes(scan, settings, {}, {QRect(10,10,23,20)});
+            QVERIFY2(result, qPrintable(result ? QString() : result.error().message));
+            QCOMPARE(result->words.size(), 1);
+            QCOMPARE(result->words.first().readingEngine == "fastimr-book", expected);
+        };
+        check(fingerprint, true);
+        QVERIFY(!qEnvironmentVariableIsSet("YAGF_FASTIMR_BOOK_DIR"));
+        check(QString(64, 'b'), false);
+        qputenv("YAGF_FASTIMR_BOOK_DIR", "");
+        check(fingerprint, false);
+    }
+
     void inlineDetailIsClippedAndKeepsMaskedInkOut()
     {
         const auto oldPython=qgetenv("YAGF_FASTIMR_PYTHON");

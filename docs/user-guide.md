@@ -69,10 +69,11 @@ The updated FastIMR reader checks the layout of complete inline spans and
 can recover clipped indices from the page. If a book repeatedly confuses
 the same letters, [build a private book profile](benchmarks/book-glyphs.md#reviewed-formula-profiles)
 from checked examples on several pages. You can use the original DjVu
-even when the project only contains one recognized page. Start YAGF with
-`YAGF_FASTIMR_BOOK_DIR` pointing to the profiles folder and recognize
-the page again. The reader selects the matching book automatically and
-excludes that page's examples from the fit.
+even when the project only contains one recognized page. Place each profile
+in `~/.local/share/yagf2/fastimr-books/` or set `YAGF_FASTIMR_BOOK_DIR`
+to a different folder and recognize the page again. The reader selects
+the matching book automatically and excludes that page's examples from
+the fit. Run `YAGF_FASTIMR_BOOK_DIR="" yagf2` to use the shared reader alone.
 
 Draw a **Math** block around a printed equation, a bracketed matrix or a system of equations. Leave out surrounding prose and equation numbers. For a system, keep one equals sign per row and leave clear space between rows. Select the block and click **Recognize**.
 

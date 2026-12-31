@@ -148,7 +148,14 @@ least two distinct glyph labels and accepts up to 512 labeled glyphs
 before resizing. Each reading needs support from multiple ink thresholds
 and at least two content glyphs matched to this book. Other spans go
 through the ordinary readers. Spelling checks and standalone formulas
-keep their original paths. Unset `YAGF_FASTIMR_BOOK_DIR` to disable the profile.
+keep their original paths.
+
+To use profiles from the desktop launcher, copy their JSON files to
+`${XDG_DATA_HOME:-$HOME/.local/share}/yagf2/fastimr-books/`. YAGF
+checks for a file named after the source fingerprint. Only that book's
+inline reader receives the directory. An explicit `YAGF_FASTIMR_BOOK_DIR`
+overrides the installed directory. Run `YAGF_FASTIMR_BOOK_DIR="" yagf2`
+to disable all profiles for one session.
 
 ### Use other pages of a DjVu book
 

@@ -221,7 +221,9 @@ For recurring misreadings such as a printed `α` read as `a`, build a
 [local profile](docs/benchmarks/book-glyphs.md#reviewed-formula-profiles)
 from reviewed project crops or native DjVu regions. This optional reader
 selects a profile by source fingerprint and excludes examples from the
-page being recognized.
+page being recognized. To make profiles available to your desktop
+launcher, put the private profile JSON files in
+`${XDG_DATA_HOME:-$HOME/.local/share}/yagf2/fastimr-books/`.
 
 The bundled paired reader also uses `inline-detail.onnx` to check small
 letters at two ink thresholds. A script correction must already be among
