@@ -1,5 +1,6 @@
 #include "exportpage.h"
 #include "documentprocessor.h"
+#include "imageprocessor.h"
 #include "pdfexporter.h"
 #include "mathocrengine.h"
 #include "pagesymbols.h"
@@ -165,7 +166,7 @@ private slots:
         QVERIFY(runner.open(QIODevice::WriteOnly));
         runner.write("#!/bin/sh\n"
                      "case \" $* \" in\n"
-                     "  *' --book-source test-source --book-page 2 '*) ;;\n"
+                     "  *' --book-source test-source --book-page 2 --book-source-page 12 '*) ;;\n"
                      "  *) exit 3 ;;\n"
                      "esac\n"
                      "while [ \"$#\" -gt 1 ]; do\n"
@@ -197,7 +198,7 @@ private slots:
         QCOMPARE(dictionary->powers.size(), 1);
         processing::OcrOptions settings;
         settings.pageNumber = 2;
-        settings.history = std::make_shared<processing::RecognitionRecorder>("test-source", QJsonObject{});
+        settings.history = std::make_shared<processing::RecognitionRecorder>("test-source", QJsonObject{}, 12);
         settings.inlineBook = dictionary;
         processing::MathOcrEngine engine(processing::MathOcrEngine::Backend::FastIMRInline);
         auto result = engine.recognizeBoxes(scan, settings, {}, {bounds});
@@ -237,7 +238,13 @@ case " $* " in
         mode=inline-book ;;
     *) [ -z "$YAGF_FASTIMR_BOOK_DIR" ] || exit 4 ;;
 esac
-printf '[{"box":[10,10,23,20],"text":"S^{3}","confidence":0.95,"mode":"%s"}]\n' "$mode"
+power=2
+[ "$mode" = inline-book ] && power=3
+case " $* " in
+    *" --inline "*) ;;
+    *) mode=display ;;
+esac
+printf '[{"box":[10,10,23,20],"text":"S^{%d}","confidence":0.95,"mode":"%s"}]\n' "$power" "$mode"
 )SH");
         runner.close();
         QVERIFY(runner.setPermissions(QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner));
@@ -257,8 +264,79 @@ printf '[{"box":[10,10,23,20],"text":"S^{3}","confidence":0.95,"mode":"%s"}]\n' 
         check(fingerprint, true);
         QVERIFY(!qEnvironmentVariableIsSet("YAGF_FASTIMR_BOOK_DIR"));
         check(QString(64, 'b'), false);
+        QFile collection(QDir(folder).filePath("images-test.json"));
+        QVERIFY(collection.open(QIODevice::WriteOnly));
+        collection.write("{\"version\":2,\"images\":[\"" + QByteArray(64, 'b') + "\"]}");
+        collection.close();
+        check(QString(64, 'b'), true);
+        check(QString(64, 'c'), false);
+        processing::MathOcrEngine standalone(processing::MathOcrEngine::Backend::FastIMR);
+        using Pass = processing::MathOcrEngine::Pass;
+        const auto checkStandalone = [&](Pass pass, bool expected) {
+            processing::OcrOptions settings;
+            settings.pageNumber = 2;
+            settings.history = std::make_shared<processing::RecognitionRecorder>(QString(64, 'b'), QJsonObject{});
+            auto result = standalone.recognizeBoxes(scan, settings, {}, {QRect(10,10,23,20)},
+                                                     nullptr, 10000, {}, pass);
+            QVERIFY2(result, qPrintable(result ? QString() : result.error().message));
+            QCOMPARE(result->words.size(), 1);
+            QCOMPARE(result->words.first().text, expected ? QStringLiteral("S^{3}") : QStringLiteral("S^{2}"));
+        };
+        checkStandalone(Pass::Full, true);
+        checkStandalone(Pass::DisplayScan, true);
         qputenv("YAGF_FASTIMR_BOOK_DIR", "");
         check(fingerprint, false);
+        check(QString(64, 'b'), false);
+        checkStandalone(Pass::DisplayScan, false);
+    }
+
+    void sourceDetailFollowsPageRotationAndDeskew()
+    {
+        const auto book = referenceBook();
+        const auto &original = scans.first();
+        for (const int turns : {0, 1}) {
+            core::PreprocessSettings settings;
+            settings.deskewDegrees = turns ? -.65 : 1.9;
+            settings.quarterTurns = turns;
+            const auto page = processing::ImageProcessor::apply(original, settings);
+            QVERIFY(page);
+            const auto geometry = processing::ImageProcessor::coordinatePipeline(
+                original.size(), settings, turns ? 0 : book.rendering.dpi);
+            QVERIFY(geometry);
+            processing::OcrOptions options;
+            options.historyCoordinates = *geometry;
+            processing::prepareInlineDetail(options, *page, book.sourcePath, 1, settings);
+            QVERIFY(options.inlineDetail);
+            QCOMPARE(options.inlineOriginal.size(), page->size());
+            const auto detail = options.inlineDetail({});
+            QCOMPARE(detail.size(), page->size()*2);
+            QCOMPARE(options.inlineDetail({}).cacheKey(), detail.cacheKey());
+            auto small = detail.scaled(page->size(), Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
+            QVERIFY(unmatchedInk(small, *page) < .02);
+            QVERIFY(unmatchedInk(*page, small) < .02);
+        }
+    }
+
+    void sourceDetailRequiresMatchingGeometryAndUnmodifiedInk()
+    {
+        const auto book = referenceBook();
+        const auto &original = scans.first();
+        core::PreprocessSettings settings;
+        settings.deskewDegrees = 1.3;
+        const auto page = processing::ImageProcessor::apply(original, settings);
+        const auto geometry = processing::ImageProcessor::coordinatePipeline(original.size(), settings);
+        QVERIFY(page && geometry);
+        processing::OcrOptions options;
+        processing::prepareInlineDetail(options, *page, book.sourcePath, 1, settings);
+        QVERIFY(!options.inlineDetail);
+        options.historyCoordinates = *geometry;
+        settings.denoise = true;
+        processing::prepareInlineDetail(options, *page, book.sourcePath, 1, settings);
+        QVERIFY(!options.inlineDetail);
+        settings.denoise = false;
+        settings.deskewDegrees *= -1.;
+        processing::prepareInlineDetail(options, *page, book.sourcePath, 1, settings);
+        QVERIFY(!options.inlineDetail);
     }
 
     void inlineDetailIsClippedAndKeepsMaskedInkOut()
@@ -272,8 +350,18 @@ printf '[{"box":[10,10,23,20],"text":"S^{3}","confidence":0.95,"mode":"%s"}]\n' 
         QVERIFY(runner.open(QIODevice::WriteOnly));
         runner.write("#!/bin/sh\n"
                      "while [ \"$#\" -gt 1 ]; do\n"
+                     "  if [ \"$1\" = \"--masks\" ]; then\n"
+                     "    grep -Fq '\"0\":[[10,0,18,16]]' \"$2\" || exit 3\n"
+                     "    grep -Fq '\"1\":[[0,0,2,16]]' \"$2\" || exit 4\n"
+                     "  fi\n"
                      "  if [ \"$1\" = \"--detail\" ]; then\n"
                      "    cp \"$2/detail-0.png\" \"$0.png\" || exit 2\n"
+                     "    if [ -f \"$2/detail-1.png\" ]; then\n"
+                     "      cp \"$2/detail-1.png\" \"$0-1.png\" || exit 2\n"
+                     "      echo '[{\"box\":[4,3,18,16],\"text\":\"x^{2}\",\"confidence\":0.96,\"mode\":\"expression\"},"
+                     "{\"box\":[12,3,18,16],\"text\":\"y^{2}\",\"confidence\":0.95,\"mode\":\"expression\"}]'\n"
+                     "      exit 0\n"
+                     "    fi\n"
                      "    echo '[{\"box\":[4,3,18,16],\"text\":\"x^{2}\",\"confidence\":0.96,\"mode\":\"expression\"}]'\n"
                      "    exit 0\n"
                      "  fi\n"
@@ -302,6 +390,17 @@ printf '[{"box":[10,10,23,20],"text":"S^{3}","confidence":0.95,"mode":"%s"}]\n' 
         QCOMPARE(crop.pixelColor(2,6),QColor(Qt::white));
         QCOMPARE(crop.pixelColor(3,7),QColor(Qt::white));
         QCOMPARE(crop.pixelColor(4,7).red(),75);
+        const QRect right(12,3,18,16);
+        const QHash<QRect,QRegion> masks{{bounds,QRect(4,3,10,16)},{right,QRect(14,3,16,16)}};
+        result=engine.recognizeBoxes(scan,settings,{},{bounds,right},nullptr,30000,masks);
+        QVERIFY2(result,qPrintable(result ? QString() : result.error().message));
+        QCOMPARE(result->words.size(),2);
+        QCOMPARE(engine.lastStructuredOutput()["crop_exclusions"].toObject().size(),2);
+        const QImage a(runner.fileName()+".png"), b(runner.fileName()+"-1.png");
+        QCOMPARE(a.pixelColor(19,5).red(),75);
+        QCOMPARE(a.pixelColor(20,5),QColor(Qt::white));
+        QCOMPARE(b.pixelColor(3,5),QColor(Qt::white));
+        QCOMPARE(b.pixelColor(4,5).red(),75);
     }
 
     void fastImrReadsInlineScripts()

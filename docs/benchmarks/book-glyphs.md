@@ -108,10 +108,15 @@ suggestions on 960 eligible crops. Whole-book accuracy remains unmeasured.
 
 ## Reviewed formula profiles
 
-Use a FastIMR checkout or wheel that provides `BookReader` in the same
-Python environment as the inline helper. The feature is opt-in. The
-following commands use the YAGF repository root and a local project with
-saved FastIMR inline recognition history.
+Use FastIMR 0.7.0 in the same Python environment as the inline helper.
+The feature is opt-in. The following commands use the YAGF repository
+root and a local project with saved FastIMR inline recognition history.
+For a user-local install you can also run the installed profile tool.
+
+```sh
+data="${XDG_DATA_HOME:-$HOME/.local/share}/yagf2"
+"$data/math-ocr/venv/bin/python" "$data/tools/fastimr_book.py" --help
+```
 
 ```sh
 python tools/fastimr_book.py extract my-book.yagf.json build/my-book
@@ -140,22 +145,117 @@ Keep it private along with the project.
 
 At recognition time the helper selects a profile using the source file's
 SHA-256 fingerprint. It excludes all examples from the current page before
-fitting the classifier. With the updated FastIMR model, the profile
+fitting the classifier. For a merged project, new profiles track the
+page in the original document. For older profiles with ambiguous numbering
+YAGF excludes both the original and the project page numbers.
+With the updated FastIMR model, the profile
 supports individual letters, Greek and styled print, primes, subscripts,
 superscripts, nested indices, lists and comparisons. Include whole
 expressions to demonstrate the script positions. The profile needs at
 least two distinct glyph labels and accepts up to 512 labeled glyphs
-before resizing. Each reading needs support from multiple ink thresholds
+before resizing. Each inline book reading needs support from multiple ink thresholds
 and at least two content glyphs matched to this book. Other spans go
-through the ordinary readers. Spelling checks and standalone formulas
-keep their original paths.
+through the ordinary readers. The display reader can check glyphs
+within larger equations against the same book. Spelling checks skip
+the profile.
 
 To use profiles from the desktop launcher, copy their JSON files to
 `${XDG_DATA_HOME:-$HOME/.local/share}/yagf2/fastimr-books/`. YAGF
-checks for a file named after the source fingerprint. Only that book's
-inline reader receives the directory. An explicit `YAGF_FASTIMR_BOOK_DIR`
+checks the source fingerprint against individual profiles and image
+collections. An explicit `YAGF_FASTIMR_BOOK_DIR`
 overrides the installed directory. Run `YAGF_FASTIMR_BOOK_DIR="" yagf2`
 to disable all profiles for one session.
+
+### What the profile records
+
+The builder reports normal, subscript and superscript counts. The
+fractions describe the reviewed examples. An estimated size of 60%
+means that the script glyphs are about 60% as tall as comparable
+normal print. The estimate can be absent when there are too few
+consistent measurements. Include ordinary text-height letters and
+figures beside scripted examples to establish the scale.
+
+With the updated FastIMR, two small layers train separately for each
+book. One learns to restore weak ink using clearer examples of the same
+symbol. The other learns to correct recurring classification errors.
+The shared model stays fixed. The layers need at least 24 distinct
+original glyphs and at least two classes with repeated examples.
+The input layer also needs usable pairs of weak and clear glyphs.
+Small profiles can still provide direct visual matches.
+
+The JSON summaries `proportions` and `adaptation` describe the complete
+review set. During recognition the helper recalculates both the size
+estimates and the weights in memory using only eligible pages. A layer
+may therefore be inactive on a page that contributed many examples.
+Only reviewed crops supply training labels.
+
+For comparisons, start YAGF with one of these settings. The layer switch
+applies to the session. Each matching volume gets its own fitted weights.
+
+| `YAGF_FASTIMR_BOOK_LAYERS` | Active checks with a matching profile |
+|---|---|
+| `both` (default) | Visual matches, proportions and both eligible layers |
+| `input` | Visual matches, proportions and ink restoration |
+| `output` | Visual matches, proportions and class corrections |
+| `off` | Visual matches and proportions |
+
+### Check a profile before recognition
+
+Use the same Python environment as YAGF. Pass the original source file
+and the folder containing the profile JSON files. For a document, choose
+the one-based page number used when building the profile. For a volume of
+indexed images, select an individual image. Its contents identify the
+page even when it opens as page one of a different project.
+
+```sh
+python tools/fastimr_book.py inspect book.djvu build/native-book/profiles --page 30
+python tools/fastimr_book.py inspect "/path/to/volume/0030.jp2" build/image-book/profiles
+```
+
+The check fits a reader in memory using the same exclusions and
+`YAGF_FASTIMR_BOOK_LAYERS` setting as recognition. It prints the
+eligible measurements, distinct glyph count and active layers. A usable
+profile can report no trained layers and still provide visual matches.
+The command leaves the profile unchanged. It exits with status 1 when
+the page has no usable profile.
+
+### Use a folder of JP2 pages
+
+Create one image inventory per volume. Use a Python environment with
+JPEG 2000 support in Pillow. Indexing hashes the source files and leaves
+them untouched.
+
+```sh
+python tools/fastimr_book.py index-images "/path/to/volume" build/image-book
+```
+
+In `build/image-book/review.json`, keep the generated `images` inventory.
+Replace the empty `examples` list with checked regions. Use the exact
+file names in the inventory and native pixel coordinates in the order
+left, top, width, height. For example, two entries might look like this.
+
+```json
+[
+  {"image": "page_0010.jp2", "box": [320, 420, 73, 42], "latex": "A_{1}"},
+  {"image": "page_0015.jp2", "box": [540, 800, 82, 45], "latex": "B^{2}"}
+]
+```
+
+Add references from several pages so that examples remain available
+when the reader leaves one page out. Build and use the volume profile.
+
+```sh
+python tools/fastimr_book.py build-images "/path/to/volume" build/image-book
+export YAGF_FASTIMR_BOOK_DIR="$PWD/build/image-book/profiles"
+export YAGF_FASTIMR_PYTHON="$(command -v python)"
+yagf2
+```
+
+The builder verifies the indexed files before writing the profile.
+YAGF can match a page opened by itself or appended to a project in any
+order. Copies with identical file contents share an identity and are
+excluded together. A single-source profile takes priority. If two image
+collections claim the same page, YAGF skips the ambiguous match.
 
 ### Use other pages of a DjVu book
 
@@ -202,6 +302,57 @@ and checks the region boundaries and glyph alignment. A failed build
 leaves an existing profile intact. Profiles for different books can
 share one directory because the file name is the source fingerprint.
 The JSON contains readable labels and the original cropped pixels.
+
+### Three books with separate input and output layers
+
+One DjVu and two JP2 volumes supplied 11,382 checked glyphs on 331
+pages for refining the shared classifier. The three profiles used 513
+reviewed crops on 88 different pages. The shared weights stayed fixed
+while fitting each book. No evaluation page supplied training glyphs
+or profile examples.
+
+The public FastIMR inline reader was given 867 marked crops from 40
+source pages and 22 saved project crops. The half-size comparison
+resized the source pages before cropping and excluded the saved crops.
+The score counts exact matches after normalizing spacing, equivalent
+commands and script braces. Punctuation counts. The sample includes
+short fragments as well as complete expressions.
+
+| Reader | Original and saved, out of 889 | Half size, out of 867 |
+| --- | ---: | ---: |
+| Previous shared FastIMR (`50a3b15`) | 459 | 418 |
+| Updated shared FastIMR | 676 | 627 |
+| With visual examples alone | 706 | 662 |
+| With examples and measured proportions | 708 | 663 |
+| Same profile plus input layer | 707 | 665 |
+| Same profile plus output layer | 707 | 664 |
+| Same profile plus both layers | 708 | 665 |
+
+At original size, the two layers together fixed one reading and lost
+another compared with the same profile with layers disabled. At half
+size they recovered two more readings. The shared reader and the
+reviewed examples accounted for most of the gains. For crops with
+scripts, exact matches rose from 236 to 357 out of 419 across the
+complete update.
+
+Automatic page recognition has the additional task of finding the
+expression. With the same text OCR input, YAGF matched 226 of 614
+complete inline regions, up from 145, and 49 of 107 displayed
+equations, up from 11. The baseline was YAGF `09027ef` with the
+previous shared reader. A match required correct LaTeX, at least
+86% coverage of the reference ink and at least 86% of the selected
+ink inside the reference. The first run includes timeouts. We repeated
+the ten pages where either build hit a time limit, running one
+benchmark at a time. The previous inline total rose to 150. The
+updated build still matched 226, and both display scores stayed the
+same. Both builds absorbed one of 861 sampled ordinary words into a
+formula.
+
+When given the same 614 inline regions as manual selections, YAGF
+matched 521, up from 327. If a formula remains in ordinary text,
+selecting the full expression is worth trying before collecting more
+training examples. These results cover selected expressions in three
+books and do not estimate accuracy across whole books.
 
 ### Four books with separate training and test pages
 

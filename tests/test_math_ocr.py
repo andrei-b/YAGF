@@ -21,6 +21,127 @@ spec.loader.exec_module(fastimr_ocr)
 
 
 class FastImrFallbackTests(unittest.TestCase):
+    def test_single_equation_rows_are_a_fallback_in_mixed_selections(self):
+        image = Image.new("L", (200, 36), 255)
+        ImageDraw.Draw(image).rectangle((10, 5, 135, 32), fill=0)
+        calls = []
+
+        def modern(crops, *, equation_rows=False):
+            calls.append(equation_rows)
+            return [None for _ in crops]
+
+        reader = SimpleNamespace(recognize_many=modern)
+        answer, = fastimr_ocr.recognize({"multiline": reader, "display": reader, "line": reader},
+                                        image, [(0, 0, *image.size)], time.monotonic()+10)
+        self.assertNotIn("text", answer)
+        self.assertEqual(calls, [False, False, False, True])
+
+    def test_only_compatible_display_readers_receive_the_book(self):
+        image = Image.new("L", (84, 48), 255)
+        ImageDraw.Draw(image).rectangle((16, 20, 45, 28), fill=0)
+        observed = []
+
+        def modern(crops, *, book=None):
+            observed.append(book)
+            return [None for _ in crops]
+
+        def legacy(crops):
+            observed.append("legacy")
+            return [None for _ in crops]
+
+        book = Mock()
+        for read in (modern, legacy):
+            readers = {"multiline": SimpleNamespace(recognize_many=modern),
+                       "display": SimpleNamespace(recognize_many=read)}
+            result, = fastimr_ocr.recognize(readers, image, [(0, 0, *image.size)],
+                                            time.monotonic()+10, book=book)
+            self.assertNotIn("text", result)
+        self.assertEqual(observed, [None, book, None, "legacy"])
+        book.recognize.assert_not_called()
+
+    def test_tentative_displays_only_use_the_layout_reader(self):
+        factory = Mock(return_value=SimpleNamespace(recognize_many=lambda crops: [None for _ in crops]))
+        readers = fastimr_ocr.readers_for(factory, False, display_only=True)
+        factory.assert_called_once_with(mode="display")
+        image = Image.new("L", (80, 60), 255)
+        ImageDraw.Draw(image).rectangle((16, 20, 45, 28), fill=0)
+        result = fastimr_ocr.recognize(readers, image, [(0, 0, 80, 60)], time.monotonic()+10)
+        self.assertNotIn("text", result[0])
+
+    def test_tentative_displays_use_aligned_ink_and_keep_page_coordinates(self):
+        image = Image.new("L", (180, 60), 255)
+        ink = ImageDraw.Draw(image)
+        for x in (4, 90):
+            ink.rectangle((x+10, 15, x+60, 38), fill=0)
+        boxes = [(4, 4, 84, 54), (90, 4, 170, 54)]
+        seen = []
+
+        def display(crops, *, equation_rows=False):
+            self.assertTrue(equation_rows)
+            seen.extend(im.size for im in crops)
+            return [SimpleNamespace(latex="x=1", confidence=.96), None]
+
+        book = Mock()
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder)
+            high = Image.new("L", (160, 100), 255)
+            ImageDraw.Draw(high).rectangle((20, 20, 124, 69), fill=0)
+            high.save(path / "detail-0.png")
+            high.crop((0, 0, 159, 100)).save(path / "detail-1.png")
+            result = fastimr_ocr.recognize({"display": SimpleNamespace(recognize_many=display)},
+                                            image, boxes, time.monotonic()+10, detail=path, book=book)
+        self.assertEqual(seen, [(105, 50), (51, 24)])
+        self.assertEqual(result[0]["box"], [4, 4, 80, 50])
+        self.assertEqual(result[0]["source_scale"], 2)
+        self.assertNotIn("source_scale", result[1])
+        self.assertNotIn("text", result[1])
+        book.recognize.assert_not_called()
+
+    def test_overlapping_masks_survive_batch_boundaries_and_display_retry(self):
+        image = Image.new("L", (52, 30), 255)
+        ink = ImageDraw.Draw(image)
+        ink.rectangle((10, 5, 15, 23), fill=0)
+        ink.rectangle((25, 5, 33, 23), fill=0)
+        boxes = [(4, 0, 40, 30)]*33
+        masks = {0: [[20, 0, 36, 30]], 32: [[0, 0, 15, 30]]}
+        seen, retried = [], []
+        reading = SimpleNamespace(latex="x_{2}", confidence=.96, math_score=.98, alternatives=())
+
+        def inline(crops):
+            output = []
+            for crop in crops:
+                output.append(None if len(seen) in masks else reading)
+                seen.append(crop.width)
+            return output
+
+        def display(model, crop):
+            retried.append([crop.getpixel((x, 12)) for x in (9, 25)])
+            return "a+b"
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "page.png"
+            image.save(path)
+            with patch.dict(sys.modules, {"math_ocr": math_ocr}), \
+                    patch.object(math_ocr, "create_model"), \
+                    patch.object(math_ocr, "read_split_sequence", side_effect=display):
+                result = fastimr_ocr.recognize({"inline": SimpleNamespace(recognize_many=inline)},
+                                               image, boxes, time.monotonic()+10, path, masks=masks)
+        self.assertEqual(seen, [6] + [24]*31 + [9])
+        self.assertEqual(retried, [[0, 255], [255, 0]])
+        self.assertEqual([r["text"] for r in result], ["a+b"] + ["x_{2}"]*31 + ["a+b"])
+        self.assertEqual(image.getpixel((10, 12)), 0)
+
+    def test_masked_edge_cannot_pull_ink_back_from_a_neighbour(self):
+        image = Image.new("L", (48, 48), 255)
+        ink = ImageDraw.Draw(image)
+        for x in (9, 25):
+            ink.rectangle((x, 9, x+2, 39), fill=0)
+        box = (4, 12, 44, 36)
+        crop = fastimr_ocr._crop(image, box, [[20, 0, 40, 24]])
+        extended = fastimr_ocr._print_crop(image, box, crop)
+        self.assertEqual(extended.height, 31)
+        self.assertEqual(np.asarray(extended)[:, 20:].min(), 255)
+
     def test_clipped_scripts_use_only_strokes_connected_to_the_box(self):
         image = Image.new("L", (48, 48), 215)
         draw = ImageDraw.Draw(image)
@@ -108,6 +229,66 @@ class FastImrFallbackTests(unittest.TestCase):
                 self.assertEqual(answer["box"], list(box))
                 self.assertEqual(generic.recognize_many.called, not accepted)
 
+    def test_detail_confirms_book_scripts_without_losing_operators(self):
+        high = Image.new("L", (140, 36), 0)
+        verifier = Mock()
+        for low, fine, confirmed, use_source in [
+                (None, (r"C_{\nu}", .98), (r"C_{\nu}", .98), True),
+                (None, (r"C_{\nu}", .98), (r"C_{\mu}", .99), False),
+                (None, (r"\rho>0,", .91), ("p>0,", .89), True),
+                (None, (r"\rho>0,", .91), ("k>0,", .99), False),
+                (None, (r"\rho>0,", .91), ("p<0,", .99), False),
+                (None, (r"\rho>0,", .91), ("p>1,", .99), False),
+                (None, (r"\rho>0,", .91), None, False),
+                (("E_{i}E_{j}", .99), ("E_{i}=E_{j}", .98), ("E_{i}=E_{j}", .99), True),
+                (("E_{i}E_{j}", .99), ("E_{i}=E_{j}", .98), None, False),
+                (("P_{k},P_{n}.", .98), (r"P_{k},P_{n},\ldots", .99),
+                 (r"P_{k},P_{n},\ldots", .99), True),
+                (("P_{k}+P_{n}", .91), ("P_{k}P_{n}", .99), ("P_{k}P_{n}", .99), False),
+                (("P_{n}", .97), ("P_{n}", .94), None, False),
+                (("P_{n}", .95), ("P_{n}", .98), None, True)]:
+            verifier.printed.return_value = confirmed
+            answer, source = fastimr_ocr._book_choice(low, fine, high, verifier)
+            self.assertEqual(source, use_source)
+            self.assertEqual(answer, fine if use_source else low)
+
+    def test_two_independent_crops_can_confirm_a_weak_book_script(self):
+        image = Image.new("L", (80, 16), 255)
+        for x in (0, 25, 50):
+            ImageDraw.Draw(image).rectangle((x+1, 2, x+18, 13), fill=0)
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder)
+            image.crop((0, 0, 20, 16)).resize((40, 32)).save(path / "detail-0.png")
+            for other, offset, ok in [(r"D_{\rho}.", 50, True), (r"D_{\phi}.", 50, False),
+                                      (r"D^{\rho}.", 50, False), (r"D_{\rho}.", 25, False)]:
+                book, generic = Mock(), Mock()
+                book.recognize.side_effect = [None, (r"D_{\rho};", .91), (r"D_{\rho}", .99), (other, .99)]
+                generic.recognize_many.return_value = [None]
+                result = fastimr_ocr.recognize({"inline": generic}, image,
+                    [(0, 0, 20, 16), (25, 0, 45, 16), (offset, 0, offset+20, 16)],
+                    time.monotonic()+10, detail=path, book=book)
+                self.assertEqual(result[0].get("text"), r"D_{\rho};" if ok else None)
+
+    def test_detail_rechecks_a_weak_script_without_moving_or_changing_the_base(self):
+        crop = Image.new("L", (22, 23), 0)
+        high = Image.new("L", (44, 46), 0)
+        for guess, valid in [(r"Q^{\nu},", True), ("Q_{n},", False), ("O^{n},", False),
+                             (r"Q^{\nu}", False), ("Q^{n}+t", False)]:
+            entry = {"mode": "expression", "confidence": .81, "text": r"Q^{\ast},"}
+            verifier = Mock()
+            verifier.printed.side_effect = lambda image, hint: (guess, .99) if image is high else None
+            fastimr_ocr._verify_print(verifier, {}, entry, crop, crop, high)
+            self.assertEqual(entry["text"], guess if valid else r"Q^{\ast},")
+            self.assertEqual(entry["confidence"], .99 if valid else .81)
+        entry = {"mode": "inline", "confidence": .76, "text": r"\lambda _{1}"}
+        verifier.printed.side_effect = lambda image, hint: (r"\lambda_{1}", .99) if image is high and not hint else None
+        fastimr_ocr._verify_print(verifier, {}, entry, crop, crop, high)
+        self.assertEqual(entry["text"], r"\lambda_{1}")
+        self.assertEqual(entry["confidence"], .99)
+        entry = {"mode": "inline", "confidence": .72, "text": r"\lambda_{2}"}
+        fastimr_ocr._verify_print(verifier, {}, entry, crop, crop, high)
+        self.assertEqual(entry["text"], r"\lambda_{2}")
+
     def test_printed_source_retry_needs_structural_evidence(self):
         crop = Image.new("L", (80, 18), 255)
         high = Image.new("L", (160, 36), 255)
@@ -116,6 +297,34 @@ class FastImrFallbackTests(unittest.TestCase):
             reader = Mock(side_effect=[None, match])
             found = fastimr_ocr._read_print(reader, crop, crop, "", detail=high)
             self.assertEqual(found, match if accepted else None)
+
+    def test_uncertain_script_yields_only_to_strong_source_fraction(self):
+        image = Image.new("L", (100, 40), 0)
+        weak = SimpleNamespace(latex="x_{i}", confidence=.52, math_score=.94, alternatives=())
+        readers = {"inline": SimpleNamespace(recognize_many=lambda crops: [weak])}
+
+        class Verifier:
+            def printed(self, crop, original):
+                return answer if crop.width == 200 and not original else None
+
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder)
+            image.resize((200, 80)).save(path / "detail-0.png")
+            for answer, accept in [((r"\frac{x}{y}", .97), True), ((r"\frac{x}{y}", .93), False),
+                                   (("T_{i}", .99), False)]:
+                spatial = Mock()
+                spatial.check.return_value = None
+                def retry(path, boxes, entries, pending, *args):
+                    for i in pending:
+                        entries[i].update(text="x_{i}", mode="rapid-latex-ocr")
+
+                with patch.object(fastimr_ocr, "fallback", side_effect=retry) as fallback:
+                    result, = fastimr_ocr.recognize(readers, image, [(0, 0, *image.size)],
+                                                     time.monotonic()+10, path/"page.png",
+                                                     detail=path, spatial=spatial, verifier=Verifier())
+                self.assertEqual(result.get("text"), answer[0] if accept else "x_{i}")
+                self.assertEqual(spatial.check.called, not accept)
+                self.assertEqual(fallback.called, not accept)
 
     def test_source_retry_keeps_coordinates_and_checks_geometry(self):
         image = Image.new("L", (60, 16), 0)
@@ -200,6 +409,59 @@ class FastImrFallbackTests(unittest.TestCase):
         self.assertEqual(answers[0]["verification"], "print")
         self.assertEqual(answers[1]["mode"], "rapid-latex-ocr")
         self.assertFalse(fastimr_ocr._strong_layout("a_{1}", .999))
+        self.assertTrue(fastimr_ocr._strong_layout("x=y", .99))
+        self.assertFalse(fastimr_ocr._strong_layout("x=y", .92))
+        self.assertFalse(fastimr_ocr._strong_layout("x=", .99))
+
+    def test_whole_print_reading_requires_math_and_competes_with_trusted_script(self):
+        class Verifier:
+            def printed(self, crop, text, *, gated=False, original_confidence=1.):
+                self.request = text, gated, original_confidence
+                return self.result
+
+        verifier = Verifier()
+        verifier.result = ("A_{1}", .96)
+        params = {"gated", "original_confidence"}
+        crop = Image.new("L", (21, 21), 0)
+        reading = SimpleNamespace(latex="A_{l}", math_score=.89, confidence=.76)
+
+        def verify():
+            return fastimr_ocr._gated_print(verifier, reading, crop, crop, crop, params)
+
+        self.assertIsNone(verify())
+        self.assertFalse(hasattr(verifier, "request"))
+        reading.math_score = .97
+        self.assertEqual(verify(), verifier.result)
+        self.assertEqual(verifier.request, ("A_{l}", True, .76))
+        reading.confidence = .28
+        verifier.result = ("A_{1}", .85)
+        self.assertIsNone(verify())
+        self.assertEqual(verifier.request, ("", True, 1.))
+        verifier.result = (r"y=\arccos x", .88)
+        self.assertEqual(verify(), verifier.result)
+        self.assertTrue(fastimr_ocr._strong_layout(r"\|x\|^{2}", .98))
+        self.assertFalse(fastimr_ocr._strong_layout(r"\|x", .98))
+
+    def test_later_inline_batches_finish_before_one_page_retry(self):
+        image = Image.new("L", (680, 20), 0)
+        boxes = [(x, 0, x+20, 20) for x in range(0, 680, 20)]
+        reading = SimpleNamespace(latex="x_{2}", confidence=.96, math_score=.98, alternatives=())
+        reader = Mock()
+        reader.recognize_many.side_effect = [[None] + [reading]*31, [reading, None]]
+
+        def retry(path, selected, **options):
+            self.assertEqual(reader.recognize_many.call_count, 2)
+            self.assertEqual(selected, [boxes[0], boxes[-1]])
+            return [{"text": "a+b"}, {"error": "Formula time budget exhausted"}]
+
+        with patch.dict(sys.modules, {"math_ocr": math_ocr}), patch.object(
+                math_ocr, "recognize", side_effect=retry) as rapid:
+            answers = fastimr_ocr.recognize({"inline": reader}, image, boxes,
+                                             time.monotonic()+10, "page.png")
+        rapid.assert_called_once()
+        self.assertEqual(answers[0]["text"], "a+b")
+        self.assertEqual([a["text"] for a in answers[1:-1]], ["x_{2}"]*32)
+        self.assertEqual(answers[-1]["error"], "Formula time budget exhausted")
 
     def test_expression_before_script_and_no_double_vote_in_spelling(self):
         create = lambda mode: mode
@@ -566,6 +828,18 @@ class MathInputTests(unittest.TestCase):
         self.assertEqual([r.get('error') for r in result[1:]], ['Formula time budget exhausted']*2)
         self.assertEqual(progress, [(1,3),(2,3),(3,3)])
         constructor.return_value.assert_called_once()
+
+    @unittest.skipUnless(hasattr(signal, 'setitimer'), 'Requires Unix crop deadlines')
+    def test_wrapped_alarm_preserves_short_timeout_message(self):
+        with self.assertRaisesRegex(TimeoutError, "^Formula crop exceeded its time limit$"):
+            with math_ocr.crop_deadline(10):
+                try:
+                    signal.raise_signal(signal.SIGALRM)
+                except TimeoutError as error:
+                    raise ValueError("decoder traceback") from error
+        with self.assertRaisesRegex(ValueError, "decoder failure"):
+            with math_ocr.crop_deadline(10):
+                raise ValueError("decoder failure")
 
     @unittest.skipUnless(hasattr(signal, 'setitimer'), 'Requires Unix crop deadlines')
     def test_slow_crop_does_not_block_other_formulas(self):

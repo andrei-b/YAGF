@@ -38,6 +38,8 @@ private:
         QImage ink;
         QString family;
         bool bold, italic, reviewed;
+        int baseHeight, baselineOffset;
+        QChar role;
     };
     struct Class {
         QVector<Sample> normal, small;
@@ -45,6 +47,7 @@ private:
     QMap<QChar,Class> samples;
 
     void learn(int page, const QImage &gray, const core::OcrWord &word);
+    bool fitsBookScript(QRect base, QRect mark, QChar role, int page, const core::OcrWord &word) const;
     Match classify(const QImage &gray, QRect box, QChar role, int page,
                    const core::OcrWord &word) const;
 };

@@ -675,6 +675,51 @@ private slots:
         QVERIFY(!processing::revisitInlinePairs(original,gray,book,pending));
     }
 
+    void tuckedScriptRequiresOtherPagesWithMatchingProportions()
+    {
+        for (const bool raised : {false,true}) {
+            const auto render=[&](int left, int shift=0, int height=16) {
+                QImage gray(64,72,QImage::Format_Grayscale8);
+                gray.fill(Qt::white);
+                QPainter ink(&gray);
+                ink.fillRect(8,20,4,24,Qt::black);
+                ink.fillRect(8,raised ? 40 : 20,20,4,Qt::black);
+                ink.fillRect(left,(raised ? 27 : 49)+shift-height,8,height,Qt::black);
+                ink.end();
+                return gray;
+            };
+            const auto source=render(31), tucked=render(25);
+            auto ref=word(raised ? "L^{1}" : "T_{1}",8);
+            ref.bounds=source.rect();
+            ref.layoutBlock=true;
+            ref.reviewed=true;
+            ref.fontFamily="Serif";
+            auto target=word(raised ? "L1" : "T1",8);
+            target.bounds=tucked.rect();
+            target.fontFamily=ref.fontFamily;
+            processing::BookGlyphModel model;
+            for (int n : {1,2,3,4}) model.learnPage(n,source,{ref,ref});
+            QVERIFY(!model.match(tucked,target.bounds,4,target));
+            const auto vote=model.match(tucked,target.bounds,5,target);
+            QCOMPARE(vote.role,QChar(raised ? '^' : '_'));
+            QCOMPARE(vote.index,QChar('1'));
+            QCOMPARE(vote.box,QRect(25,raised ? 11 : 33,8,16));
+            QVERIFY(vote.strong);
+            QVERIFY(!model.match(render(25,5),target.bounds,5,target));
+            QVERIFY(!model.match(render(25,0,11),target.bounds,5,target));
+            QVERIFY(!model.match(render(20),target.bounds,5,target));
+            auto other=target;
+            other.fontFamily="Sans";
+            QVERIFY(!model.match(tucked,other.bounds,5,other));
+            other=target;
+            other.reviewed=true;
+            QVERIFY(!model.match(tucked,other.bounds,5,other));
+            model.learnPage(4,tucked,{ref});
+            QVERIFY(!model.match(tucked,target.bounds,5,target));
+            QVERIFY(model.match(source,target.bounds,5,target));
+        }
+    }
+
     void glyphReviewPreservesFunctionAndManualEdits()
     {
         QImage gray(160,60,QImage::Format_Grayscale8);

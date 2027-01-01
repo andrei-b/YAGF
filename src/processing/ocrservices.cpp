@@ -82,7 +82,7 @@ OcrService fastImrService() {
     service.language = "auto";
     service.tasks = {"formula"};
     service.ready = QFileInfo(MathOcrEngine::fastImrPythonPath()).isExecutable();
-    if (!service.ready) service.error = "Install FastIMR 0.6.0 or set YAGF_FASTIMR_PYTHON.";
+    if (!service.ready) service.error = "Install FastIMR 0.7.0 or set YAGF_FASTIMR_PYTHON.";
     return service;
 }
 QVector<OcrService> optionalOcrModels() {

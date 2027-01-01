@@ -8,7 +8,9 @@
 #include <QElapsedTimer>
 #include <QFile>
 #include <QFileInfo>
+#include <QJsonArray>
 #include <QJsonDocument>
+#include <QPainter>
 #include <QProcess>
 #include <QStandardPaths>
 #include <QTemporaryDir>
@@ -18,6 +20,19 @@
 namespace yagf::processing {
 
 namespace {
+bool hasImageProfile(const QDir &profiles, const QString &source)
+{
+    const auto files = profiles.entryList({QStringLiteral("images-*.json")}, QDir::Files, QDir::NoSort);
+    for (const auto &name : files) {
+        QFile file(profiles.filePath(name));
+        if (file.size() > 8 * 1024 * 1024 || !file.open(QIODevice::ReadOnly)) continue;
+        const auto data = QJsonDocument::fromJson(file.readAll()).object();
+        if (data.value("version").toInt() == 2 && data.value("images").toArray().contains(source))
+            return true;
+    }
+    return false;
+}
+
 // An explicit directory takes precedence, including an empty value to
 // disable installed profiles. Only the matching helper inherits a default.
 bool useBookProfile(QProcess &process, const QString &source)
@@ -30,7 +45,8 @@ bool useBookProfile(QProcess &process, const QString &source)
     const auto data = QStandardPaths::writableLocation(QStandardPaths::GenericDataLocation);
     if (data.isEmpty()) return false;
     const QDir profiles(QDir(data).filePath(QStringLiteral("yagf2/fastimr-books")));
-    if (!QFileInfo(profiles.filePath(source + ".json")).isFile()) return false;
+    if (!QFileInfo(profiles.filePath(source + ".json")).isFile() && !hasImageProfile(profiles, source))
+        return false;
     auto environment = QProcessEnvironment::systemEnvironment();
     environment.insert(QStringLiteral("YAGF_FASTIMR_BOOK_DIR"), profiles.absolutePath());
     process.setProcessEnvironment(environment);
@@ -197,7 +213,7 @@ QString MathOcrEngine::fastImrName()
     // Read wheel metadata without launching Python on the UI thread. A
     // custom interpreter can report its actual version during recognition.
     const auto python = fastImrPythonPath();
-    if (!QFileInfo(python).isExecutable()) return QStringLiteral("FastIMR 0.6.0");
+    if (!QFileInfo(python).isExecutable()) return QStringLiteral("FastIMR 0.7.0");
     const auto bin = QFileInfo(python).absoluteDir();
     const QDir lib(bin.filePath("../lib"));
     for (const auto &folder : lib.entryList({"python3.*"}, QDir::Dirs)) {
@@ -235,7 +251,7 @@ std::expected<RecognitionResult, OcrError> MathOcrEngine::recognizeResult(
 
 std::expected<core::OcrPage, OcrError> MathOcrEngine::recognizeBoxes(
     const QImage &image, const OcrOptions &options, std::stop_token stop, const QList<QRect> &boxes,
-    QStringList *warnings, int timeBudgetMs)
+    QStringList *warnings, int timeBudgetMs, const QHash<QRect,QRegion> &masks, Pass pass)
 {
     const bool record=options.history && !options.historyNativeCall;
     core::RecognitionRun run;if(record)run=options.history->begin(id(),modelIdentifier(),image,options);
@@ -246,10 +262,14 @@ std::expected<core::OcrPage, OcrError> MathOcrEngine::recognizeBoxes(
     const bool uniMERNet = !fastImr && useUniMERNet();
     const int cropTimeout = uniMERNet ? 40 : (timeBudgetMs <= 30000 ? 5 : 15);
     structuredOutput={{"requested_crops",requested},{"time_budget_ms",timeBudgetMs}};
+    if (pass==Pass::DisplayScan) {
+        if (!supportsDisplayScan()) return std::unexpected(OcrError{QStringLiteral("Display scanning requires the standalone FastIMR reader.")});
+        structuredOutput["display_scan"]=true;
+    }
     if (!fastImr) structuredOutput["crop_timeout_seconds"] = cropTimeout;
     const QString python = fastImr ? fastImrPythonPath() : pythonPath();
     if (fastImr && !QFileInfo(python).isExecutable())
-        return std::unexpected(OcrError{QStringLiteral("Install FastIMR 0.6.0 or set YAGF_FASTIMR_PYTHON to its Python executable.")});
+        return std::unexpected(OcrError{QStringLiteral("Install FastIMR 0.7.0 or set YAGF_FASTIMR_PYTHON to its Python executable.")});
     if (!QFileInfo(python).isExecutable())
         return std::unexpected(OcrError{QStringLiteral("Local math OCR is not installed. See Local math OCR in the YAGF README.")});
     QTemporaryDir temporary;
@@ -271,6 +291,11 @@ std::expected<core::OcrPage, OcrError> MathOcrEngine::recognizeBoxes(
 
     QProcess process;
     QStringList arguments{script, input};
+    // Exclusions are local to a single crop. The very same pixels can
+    // belong to a neighbour in an overlapping rectangle on this page.
+    const auto exclusions=[&](QRect box) {
+        return masks.contains(box) ? (QRegion(box)-masks.value(box)).translated(-box.topLeft()) : QRegion{};
+    };
     if (!boxes.isEmpty()) {
         QJsonArray crops;
         for (const auto &box : boxes)
@@ -280,19 +305,45 @@ std::expected<core::OcrPage, OcrError> MathOcrEngine::recognizeBoxes(
         if (!file.open(QIODevice::WriteOnly) || file.write(data) != data.size() || !file.flush())
             return std::unexpected(OcrError{QStringLiteral("Could not prepare equation crops.")});
         arguments.append(file.fileName());
+        if (!masks.isEmpty()) {
+            if (!supportsCropMasks()) return std::unexpected(OcrError{QStringLiteral("This reader requires separate masked images.")});
+            QJsonObject excluded;
+            for (qsizetype i=0;i<boxes.size();++i) {
+                QJsonArray parts;
+                for (const auto &part : exclusions(boxes[i]))
+                    parts.append(QJsonArray{part.x(),part.y(),part.right()+1,part.bottom()+1});
+                if (!parts.isEmpty()) excluded.insert(QString::number(i),parts);
+            }
+            if (!excluded.isEmpty()) {
+                QFile masksFile(temporary.filePath("masks.json"));
+                const auto json=QJsonDocument(excluded).toJson(QJsonDocument::Compact);
+                if (!masksFile.open(QIODevice::WriteOnly) || masksFile.write(json)!=json.size() || !masksFile.flush())
+                    return std::unexpected(OcrError{QStringLiteral("Could not prepare equation crop masks.")});
+                arguments << "--masks" << masksFile.fileName();
+                structuredOutput["crop_exclusions"]=excluded;
+            }
+        }
     }
     arguments << "--time-budget" << QString::number(std::max(1,timeBudgetMs)/1000.0);
     if (inlineOnly) arguments << "--inline";
-    if (fastImr && options.historyRole == "spelling-formula") arguments << "--spelling";
+    if (fastImr && options.historyRole != "spelling-formula" && options.history
+            && !options.history->sourceHash.isEmpty() && useBookProfile(process, options.history->sourceHash)) {
+        arguments << "--book-source" << options.history->sourceHash
+                  << "--book-page" << QString::number(options.pageNumber);
+        const int physical = options.history->sourcePage;
+        if (physical > 0 && physical != options.pageNumber)
+            arguments << "--book-source-page" << QString::number(physical);
+    }
+    if (fastImr && pass==Pass::Full && options.historyRole == "spelling-formula") arguments << "--spelling";
     else if (fastImr) {
-        if (auto result = prepareScript("math_ocr.py"); !result) return std::unexpected(result.error());
-        arguments << "--local-fallback";
-        if (inlineOnly && options.history && !options.history->sourceHash.isEmpty()
-                && useBookProfile(process, options.history->sourceHash)) {
-            arguments << "--book-source" << options.history->sourceHash
-                      << "--book-page" << QString::number(options.pageNumber);
+        const bool display=pass==Pass::DisplayScan;
+        if (display) arguments << "--display-only";
+        else {
+            if (auto result = prepareScript("math_ocr.py"); !result) return std::unexpected(result.error());
+            arguments << "--local-fallback";
         }
-        if (inlineOnly && options.inlineDetail && options.inlineOriginal.size()==image.size() && timeBudgetMs>=10000) {
+        if ((inlineOnly || display) && options.inlineDetail && options.inlineOriginal.size()==image.size() &&
+            timeBudgetMs>=10000) {
             QElapsedTimer preparing;
             preparing.start();
             QImage detail;
@@ -300,7 +351,11 @@ std::expected<core::OcrPage, OcrError> MathOcrEngine::recognizeBoxes(
             for (qsizetype i=0; i<boxes.size(); ++i) {
                 const auto box=boxes[i];
                 if (stop.stop_requested()) return std::unexpected(OcrError{{},true});
-                if (box.height()>32 || box.width()>8*box.height() || !image.rect().contains(box)) continue;
+                if (!image.rect().contains(box) || box.isEmpty()) continue;
+                // Include tall limits and both floors of an inline fraction.
+                // Bound the extra image even for a malformed page proposal.
+                if (display ? (box.height()>160 || box.width()>2048) :
+                    (box.height()>64 || box.width()>std::min(640,14*box.height()))) continue;
                 if (detail.isNull()) {
                     detail=options.inlineDetail(stop);
                     if (detail.size()!=image.size()*2) break;
@@ -318,6 +373,11 @@ std::expected<core::OcrPage, OcrError> MathOcrEngine::recognizeBoxes(
                                 crop.scanLine(2*y+dy)[2*x]=crop.scanLine(2*y+dy)[2*x+1]=255;
                         }
                 }
+                if (const auto erase=exclusions(box); !erase.isEmpty()) {
+                    QPainter painter(&crop);
+                    for (auto part : erase)
+                        painter.fillRect(QRect(part.topLeft()*2,part.size()*2),Qt::white);
+                }
                 saved |= crop.save(temporary.filePath(QStringLiteral("detail-%1.png").arg(i)));
             }
             if (saved) arguments << "--detail" << temporary.path();
@@ -329,12 +389,19 @@ std::expected<core::OcrPage, OcrError> MathOcrEngine::recognizeBoxes(
             QJsonObject hints;
             for (qsizetype i = 0; i < boxes.size(); ++i) {
                 if (stop.stop_requested()) return std::unexpected(OcrError{{}, true});
-                const auto box = boxes[i];
+                auto box = boxes[i];
                 if (box.width() > 3 * box.height()) continue;
-                const auto pair = bookPairCandidate(gray, box, {}, options.pageNumber, *options.inlineBook);
+                auto sample=gray;
+                if (const auto erase=exclusions(box); !erase.isEmpty()) {
+                    sample=gray.copy(box);
+                    box=sample.rect();
+                    QPainter painter(&sample);
+                    for (auto part : erase) painter.fillRect(part,Qt::white);
+                }
+                const auto pair = bookPairCandidate(sample, box, {}, options.pageNumber, *options.inlineBook);
                 if (!pair.isEmpty()) hints.insert(QString::number(i), pair);
                 else {
-                    const auto glyph=options.inlineBook->glyphs.match(gray,box,options.pageNumber,{});
+                    const auto glyph=options.inlineBook->glyphs.match(sample,box,options.pageNumber,{});
                     if (glyph && glyph.strong)
                         hints.insert(QString::number(i),QJsonObject{{"mark",QString(glyph.role)+glyph.index}});
                 }
@@ -419,6 +486,10 @@ std::expected<core::OcrPage, OcrError> MathOcrEngine::recognizeBoxes(
             (!boxes.isEmpty() && !boxes.contains(bounds)))
             return std::unexpected(OcrError{QStringLiteral("Invalid local math OCR reading.")});
         seen.append(bounds);
+        // A tentative display is only a positive detection when the
+        // layout reader recognized it. Abstaining keeps the native text.
+        if (pass==Pass::DisplayScan && (entry["mode"].toString()!="display" ||
+            entry["confidence"].toDouble()<.80)) continue;
         if (!entry.value("error").toString().isEmpty()) {
             if (entry["error"].toString()=="Formula time budget exhausted") {++deferred; continue;}
             failures.append(QStringLiteral("Equation at %1,%2: %3")

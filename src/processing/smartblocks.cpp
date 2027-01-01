@@ -49,6 +49,20 @@ class FormulaPrefetch {
     {
         if (std::ranges::none_of(boxes,[&](QRect b){return masks.contains(b);}))
             return recognizeFormulaBoxes(provider,image,options,stop,boxes,warnings,budget);
+        const auto preserveShapes=[&](core::OcrPage &page) {
+            for (auto &word : page.words) {
+                if (!masks.contains(word.bounds)) continue;
+                word.sourceBoxes.clear();
+                for (QRect part : masks.value(word.bounds).intersected(word.bounds)) word.sourceBoxes.append(part);
+            }
+        };
+        // Let the inline pass finish every crop before the optional display
+        // decoder spends the shared time budget on a difficult first group.
+        if (auto *local=dynamic_cast<MathOcrEngine *>(provider); local && local->supportsCropMasks()) {
+            auto batch=local->recognizeBoxes(image,options,stop,boxes,warnings,budget,masks);
+            if (batch) preserveShapes(*batch);
+            return batch;
+        }
         // A mask may erase ink owned by a neighboring crop. Start a new
         // batch only at that conflict, keeping the other crops in page order
         // and sharing the reader startup cost within each batch.
@@ -75,11 +89,7 @@ class FormulaPrefetch {
             auto batch=recognizeFormulaBoxes(provider,input,options,stop,boxes.mid(first,end-first),warnings,
                                              std::max(0,budget-int(timer.elapsed())));
             if (!batch) return std::unexpected(batch.error());
-            for (auto &word : batch->words) {
-                if (!masks.contains(word.bounds)) continue;
-                word.sourceBoxes.clear();
-                for (QRect part : masks.value(word.bounds).intersected(word.bounds)) word.sourceBoxes.append(part);
-            }
+            preserveShapes(*batch);
             if (first==0 && end==boxes.size()) return batch;
             result.words+=batch->words;
             appendRecognitionEvidence(result,*batch);
@@ -109,6 +119,26 @@ public:
             result.reading = read(provider, image, options, token, boxes, &result.warnings, budget,masks);
             return result;
         });
+    }
+    // Display scanning is local and speculative. The confirmed readings
+    // can be used again when the page finally dispatches its formula crops.
+    void rememberDisplays(core::OcrPage displays)
+    {
+        if (pending.valid()) cached=pending.get();
+        for (const auto &word : displays.words) prefetched.append(word.bounds);
+        if (!cached) {
+            cached=Result{std::move(displays),{}};
+            return;
+        }
+        if (!cached->reading) {
+            if (cached->reading.error().cancelled) return;
+            cached->warnings.append(cached->reading.error().message);
+            cached->reading=std::move(displays);
+            return;
+        }
+        auto &page=*cached->reading;
+        page.words+=displays.words;
+        appendRecognitionEvidence(page,displays);
     }
     // Only standalone crops are prefetched when the readers differ. Never
     // send a mixed-line crop to the standalone endpoint, even speculatively.
@@ -162,9 +192,13 @@ public:
         for (const auto &box : boxes) if (!prefetched.contains(box)) remaining.append(box);
         if (!remaining.isEmpty()) {
             auto later = read(provider, image, options, token, remaining, warnings, budget,masks);
-            if (!later) return std::unexpected(later.error());
-            result.words += later->words;
-            appendRecognitionEvidence(result, *later);
+            if (!later) {
+                if (!warnings || later.error().cancelled) return std::unexpected(later.error());
+                warnings->append(later.error().message);
+            } else {
+                result.words += later->words;
+                appendRecognitionEvidence(result, *later);
+            }
         }
         // Preserve crop order even when early and text-dependent crops interleave.
         const auto words = std::move(result.words);
@@ -818,6 +852,9 @@ static std::expected<core::OcrPage, OcrError> recognizeBlocks(const QImage &imag
     IOcrEngine &prose = textProvider ? *textProvider : tesseract;
     QSet<QRect> inlineCrops;
     QSet<QRect> scannedCrops;
+    QSet<QRect> scannedDisplays;
+    QVector<SharedScripts> sharedScripts;
+    QHash<QRect,QRect> fractionRules;
     QHash<QRect,QRegion> extensions;
     const auto analyze = [&](const QImage &pixels, QRect area, const QString &mode, QString language,
                              const QVector<core::ImageRegion> &excluded, const QRegion *owner=nullptr, const QRegion &shared={})
@@ -826,6 +863,7 @@ static std::expected<core::OcrPage, OcrError> recognizeBlocks(const QImage &imag
         if (area.isEmpty()) return QVector<Row>{};
         QVector<OcrWord> local;
         QVector<int> heights;
+        QRegion coveredText;
         if (mode != "math") {
             language = language.isEmpty() ? page.language : language;
             if (localText) {
@@ -896,8 +934,14 @@ static std::expected<core::OcrPage, OcrError> recognizeBlocks(const QImage &imag
             }
             for (const auto &word : baselines.at(language).words) {
                 if (!area.contains(word.bounds.center()) || (owner && !owner->contains(word.bounds.center()))) continue;
-                if (std::ranges::any_of(excluded, [&](const auto &r) { return r.shape().contains(word.bounds.center()); }))
+                const auto region=std::ranges::find_if(excluded,[&](const auto &r) {
+                    return r.shape().contains(word.bounds.center());
+                });
+                if (region!=excluded.cend()) {
+                    if (isScannedFormula(*region) && !region->bounds.contains(word.bounds))
+                        coveredText |= word.bounds;
                     continue;
+                }
                 local.append(word);
                 heights.append(word.bounds.height());
             }
@@ -984,6 +1028,10 @@ static std::expected<core::OcrPage, OcrError> recognizeBlocks(const QImage &imag
         std::ranges::stable_sort(found, {}, [](const Row &row) { return std::pair(row.box.top(), row.box.left()); });
         if (!splitOnly) for (auto &row : found) {
             if (!row.words.isEmpty()) continue;
+            // The edge of a word cut by an inline window can become a
+            // separate line. It already belongs to the native fallback
+            // and its prefix or suffix survives a successful replacement.
+            if (!coveredText.isEmpty() && (QRegion(row.box)-coveredText).isEmpty()) continue;
             // Page segmentation can skip a short line altogether. Retry only
             // that text line with an explicit baseline and a white margin.
             const int pad = std::max(8, height/2);
@@ -1073,11 +1121,72 @@ static std::expected<core::OcrPage, OcrError> recognizeBlocks(const QImage &imag
         initialReading = &*baseline;
         baselines.emplace(page.language, *baseline);
     }
+    // Get whole stacked equations before the inline scan can claim only
+    // the numerator, denominator or the words along the fraction bar.
+    // Do not probe a remote service or an inline-only configuration.
+    const auto *localMath=dynamic_cast<const MathOcrEngine *>(formulaProvider);
+    const auto *localInline=dynamic_cast<const MathOcrEngine *>(inlineProvider ? inlineProvider : formulaProvider);
+    PageEquations equations;
+    if (initialReading && !splitOnly && !detectedFormulas && regions.size()<1000) {
+        const bool displays=includeUnmarked && localText && (scanExclusions || readBaseline) &&
+                            localMath && localMath->supportsDisplayScan();
+        const bool fractions=scanExclusions && localInline && localInline->supportsCropMasks();
+        equations=pageEquations(gray,initialReading->words,settings,displays,fractions,stop);
+        if (stop.stop_requested()) return std::unexpected(OcrError{{},true});
+    }
+    if (!equations.displays.isEmpty()) {
+        QRegion reserved=seen;
+        for (const auto &region : regions) if (region.notText) reserved|=region.shape();
+        if (scanExclusions) reserved|=*scanExclusions;
+        QList<QRect> boxes;
+        for (const auto &box : equations.displays) {
+            if (reserved.intersects(box) || regions.size()+boxes.size()>=1000) continue;
+            boxes.append(box);
+            reserved|=box;
+        }
+        if (stop.stop_requested()) return std::unexpected(OcrError{{},true});
+        if (!boxes.isEmpty()) {
+            // The configured instance may still be reading existing blocks.
+            MathOcrEngine probe(MathOcrEngine::Backend::FastIMR);
+            auto scan=settings;
+            scan.historyRole=QStringLiteral("display-scan");
+            if (equations.detail.isNull()) scan.inlineDetail={};
+            auto displayed=probe.recognizeBoxes(image,scan,stop,boxes,warnings,std::min(formulaBudget,12000),
+                                                {},MathOcrEngine::Pass::DisplayScan);
+            if (!displayed) {
+                if (displayed.error().cancelled) return std::unexpected(displayed.error());
+                if (warnings) warnings->append(displayed.error().message);
+            } else if (!displayed->words.isEmpty()) {
+                QPainter mask(&uncovered);
+                for (const auto &word : displayed->words) {
+                    core::ImageRegion region;
+                    region.id=QUuid::createUuid().toString(QUuid::WithoutBraces);
+                    region.bounds=word.bounds;
+                    region.content="math";
+                    region.autoDetected=true;
+                    region.detectedLabel="display_formula";
+                    scannedDisplays.insert(word.bounds);
+                    regions.append(region);
+                    mask.fillRect(word.bounds,Qt::white);
+                }
+                page.imageRegions=regions;
+                formulaReadings.rememberDisplays(std::move(*displayed));
+            }
+        }
+    }
     if (scanExclusions && initialReading) {
         // Known equations are already in flight. Discover additional windows
         // from the same native reading used for text and failed formula crops.
         if (settings.progress) settings.progress(QStringLiteral("Locating inline formulas before splitting"),0,0);
-        auto windows=pageFormulaWindows(image,initialReading->words,stop);
+        QVector<QRegion> windows;
+        // A fraction embedded in prose belongs to the inline reader.
+        // Request the whole span in the same batch as the other windows.
+        for (const auto &candidate : equations.fractions) {
+            windows.append(candidate.bounds);
+            fractionRules.insert(candidate.bounds,candidate.rule);
+        }
+        const auto primary=pageFormulaWindows(image,initialReading->words,stop,&sharedScripts);
+        windows+=equations.inlineWindows(primary);
         windows.removeIf([&](const auto &w){return scanExclusions->intersects(w);});
         if (stop.stop_requested()) return std::unexpected(OcrError{{},true});
         const int first=regions.size();
@@ -1247,13 +1356,36 @@ static std::expected<core::OcrPage, OcrError> recognizeBlocks(const QImage &imag
         });
         QVector<Row> recovered;
         for (auto row : rows) if (row.recovered) {
-            row.words.removeIf([](const auto &word) { return word.layoutBlock; });
+            row.words.removeIf([&](const auto &word) {
+                if (word.layoutBlock) return true;
+                // Masking a formula can expose the text at the beginning
+                // of a joined token. It is already present in the native
+                // word and will be split off if the reading is accepted.
+                if (word.text.size()<2) return false;
+                return std::ranges::any_of(original.words,[&](const auto &source) {
+                    if (!source.bounds.contains(word.bounds.center()) || source.text.size()<=word.text.size() ||
+                        !source.text.startsWith(word.text)) return false;
+                    const auto split=attachedProse(gray,source);
+                    return split && split->prefix.text==word.text &&
+                        word.bounds.contains(split->prefix.bounds.center()) &&
+                        split->prefix.bounds.contains(word.bounds.center());
+                });
+            });
             recovered.append(std::move(row));
         }
         restoreRecoveredText(original, recovered, sharedAreas);
+        QHash<int,SharedScripts> upperWords;
+        if (!sharedScripts.isEmpty()) {
+            for (int i=0;i<original.words.size();++i)
+                for (const auto &group : sharedScripts)
+                    if (original.words[i].bounds==group.word) upperWords.insert(i,group);
+        }
         QList<QRect> boxes;
         QVector<bool> inlineMath;
         QVector<QVector<int>> covered;
+        QHash<QRect,FormulaBoundary> prefixes;
+        QHash<QRect,core::OcrWord> suffixes;
+        QSet<QRect> tentative;
         QSet<int> claimed;
         const auto mathWords = formulaWords(original.words);
         for (const auto &row : rows) for (const auto &proposal : row.words) {
@@ -1271,7 +1403,32 @@ static std::expected<core::OcrPage, OcrError> recognizeBlocks(const QImage &imag
             bool unsafe = false;
             for (int i = 0; i < original.words.size(); ++i) {
                 const auto &word = original.words[i];
-                if (!proposal.bounds.contains(word.bounds.center()) || !formulaReadings.owns(proposal.bounds,word.bounds.center())) continue;
+                // One native box can cover two detached marks. It must
+                // never be the anchor of just one of their replacements.
+                // Attribute each mark by its ink after verification.
+                if (upperWords.contains(i) && scannedCrops.contains(proposal.bounds)) continue;
+                auto point=word.bounds.center();
+                if ((span.isEmpty() || fractionRules.contains(proposal.bounds)) &&
+                    (scannedCrops.contains(proposal.bounds) || scannedDisplays.contains(proposal.bounds)) &&
+                    word.bounds.left()<proposal.bounds.left() && word.bounds.intersects(proposal.bounds)) {
+                    if (const auto split=attachedProse(gray,word); split &&
+                        !proposal.bounds.intersects(split->prefix.bounds) &&
+                        proposal.bounds.contains(split->variable.center()) &&
+                        formulaReadings.owns(proposal.bounds,split->variable.center())) {
+                        point=split->variable.center();
+                        prefixes.insert(proposal.bounds,*split);
+                    }
+                }
+                if (scannedCrops.contains(proposal.bounds) && proposal.bounds.intersects(word.bounds) &&
+                    proposal.bounds.right()<word.bounds.right() && proposal.bounds.left()<=word.bounds.left()) {
+                    auto tail=trailingDelimiter(gray,word);
+                    if (!tail && proposal.bounds.top()<word.bounds.top()) tail=trailingConjunction(gray,word);
+                    if (tail && proposal.bounds.right()<tail->bounds.left()) {
+                        point=proposal.bounds.intersected(word.bounds).center();
+                        suffixes.insert(proposal.bounds,*tail);
+                    }
+                }
+                if (!proposal.bounds.contains(point) || !formulaReadings.owns(proposal.bounds,point)) continue;
                 span.append(i);
                 tokens += word.text;
                 if (!forced && !mathWords.contains(i) && !symbolEvidence.nativeSymbols.contains(word.bounds) &&
@@ -1296,6 +1453,7 @@ static std::expected<core::OcrPage, OcrError> recognizeBlocks(const QImage &imag
             if (std::ranges::any_of(span,[&](int i){return claimed.contains(i);}) &&
                 !sharedAreas.intersects(proposal.bounds)) unsafe = true;
             if (unsafe) continue;
+            if (!forced || scannedCrops.contains(proposal.bounds)) tentative.insert(proposal.bounds);
             boxes.append(proposal.bounds);
             inlineMath.append(row.content == "mixed");
             covered.append(span);
@@ -1321,9 +1479,14 @@ static std::expected<core::OcrPage, OcrError> recognizeBlocks(const QImage &imag
         };
         QVector<FormulaReading> ranked;
         for (int i=0; i<formulas.words.size(); ++i) {
-            const auto box = formulas.words[i].bounds;
+            const auto &word=formulas.words[i];
+            const auto box = word.bounds;
             const int crop = boxes.indexOf(box);
             if (crop < 0) continue;
+            // A speculative local retry must not hide a better adjacent
+            // result or override native text with an incomplete crop.
+            if (word.geometryInferred && word.readingEngine=="rapid-latex-ocr" &&
+                tentative.contains(box) && !plausiblePageFallback(gray,word,covered[crop].size())) continue;
             const QRect inkBounds = sharedAreas.intersects(box) ? inkBox(gray,box) : QRect{};
             ranked.append({i,crop,!inkBounds.isEmpty() && box.adjusted(1,1,-1,-1).contains(inkBounds)});
         }
@@ -1346,6 +1509,7 @@ static std::expected<core::OcrPage, OcrError> recognizeBlocks(const QImage &imag
         }
         std::ranges::sort(accepted,{},&FormulaReading::wordIndex);
         QHash<int, QVector<OcrWord>> replacements;
+        QRegion verifiedScripts;
         QSet<int> removed;
         QVector<Row> insertions;
         for (const auto &reading : accepted) {
@@ -1359,8 +1523,41 @@ static std::expected<core::OcrPage, OcrError> recognizeBlocks(const QImage &imag
                 }
             }
             const auto &span = covered[crop];
+            const auto prefix=prefixes.constFind(formula.bounds);
+            if (prefix!=prefixes.cend() && (span.isEmpty() || !formula.text.startsWith(prefix->letter) ||
+                (prefix->printedAssignment && (!formula.text.startsWith(QString(prefix->letter)+'=') ||
+                                               !formula.readingEngine.startsWith("fastimr") || formula.confidence<90)) ||
+                (prefix->indexed && (formula.readingEngine!="fastimr-book" || formula.confidence<93 ||
+                                     !formula.text.mid(1).startsWith("_{"))))) continue;
+            const auto suffix=suffixes.constFind(formula.bounds);
+            if (suffix!=suffixes.cend()) {
+                if (formula.confidence<93 || !formula.readingEngine.startsWith("fastimr")) continue;
+                if (suffix->text=="]" || suffix->text==")") {
+                    if (!formula.text.endsWith('.') || !formula.text.contains('=')) continue;
+                    QString native;
+                    for (int j : span) native+=original.words[j].text;
+                    if (!native.endsWith(suffix->text) ||
+                        !preservesInlineStructure(native.chopped(1),formula.text)) continue;
+                } else if (!formula.text.contains("_{") || !formula.text.contains("^{")) continue;
+            }
             if (scannedCrops.contains(formula.bounds)) {
-                if (!plausiblePageFormula(original.words,span,formula)) continue;
+                // A shared native token can have its centre in the prose
+                // between two formulae. Check each upper mark separately.
+                QVector<int> context=span;
+                int stars=0;
+                for (auto it=upperWords.cbegin();it!=upperWords.cend();++it) {
+                    if (!formula.bounds.intersects(it->word)) continue;
+                    const auto shape=formulaReadings.shape(formula.bounds);
+                    const int coveredMarks=int(shape.contains(it->left))+int(shape.contains(it->right));
+                    if (!coveredMarks) continue;
+                    stars+=coveredMarks;
+                    context.append(it.key());
+                }
+                if (stars && (!formula.readingEngine.startsWith("fastimr") || formula.confidence<93 ||
+                    formula.text.count("^{\\ast}")+formula.text.count("^{*}")<stars)) continue;
+                if (!plausiblePageFormula(original.words,context,formula,gray,fractionRules.value(formula.bounds),
+                                          equations.detail))
+                    continue;
             } else if (inlineMath[crop] && !span.isEmpty() && inlineExpressionEnd(original.words,span.first())==span.last()) {
                 QString native;
                 for (int j : span) native+=original.words[j].text;
@@ -1381,7 +1578,15 @@ static std::expected<core::OcrPage, OcrError> recognizeBlocks(const QImage &imag
             // even if the remaining prose ends far to its left.
             const bool inlineCrop = inlineCrops.contains(formula.bounds);
             int position = span.first();
-            if (inlineCrop) {
+            if (prefix!=prefixes.cend()) {
+                // Text OCR can report a numerator on an earlier line,
+                // before the word that shares ink with the first variable.
+                for (int i : span)
+                    if (original.words[i].bounds.contains(prefix->variable.center())) {
+                        position=i;
+                        break;
+                    }
+            } else if (inlineCrop) {
                 const auto center = formula.bounds.center().y();
                 for (int i : span) {
                     const auto &b = original.words[i].bounds;
@@ -1397,11 +1602,20 @@ static std::expected<core::OcrPage, OcrError> recognizeBlocks(const QImage &imag
             formula.block = anchor.block;
             formula.paragraph = anchor.paragraph;
             formula.line = anchor.line;
+            if (!upperWords.isEmpty() && scannedCrops.contains(formula.bounds)) {
+                const auto shape=formulaReadings.shape(formula.bounds);
+                for (auto it=upperWords.cbegin();it!=upperWords.cend();++it)
+                    if (shape.contains(it->left) || shape.contains(it->right))
+                        formula.sourceWordIds+=original.words[it.key()].sourceWordIds;
+                verifiedScripts|=shape;
+            }
             for (int i : span) {
                 formula.sourceWordIds += original.words[i].sourceWordIds;
                 removed.insert(i);
             }
             QVector<OcrWord> replacement{formula};
+            if (prefix!=prefixes.cend()) replacement.prepend(prefix->prefix);
+            if (suffix!=suffixes.cend()) replacement.append(*suffix);
             // A final prose dash can share a native token with an operand.
             // Separate it only after the formula was read successfully.
             if (inlineCrop) for (int i : span) {
@@ -1425,6 +1639,9 @@ static std::expected<core::OcrPage, OcrError> recognizeBlocks(const QImage &imag
                 insertions.append({formula.bounds,"mixed",replacement,true});
             else replacements[position] += replacement;
         }
+        for (auto it=upperWords.cbegin();it!=upperWords.cend();++it)
+            if (verifiedScripts.contains(it->left) && verifiedScripts.contains(it->right))
+                removed.insert(it.key());
         QVector<OcrWord> words;
         for (int i = 0; i < original.words.size(); ++i) {
             if (replacements.contains(i)) words += replacements.value(i);

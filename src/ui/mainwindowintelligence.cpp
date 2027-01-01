@@ -21,16 +21,16 @@ struct AdditionalReading {
 };
 
 std::expected<AdditionalReading, QString> requestReading(const processing::OcrService& service,
-    const QImage& scan, QRect crop, processing::OcrOptions options, const QString& sourcePath,
+    const QImage& scan, QRect crop, processing::OcrOptions options, const core::DocumentPageSource& source,
     const QJsonObject& preprocessing, std::stop_token stop)
 {
     auto engine = processing::makeOcrServiceEngine(service);
     if (!engine)
         return std::unexpected(engine.error());
-    const auto sourceHash = processing::recognitionSourceHash(sourcePath, stop);
+    const auto sourceHash = processing::recognitionSourceHash(source.path, stop);
     if (stop.stop_requested())
         return std::unexpected(QStringLiteral("Cancelled"));
-    options.history = std::make_shared<processing::RecognitionRecorder>(sourceHash, preprocessing);
+    options.history = std::make_shared<processing::RecognitionRecorder>(sourceHash, preprocessing, source.page);
     std::vector<processing::ComparisonEngine> engines;
     engines.push_back({ service, std::move(*engine) });
     processing::ParallelOcrRun run(engines, scan, options, { QRegion(crop) }, stop);
@@ -147,7 +147,7 @@ void MainWindow::inspectIntelligence()
         connect(&watcher, &QFutureWatcherBase::finished, &progress, &QDialog::accept);
         connect(&progress, &QProgressDialog::canceled, this, [&] { cancellation.request_stop(); });
         watcher.setFuture(QtConcurrent::run(requestReading, service, scan, review.assessment.requestCrop,
-            options, document.sourceForPage(number).path,
+            options, document.sourceForPage(number),
             core::preprocessingEvidence(page->preprocessing, page->renderDpi), cancellation.get_token()));
         if (progress.exec() != QDialog::Accepted)
             cancellation.request_stop();

@@ -169,10 +169,22 @@ def crop_deadline(seconds):
     if not seconds or not hasattr(signal, 'setitimer'):
         yield
         return
-    def expired(*_): raise TimeoutError('Formula crop exceeded its time limit')
+    timed_out = False
+    def expired(*_):
+        nonlocal timed_out
+        timed_out = True
+        raise TimeoutError('Formula crop exceeded its time limit')
+
     previous = signal.signal(signal.SIGALRM, expired)
     timer = signal.setitimer(signal.ITIMER_REAL, seconds)
-    try: yield
+    try:
+        yield
+    except Exception as error:
+        # A decoder can wrap the alarm in a library exception that contains
+        # a full Python traceback. Only report the actual crop deadline.
+        if timed_out and not isinstance(error, TimeoutError):
+            raise TimeoutError('Formula crop exceeded its time limit') from error
+        raise
     finally:
         signal.setitimer(signal.ITIMER_REAL, *timer)
         signal.signal(signal.SIGALRM, previous)
@@ -392,7 +404,7 @@ def read_split_sequence(model, crop):
 
 
 def recognize(path, boxes=None, time_budget=None, crop_timeout=15, progress=None,
-              adapter_path=None, retry_policy_path=None):
+              adapter_path=None, retry_policy_path=None, exclusions=None):
     started = time.monotonic()
     with Image.open(path) as source:
         gray = source.convert("L")
@@ -409,19 +421,26 @@ def recognize(path, boxes=None, time_budget=None, crop_timeout=15, progress=None
     adapter = DecoderAdapter(adapter_path, weights) if adapter_path else None
     retry_policy = FormulaRetryPolicy(retry_policy_path, weights) if retry_policy_path else None
     model = create_model(weights)
+    def crop_for(i, box):
+        crop = gray.crop(box)
+        if exclusions:
+            for rect in exclusions[i]:
+                crop.paste(255, rect)
+        return crop
+
     result = []
-    for left, top, right, bottom in boxes:
+    for i, box in enumerate(boxes):
+        left, top, right, bottom = box
         entry = dict(box=[left, top, right-left, bottom-top])
         try:
             remaining = time_budget - (time.monotonic()-started) if time_budget is not None else crop_timeout
             if remaining <= 0:
                 entry['error'] = 'Formula time budget exhausted'
             elif retry_policy:
-                entry["text"] = retry_policy.read(model, gray.crop((left, top, right, bottom)),
-                                                  min(crop_timeout, remaining))
+                entry["text"] = retry_policy.read(model, crop_for(i, box), min(crop_timeout, remaining))
             else:
                 with crop_deadline(min(crop_timeout, remaining)):
-                    crop = gray.crop((left, top, right, bottom))
+                    crop = crop_for(i, box)
                     if adapter is None:
                         text = read_split_sequence(model, crop)
                         if text is None:

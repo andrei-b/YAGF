@@ -78,26 +78,33 @@ Under **Tools → Recognition settings… → Formula recognition**, choose two 
 
 | Setting | Where it applies | Choices |
 | --- | --- | --- |
-| **Inline formulas** | Expressions in mixed text, suspected formulas found during spelling checks and **Mark as inline formula** | Original inline reader, FastIMR 0.6.0 · Inline, Rapid LaTeX OCR or a configured formula service |
-| **Standalone formulas** | Display equations and separate Math blocks | FastIMR 0.6.0 · Full formulas, Rapid LaTeX OCR or a configured formula service |
+| **Inline formulas** | Expressions in mixed text, suspected formulas found during spelling checks and **Mark as inline formula** | Original inline reader, FastIMR 0.7.0 · Inline, Rapid LaTeX OCR or a configured formula service |
+| **Standalone formulas** | Display equations and separate Math blocks | FastIMR 0.7.0 · Full formulas, Rapid LaTeX OCR or a configured formula service |
 
 To use the original setup, choose **Original inline reader** and the standalone reader you used before. For [local FastIMR recognition](../README.md#fastimr-for-printed-equations), choose FastIMR in both lists. To send only standalone formula requests to a Jetson, choose a local inline reader and the Jetson service for standalone formulas. Other remote features such as text OCR have their own settings. A remote inline reader receives crops of suspected formulas, which can include ordinary words.
 
-With **FastIMR 0.6.0 · Inline**, YAGF checks short scripts against other text in the book. FastIMR also checks Greek letters and two-letter indices and reads longer expressions at several image sizes. Unresolved formulas can retry locally with Rapid LaTeX OCR, which may take a few extra seconds. Spelling checks skip that retry. For a missed expression, select just the formula and choose **Mark as inline formula**.
+With **FastIMR 0.7.0 · Inline**, YAGF checks short scripts against other text in the book. FastIMR also checks Greek letters and two-letter indices and reads longer expressions at several image sizes. Unresolved formulas can retry locally with Rapid LaTeX OCR, which may take a few extra seconds. Spelling checks skip that retry. For a missed expression, select just the formula and choose **Mark as inline formula**.
 
 The updated FastIMR reader checks the layout of complete inline spans and
 can recover clipped indices from the page. If a book repeatedly confuses
 the same letters, [build a private book profile](benchmarks/book-glyphs.md#reviewed-formula-profiles)
 from checked examples on several pages. You can use the original DjVu
+or [a folder of JP2 pages](benchmarks/book-glyphs.md#use-a-folder-of-jp2-pages)
 even when the project only contains one recognized page. Place each profile
 in `~/.local/share/yagf2/fastimr-books/` or set `YAGF_FASTIMR_BOOK_DIR`
 to a different folder and recognize the page again. The reader selects
 the matching book automatically and excludes that page's examples from
-the fit. Run `YAGF_FASTIMR_BOOK_DIR="" yagf2` to use the shared reader alone.
+the fit. Each book can learn its print sizes and two small layers for
+weak ink and confused symbols. The shared model stays unchanged.
+[Check a page's active layers](benchmarks/book-glyphs.md#check-a-profile-before-recognition)
+before running a large recognition job.
+Use `YAGF_FASTIMR_BOOK_LAYERS=off yagf2` to keep the visual references
+and size estimates alone. Run `YAGF_FASTIMR_BOOK_DIR="" yagf2` to
+disable these profiles for one session.
 
 Draw a **Math** block around a printed equation, a bracketed matrix or a system of equations. Leave out surrounding prose and equation numbers. For a system, keep one equals sign per row and leave clear space between rows. Select the block and click **Recognize**.
 
-**Full formulas** uses the expression reader for arrows, blackboard-bold letters and indexed operators as well as dedicated readers for structured equations. FastIMR 0.6.0 checks long chains and nested displays using a model trained on whole formulas. Unresolved crops can retry locally with Rapid LaTeX OCR. New recognition history entries include the installed FastIMR version when the Python package reports it. Check the result against the scan, especially small fraction bars, similar letters, scripts and matrix entries. A high score can still accompany an incorrect result.
+**Full formulas** uses the expression reader for arrows, blackboard-bold letters and indexed operators as well as dedicated readers for structured equations. FastIMR 0.7.0 checks long chains and nested displays using a model trained on whole formulas. Unresolved crops can retry locally with Rapid LaTeX OCR. New recognition history entries include the installed FastIMR version when the Python package reports it. Check the result against the scan, especially small fraction bars, similar letters, scripts and matrix entries. A high score can still accompany an incorrect result.
 
 #### Keep corrections for local training
 

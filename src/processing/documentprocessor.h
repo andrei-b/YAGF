@@ -29,6 +29,11 @@ struct BatchPageOptions {
     core::PreprocessSettings preprocessing;
 };
 
+// Lazily render fine print at double resolution in the OCR page's own
+// coordinate system. Leave unsupported preprocessing on the usual scan.
+void prepareInlineDetail(OcrOptions &options, const QImage &input, const QString &path, int page,
+                         const core::PreprocessSettings &settings, int dpi = 0);
+
 // Owns external programs and their temporary files. The UI never calls them directly.
 class DocumentProcessor : public QObject {
     Q_OBJECT

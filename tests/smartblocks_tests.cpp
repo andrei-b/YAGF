@@ -1,4 +1,5 @@
 #include "smartblocks.h"
+#include "scanfixture.h"
 #include "inlinesymbols.h"
 #include "pageformulas.h"
 #include "pagesymbols.h"
@@ -72,7 +73,7 @@ public:
 };
 }
 
-class SmartBlocksTests : public QObject {
+class SmartBlocksTests : public QObject, private test::ScanFixture {
     Q_OBJECT
     QTemporaryDir temporary;
     QByteArray originalPath;
@@ -93,46 +94,6 @@ class SmartBlocksTests : public QObject {
         script.write(" result.append(entry)\nprint(json.dumps(result))\n");
         script.close();
         QVERIFY(script.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner));
-    }
-
-    static core::OcrPage reading(const QVector<core::OcrWord> &words, QSize size)
-    {
-        core::OcrPage page;
-        page.id = "page-1";
-        page.width = page.sourceWidth = size.width();
-        page.height = page.sourceHeight = size.height();
-        page.engineId = "tesseract";
-        page.language = "rus";
-        page.words = words;
-        page.rebuildHierarchy();
-        return page;
-    }
-
-    static core::OcrWord word(int block, int line, QRect box, const QString &text)
-    {
-        return {1, block, 1, line, box, text, text, 95};
-    }
-
-    static QImage scan(const core::OcrPage &page, QRect missing = {})
-    {
-        QImage image(page.width, page.height, QImage::Format_RGB32);
-        image.fill(Qt::white);
-        QPainter painter(&image);
-        for (const auto &word : page.words) painter.fillRect(word.bounds, Qt::black);
-        if (!missing.isEmpty()) painter.fillRect(missing, Qt::black);
-        return image;
-    }
-
-    static QStringList text(const core::OcrPage &page)
-    {
-        QStringList result;
-        QSet<QString> ids;
-        for (const auto &word : page.words) {
-            result.append(word.text);
-            if (word.id.isEmpty() || ids.contains(word.id)) return {"Invalid word IDs"};
-            ids.insert(word.id);
-        }
-        return result;
     }
 
 private slots:
@@ -888,6 +849,47 @@ private slots:
         QVERIFY(windows[1].contains(QPoint(132,39)));
         QVERIFY(processing::plausiblePageFormula(raw.words,{4},word(1,1,{},"H_{1}")));
         QVERIFY(!processing::plausiblePageFormula(raw.words,{4},word(1,1,{},"A_{1}")));
+    }
+
+    void pageScanKeepsProseJoinedToAVariable()
+    {
+        auto raw=reading({word(1,1,{8,18,40,22},"forx"),word(1,1,{54,21,32,19},">0,"),
+                          word(1,1,{98,18,48,22},"then")},{160,62});
+        auto image=scan(raw);
+        QPainter ink(&image);
+        ink.fillRect(raw.words[0].bounds,Qt::white);
+        for (int x : {8,16,25}) ink.fillRect(x,18,6,22,Qt::black);
+        ink.fillRect(36,24,12,16,Qt::black);
+        ink.end();
+        const auto windows=processing::pageFormulaWindows(image,raw.words);
+        QCOMPARE(windows.size(),1);
+        QVERIFY(!windows[0].contains(QPoint(30,31)));
+        QVERIFY(windows[0].contains(QPoint(44,31)));
+        QVERIFY(windows[0].contains(raw.words[1].bounds.center()));
+        QVector<core::ImageRegion> blocks;
+        processing::reservePageFormulas(blocks,windows);
+        ConcurrentState state;
+        state.overlap=false;
+        ConcurrentEngine engine(state,{},true);
+        const auto run=[&] {
+            return processing::recognizeSmartBlocks(image,{.language="eng"},blocks,false,{},true,&raw,
+                                                    nullptr,nullptr,&engine);
+        };
+        state.formulaText="x>0,";
+        const auto accepted=run();
+        QVERIFY(accepted);
+        QCOMPARE(text(*accepted),(QStringList{"for","\\(x>0,\\)","then"}));
+        QCOMPARE(accepted->words[0].bounds,QRect(8,18,23,22));
+        state.formulaText="z>0,";
+        const auto changed=run();
+        QVERIFY(changed);
+        QCOMPARE(text(*changed),text(raw));
+        state.failFormula=true;
+        const auto failed=run();
+        QVERIFY(failed);
+        QCOMPARE(text(*failed),text(raw));
+        raw.words[0].reviewed=true;
+        QVERIFY(!processing::attachedProse(image.convertToFormat(QImage::Format_Grayscale8),raw.words[0]));
     }
 
     void pageScanMergesTouchingWindowsAcrossOcrBlocks()

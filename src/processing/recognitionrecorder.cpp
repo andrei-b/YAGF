@@ -13,8 +13,9 @@
 #include <QUuid>
 
 namespace yagf::processing {
-RecognitionRecorder::RecognitionRecorder(QString hash,QJsonObject settings):
-    session(QUuid::createUuid().toString(QUuid::WithoutBraces)),sourceHash(std::move(hash)),preprocessing(std::move(settings)){}
+RecognitionRecorder::RecognitionRecorder(QString hash,QJsonObject settings,int page):
+    session(QUuid::createUuid().toString(QUuid::WithoutBraces)),sourceHash(std::move(hash)),
+    preprocessing(std::move(settings)),sourcePage(page){}
 core::RecognitionRun RecognitionRecorder::begin(const QString &engine,const QString &model,const QImage &image,const OcrOptions &options){
     core::RecognitionRun run;run.id=QUuid::createUuid().toString(QUuid::WithoutBraces);run.session=session;
     run.engine=engine;run.model=model;run.role=options.historyRole;run.source=options.historySource;

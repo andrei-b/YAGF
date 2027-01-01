@@ -4,7 +4,9 @@ import argparse
 import base64
 from contextlib import nullcontext
 from functools import partial
+import hashlib
 from importlib.metadata import PackageNotFoundError, version
+from inspect import signature
 import json
 import os
 from pathlib import Path
@@ -16,8 +18,12 @@ import numpy as np
 from PIL import Image, ImageOps
 
 
-def readers_for(reader, inline, spelling=False):
+def readers_for(reader, inline, spelling=False, *, display_only=False):
     """Keep the book-aware script pass independent of spelling proposals."""
+    if display_only:
+        # A proposed page band may still be prose. Never let a general
+        # line reader or the local retry turn it into a math block.
+        return {"display": reader(mode="display")}
     try:
         expressions = reader(mode="expression")
     except ValueError:
@@ -172,7 +178,7 @@ class SpatialRetry:
         return None
 
 
-def fallback(path, boxes, entries, pending, deadline):
+def fallback(path, boxes, entries, pending, deadline, masks=None, start=0):
     """Retry only unresolved ink. No remote service or invented confidence."""
     if not pending or time.monotonic() >= deadline:
         return
@@ -181,8 +187,9 @@ def fallback(path, boxes, entries, pending, deadline):
     except ImportError:
         return  # A standalone FastIMR environment may lack Rapid LaTeX.
     try:
+        options = {"exclusions": [masks.get(start+i, ()) for i in pending]} if masks else {}
         readings = rapid(path, [boxes[i] for i in pending],
-                         time_budget=deadline-time.monotonic(), crop_timeout=8)
+                         time_budget=deadline-time.monotonic(), crop_timeout=8, **options)
     except Exception as error:
         print(f"Rapid LaTeX unavailable: {error}", file=sys.stderr)
         return
@@ -209,35 +216,88 @@ def source_crops(directory, start, originals, deadline):
     return details
 
 
-def load_book(directory, source, page):
-    """Fit only reviewed examples for this exact source, excluding the target page."""
-    if not directory or not source or not re.fullmatch("[0-9a-f]{64}", source) or not page or page < 1:
-        return None
-    path = Path(directory) / (source + ".json")
-    if not path.is_file():
-        return None
-    try:
-        from fastimr import BookReader
+_MAX_PROFILE = 8 * 1024 * 1024
 
-        if path.stat().st_size > 8 * 1024 * 1024:
+
+def _book_data(directory, source, page):
+    """Resolve a document or a member of exactly one indexed image volume."""
+    path = directory / (source + ".json")
+    if path.is_file():
+        if path.stat().st_size > _MAX_PROFILE:
             raise ValueError("Book profile is too large")
         data = json.loads(path.read_text(encoding="utf-8"))
         if data["source_sha256"] != source or data["version"] != 1:
             raise ValueError("Wrong book or profile version")
+        return data, page
+
+    match = None
+    for path in directory.glob("images-*.json"):
+        if not path.is_file() or path.stat().st_size > _MAX_PROFILE:
+            continue
+        payload = path.read_bytes()
+        if source.encode("ascii") not in payload:
+            continue
+        data = json.loads(payload)
+        images = data["images"]
+        if (data["version"] != 2 or not isinstance(images, list)
+                or not all(isinstance(s, str) and re.fullmatch("[0-9a-f]{64}", s) for s in images)
+                or images != sorted(set(images))):
+            raise ValueError("Invalid image book inventory")
+        if source not in images:
+            continue
+        digest = hashlib.sha256("".join(images).encode("ascii")).hexdigest()
+        if path.name != "images-" + digest + ".json":
+            raise ValueError("Changed image book inventory")
+        if match is not None:
+            raise ValueError("Image belongs to multiple book profiles")
+        # A JP2 opened on its own can be page 1 in every project.
+        match = data, images.index(source) + 1
+    return match
+
+
+def load_book(directory, source, page, *, source_page=None):
+    """Fit only reviewed examples for this exact source, excluding the target page."""
+    if not directory or not source or not re.fullmatch("[0-9a-f]{64}", source) or not page or page < 1:
+        return None
+    try:
+        selected = _book_data(Path(directory), source, page)
+        if selected is None:
+            return None
+        data, target = selected
+        excluded = {target}
+        if data["version"] == 1 and source_page is not None:
+            if type(source_page) is not int or source_page < 1:
+                raise ValueError("Invalid book source page")
+            excluded = {source_page}
+            if data.get("page_basis") != "source":
+                # Legacy project and native-resolution profiles used
+                # different numbering. Neither may vote for this page.
+                excluded.add(page)
+        from fastimr import BookReader
+
         examples = []
         for item in data["examples"]:
-            if type(item["page"]) is not int or item["page"] < 1:
+            if (type(item["page"]) is not int or item["page"] < 1
+                    or (data["version"] == 2 and item["page"] > len(data["images"]))):
                 raise ValueError("Invalid reference page")
-            if item["page"] == page:
+            if item["page"] in excluded:
                 continue
             width, height = item["size"]
-            if not (10 <= height <= 180 and 6 <= width <= 10*height):
+            if (type(width) is not int or type(height) is not int
+                    or not (10 <= height <= 180 and 6 <= width <= 10*height)):
                 raise ValueError("Invalid reference size")
             pixels = base64.b64decode(item["gray"], validate=True)
             if len(pixels) != width*height or not isinstance(item["latex"], str):
                 raise ValueError("Invalid reference data")
             examples.append((Image.frombytes("L", (width, height), pixels), item["latex"]))
-        return BookReader(examples) if examples else None
+        if not examples:
+            return None
+        # Refit the two optional layers on exactly the eligible crops.
+        # A profile's full-book statistics never enter this page's fit.
+        layers = os.environ.get("YAGF_FASTIMR_BOOK_LAYERS", "").strip().lower()
+        if layers and "layers" in signature(BookReader).parameters:
+            return BookReader(examples, layers=layers)
+        return BookReader(examples)
     except (ImportError, OSError, TypeError, KeyError, ValueError, RuntimeError) as error:
         print(f"Skipping optional FastIMR book profile: {error}", file=sys.stderr)
         return None
@@ -306,12 +366,12 @@ def _print_crop(image, box, crop):
     end = min(image.height, bottom+margin)
     up, down = [], []
     if y > top and gray[0].min() < cutoff:
-        band = np.asarray(image.crop((x, top, right, y+1)).convert("L"))
+        band = np.vstack((np.asarray(image.crop((x, top, right, y)).convert("L")), gray[0]))
         up = _edge_rows(band[::-1], cutoff, paper)
     elif gray[0].min() >= cutoff:
         up = _overline_rows(image, box, cutoff)
     if bottom < end and gray[-1].min() < cutoff:
-        band = np.asarray(image.crop((x, bottom-1, right, end)).convert("L"))
+        band = np.vstack((gray[-1], np.asarray(image.crop((x, bottom, right, end)).convert("L"))))
         down = _edge_rows(band, cutoff, paper)
     if not up and not down:
         return crop
@@ -337,11 +397,101 @@ def _read_print(reader, crop, extended, *args, detail=None):
 
 def _strong_layout(text, confidence, minimum=.96):
     """Reserve the expensive retry for ambiguous letters and simpler layouts."""
+    if r"\sqrt" in text or r"\frac{" in text:
+        return confidence >= .90
+    # A complete one-letter assignment has both operands and a printed
+    # relation. Re-reading it as a display can introduce spurious styles.
+    if confidence >= .98 and re.fullmatch(r"[A-Za-z]=(?:[A-Za-z]|\d+)[.,;]?", text):
+        return True
+    if confidence >= .99 and (PAIR.fullmatch(text) and "\\" in text or
+                              re.fullmatch(r"[A-Za-z]\(\\[A-Z][a-z]+\)[.,;]?", text)):
+        return True
     return confidence >= minimum and (
         any(text.count(c) >= 2 for c in "_=,")
         or ("\\" in text and text.count("(") >= 2)
+        or bool(re.search(r"\\(?:(?:arc)?(?:sin|cos|tan)|ln|log|exp|operatorname\{(?:arc)?c?tg\})(?![a-zA-Z])", text)
+                and ("=" in text or "'" in text or "(" in text))
+        or bool(re.fullmatch(r"\\?\|[^|]+\\?\|(?:\^\{\d+\})?[.,;]?", text))
         or bool(re.fullmatch(r"\(\d+(?:\^\{\d+\}\d*)*\)[.,;]?", text))
     )
+
+
+def _book_choice(initial, high, detail, verifier):
+    """Keep the original match unless finer ink supports the change."""
+    if not high:
+        return initial, False
+    text, score = high
+    if initial and text == initial[0]:
+        return (high, True) if score > initial[1] else (initial, False)
+    if not initial and _strong_layout(*high, minimum=.92):
+        return high, True
+    if not initial and verifier and score >= .90:
+        # A book can distinguish rho from p or nu from v. Confirm
+        # the comparison, its direction and its complete right side
+        # independently before changing the letter.
+        relation = re.fullmatch(r"\\(rho|nu|mu|lambda|alpha|beta)([<>]\d+[.,;]?)", text)
+        if relation:
+            check = verifier.printed(detail, "", gated=True)
+            if check and check[1] >= .87 and check[0].endswith(relation[2]):
+                base = check[0][:-len(relation[2])]
+                similar = {"rho": "p", "nu": "v", "mu": "u", "lambda": "l", "alpha": "a", "beta": "b"}
+                if check[0] == text or base == similar[relation[1]]:
+                    return high, True
+    # A book match alone can confuse an index with punctuation. For a
+    # single script require the general print model to agree with the
+    # book as well. Never drop a mathematical operator to improve a score.
+    if not verifier or not any(c in text for c in "_^"):
+        return initial, False
+    if initial:
+        old, prior = initial
+        if any(text.count(c) < old.count(c) for c in "_^=+-<>/()[]'"):
+            return initial, False
+        # A faint equality can vanish between two indexed products.
+        # Keep every original glyph and verify the restored relation
+        # without the book before preferring the finer rendering.
+        if (score >= .96 and text.count("=") == 1 and text.replace("=", "") == old
+                and all("_{" in side for side in text.split("="))):
+            check = verifier.printed(detail, "", gated=True)
+            if check and check[0] == text and check[1] >= .94:
+                return high, True
+        if score >= .92 and score >= prior+.05 and _strong_layout(*high, minimum=.92):
+            return high, True
+    if score >= .96:
+        check = verifier.printed(detail, "", gated=True)
+        if check and check[0] == text and check[1] >= .94:
+            return high, True
+    return initial, False
+
+
+def _repeated_scripts(results, candidates):
+    """Confirm a weak source match with two independent book matches.
+
+    Compare only the script and its base. Keep punctuation from this
+    crop. Never vote across pages, count a second view of the same ink,
+    or let one recovered reading supply evidence for the next one.
+    """
+    def separate(a, b):
+        x, y, w, h = a
+        u, v, p, q = b
+        return x+w <= u or u+p <= x or y+h <= v or v+q <= y
+
+    known = {}
+    for entry in results:
+        if entry.get("verification") == "book-glyphs" and entry["confidence"] >= .98:
+            known.setdefault(entry["text"].rstrip(".,;"), []).append(entry["box"])
+    for i, (text, score) in candidates.items():
+        if results[i].get("text"):
+            continue
+        boxes = [results[i]["box"]]
+        for box in known.get(text.rstrip(".,;"), ()):
+            if all(separate(box, b) for b in boxes):
+                boxes.append(box)
+            if len(boxes) == 3:
+                results[i].pop("error", None)
+                results[i].update(text=text, confidence=score, mode="inline-book",
+                                  verification="book-glyphs", source_scale=2)
+                yield i
+                break
 
 
 def _use_print(entry, match):
@@ -349,10 +499,106 @@ def _use_print(entry, match):
     entry.update(text=match[0], confidence=match[1], mode="expression", verification="print")
 
 
+def _gated_print(verifier, reading, crop, original, extended, parameters):
+    """Keep a whole printed span when the script model confirms math.
+
+    A short script prediction may cover only the first few symbols. Let the
+    print reader see all the ink before retrying with the display decoder.
+    Preserve reliable pairs and calls as competing readings.
+    """
+    if "gated" not in parameters or reading.math_score < .90:
+        return None
+    trusted = trusted_script(reading, crop) or compact_notation(reading, crop)
+    check = partial(verifier.printed, gated=True)
+    if trusted and "original_confidence" in parameters:
+        check = partial(check, original_confidence=reading.confidence)
+    match = _read_print(check, original, extended, reading.latex if trusted else "")
+    if not match:
+        return None
+    text, score = match
+    if (score >= .92 or _strong_layout(text, score, minimum=.84)
+            or score >= .84 and ("=" in text or reading.latex == text)):
+        return match
+    return None
+
+
+def _weak_pair(entry):
+    if entry.get("mode") in ("expression", "inline") and entry.get("confidence", 1) < .90:
+        text = entry.get("text", "").replace(" ", "")
+        if PAIR.fullmatch(text):
+            return text
+
+
+def _verify_print(verifier, parameters, entry, crop, extended, detail):
+    if entry.get("mode") == "inline-book" or entry.get("verification") == "print":
+        return
+    read = verifier.printed
+    if entry.get("mode") in ("expression", "inline") and "sequence" in parameters:
+        read = partial(read, sequence=True)
+        if "original_confidence" in parameters:
+            read = partial(read, original_confidence=entry["confidence"])
+    match = _read_print(read, crop, extended, entry.get("text", ""),
+                        detail=detail if not entry.get("text") else None)
+    if not match and detail is not None and (pair := _weak_pair(entry)):
+        # A low-confidence script can improve on the original scan, even
+        # when the spelling is unchanged. The high-resolution reading
+        # must preserve the base, the script side and any trailing stop.
+        high = read(detail, pair) or read(detail, "")
+        if high and high[1] >= .98 and PAIR.fullmatch(high[0]):
+            def skeleton(text):
+                return re.sub(r"\{[^{}]+\}", "{}", text)
+            digits = re.findall(r"\{(\d)\}", pair)
+            if skeleton(high[0]) == skeleton(pair) and (not digits or high[0] == pair):
+                match = high
+    if match:
+        _use_print(entry, match)
+
+
+def _resolve_script(entry, crop, uncertain, compact, spatial, deadline):
+    if uncertain:
+        match = spatial.check(uncertain, crop, deadline, entry.get("text", ""))
+        if match:
+            entry.pop("error", None)
+            entry.update(text=match.latex, confidence=match.confidence, mode="spatial")
+    # Keep a more precise alphabet if it agrees with the short span.
+    if compact and not same_styled_notation(entry.get("text", ""), compact.latex):
+        entry.pop("error", None)
+        entry.update(text=compact.latex, confidence=compact.confidence, mode="inline")
+
+
+def _crop(image, box, exclusions):
+    crop = image.crop(box).convert("L")
+    for rect in exclusions:
+        crop.paste(255, rect)
+    return crop
+
+
 def recognize(readers, image, boxes, deadline, retry_path=None, *,
-              book_pairs=None, verifier=None, spatial=None, detail=None, book=None):
+              book_pairs=None, verifier=None, spatial=None, detail=None, book=None, masks=None):
     results = []
+    masks = masks or {}
     use_print = "inline" in readers and verifier and hasattr(type(verifier), "printed")
+    # Older FastIMR wheels expose only a subset of the verification options.
+    parameters = signature(verifier.printed).parameters if use_print else {}
+    display_options = {}
+    retry_rows = False
+    if "display" in readers:
+        display_parameters = signature(readers["display"].recognize_many).parameters
+        if book is not None and "book" in display_parameters:
+            display_options["book"] = book
+        if "equation_rows" in display_parameters:
+            # A band proposed by the page analyser is already isolated.
+            # For a mixed selection let the expression and line readers
+            # try horizontal equations before asking the layout reader.
+            if readers.keys() == {"display"}:
+                display_options["equation_rows"] = True
+            else:
+                retry_rows = True
+    # Finish the inexpensive inline passes on the entire page before a
+    # difficult crop can exhaust the page budget in the display decoder.
+    # Keep only proposals and box indices across batches, never page pixels.
+    deferred = {}
+    candidates = {}
     for start in range(0, len(boxes), 32):
         batch = boxes[start:start + 32]
         entries = [{"box": [x, y, right-x, bottom-y]} for x, y, right, bottom in batch]
@@ -362,31 +608,41 @@ def recognize(readers, image, boxes, deadline, retry_path=None, *,
         for i, box in enumerate(batch):
             if time.monotonic() >= deadline:
                 break
-            crop = image.crop(box).convert("L")
+            crop = _crop(image, box, masks.get(start+i, ()))
             bounds = ImageOps.invert(crop).point(lambda v: 255 if v > 65 else 0).getbbox()
             if bounds:
                 if use_print or (book is not None and "inline" in readers):
                     extended[i] = _print_crop(image, box, crop)
-                if book is not None and "inline" in readers:
-                    match = _read_print(book.recognize, crop, extended[i])
-                    if match:
-                        entries[i].update(text=match[0], confidence=match[1], mode="inline-book",
-                                          verification="book-glyphs")
-                        continue
                 crops[i] = crop.crop(bounds)
                 originals[i] = crop
         pending = list(crops)
-        details = source_crops(detail, start, originals, deadline) if "inline" in readers else {}
-        # A low-resolution crop can join several indices into one blob.
-        # Try the renderer's original 2x ink before giving up on the book.
-        if book is not None and details:
+        details = source_crops(detail, start, originals, deadline)
+        if readers.keys() == {"display"}:
+            # The band was found on the finer raster. Keep the limits,
+            # fraction rules and scripts from that view together, while
+            # reporting the result in the original page coordinates.
             for i, high in details.items():
+                bounds = ImageOps.invert(high).point(lambda v: 255 if v > 65 else 0).getbbox()
+                if bounds:
+                    crops[i] = high.crop(bounds)
+                    entries[i]["source_scale"] = 2
+        if book is not None and "inline" in readers:
+            # A matching pair of reviewed book glyphs provides the math
+            # gate for the independent print comparison.
+            check = verifier if use_print and "gated" in parameters else None
+            for i, crop in originals.items():
                 if time.monotonic() >= deadline:
                     break
-                match = book.recognize(high)
-                if match and _strong_layout(*match, minimum=.92):
+                initial = _read_print(book.recognize, crop, extended[i])
+                high = book.recognize(details[i]) if i in details else None
+                match, source = _book_choice(initial, high, details.get(i), check)
+                if match:
                     entries[i].update(text=match[0], confidence=match[1], mode="inline-book",
                                       verification="book-glyphs")
+                    if source:
+                        entries[i]["source_scale"] = 2
+                elif high and high[1] >= .90 and PAIR.fullmatch(high[0].rstrip(".,;")):
+                    candidates[start+i] = high
             pending = [i for i in pending if "text" not in entries[i]]
         alternatives = {}
         compact = {}
@@ -397,7 +653,8 @@ def recognize(readers, image, boxes, deadline, retry_path=None, *,
             # The expression reader adjusts contrast before locating ink.
             # Trimming first can lose the faint edge of a small Greek letter.
             inputs = originals if mode == "expression" else crops
-            readings = reader.recognize_many(inputs[i] for i in pending)
+            options = display_options if mode == "display" else {}
+            readings = reader.recognize_many((inputs[i] for i in pending), **options)
             extra = {}
             if mode == "expression" and details and time.monotonic() < deadline:
                 missing = [i for i, reading in zip(pending, readings, strict=True)
@@ -435,6 +692,11 @@ def recognize(readers, image, boxes, deadline, retry_path=None, *,
                         if match:
                             entries[i].update(text=match.latex, confidence=match.confidence, mode="inline-book")
                             continue
+                    if mode == "inline" and use_print and time.monotonic() < deadline:
+                        match = _gated_print(verifier, reading, crops[i], originals[i], extended[i], parameters)
+                        if match:
+                            _use_print(entries[i], match)
+                            continue
                     if verifier and (mode != "inline" or reading.math_score >= .98):
                         checked = verifier.check(originals[i], reading.latex, reading.confidence,
                                                  [v.latex for v in reading.alternatives])
@@ -465,6 +727,13 @@ def recognize(readers, image, boxes, deadline, retry_path=None, *,
                 reading = alternatives[i]
                 entries[i].update(text=reading.latex, confidence=reading.confidence, mode="expression")
         pending = [i for i in pending if i not in alternatives]
+        if retry_rows and pending and time.monotonic() < deadline:
+            readings = readers["display"].recognize_many(
+                (crops[i] for i in pending), equation_rows=True, **display_options)
+            for i, reading in zip(pending, readings, strict=True):
+                if reading:
+                    entries[i].update(text=reading.latex, confidence=reading.confidence, mode="display")
+            pending = [i for i in pending if "text" not in entries[i]]
         # A complete, strongly supported layout can avoid a much slower
         # image-to-LaTeX retry. Keep the existing retry for uncertain words,
         # individual scripts and any competing compact or spatial reading.
@@ -473,49 +742,53 @@ def recognize(readers, image, boxes, deadline, retry_path=None, *,
                 if time.monotonic() >= deadline:
                     break
                 if i in compact or i in uncertain:
+                    # A blurred fraction bar can leave only an ambiguous
+                    # script prediction. Check for both operands and a
+                    # complete stack on the source before the line retry.
+                    if i in uncertain and i in details and originals[i].height >= 28:
+                        high = verifier.printed(details[i], "")
+                        if high and high[1] >= .95 and r"\frac{" in high[0]:
+                            _use_print(entries[i], high)
+                            del uncertain[i]
                     continue
                 match = _read_print(verifier.printed, originals[i], extended[i], "", detail=details.get(i))
                 if match and _strong_layout(*match):
                     _use_print(entries[i], match)
             pending = [i for i in pending if "text" not in entries[i]]
-        if retry_path:
-            fallback(retry_path, batch, entries, pending, deadline)
-        for i, reading in uncertain.items():
+        if retry_path and "inline" in readers:
+            for i in pending:
+                deferred[start+i] = uncertain.get(i), compact.get(i)
+        elif retry_path:
+            fallback(retry_path, batch, entries, pending, deadline, masks, start)
+        for i, crop in originals.items():
+            if start+i in deferred:
+                continue
             entry = entries[i]
-            match = spatial.check(reading, originals[i], deadline, entry.get("text", ""))
-            if match:
-                entry.pop("error", None)
-                entry.update(text=match.latex, confidence=match.confidence, mode="spatial")
-        # These crops were already eligible for local retry. Keep a more
-        # precise alphabet if it agrees, otherwise use the complete short span.
-        for i, reading in compact.items():
-            entry = entries[i]
-            if not same_styled_notation(entry.get("text", ""), reading.latex):
-                entry.pop("error", None)
-                entry.update(text=reading.latex, confidence=reading.confidence, mode="inline")
-        # Spelling proposals and standalone equations have different gates.
-        # Only the primary inline path can refine a complete span of print.
-        if use_print:
-            for i, crop in originals.items():
-                if time.monotonic() >= deadline:
-                    break
-                entry = entries[i]
-                if entry.get("mode") == "inline-book" or entry.get("verification") == "print":
-                    continue
-                read = verifier.printed
-                if entry.get("mode") in ("expression", "inline"):
-                    read = partial(read, sequence=True)
-                match = _read_print(read, crop, extended[i], entry.get("text", ""),
-                                    detail=details.get(i) if not entry.get("text") else None)
-                if match:
-                    _use_print(entry, match)
-        for entry in entries:
-            if "text" not in entry and "error" not in entry:
-                entry["error"] = ("Formula time budget exhausted" if time.monotonic() >= deadline
-                                  else "FastIMR could not read this equation crop.")
+            _resolve_script(entry, crop, uncertain.get(i), compact.get(i), spatial, deadline)
+            if use_print and time.monotonic() < deadline:
+                _verify_print(verifier, parameters, entry, crop, extended[i], details.get(i))
         results.extend(entries)
-        progress = {"done": len(results), "total": len(boxes)}
+        progress = {"done": len(results)-len(deferred), "total": len(boxes)}
         print("YAGF_PROGRESS", json.dumps(progress), file=sys.stderr, flush=True)
+    if candidates:
+        for i in _repeated_scripts(results, candidates):
+            deferred.pop(i, None)
+    if deferred:
+        fallback(retry_path, boxes, results, list(deferred), deadline, masks)
+        for i, (uncertain, compact) in deferred.items():
+            entry = results[i]
+            crop = _crop(image, boxes[i], masks.get(i, ()))
+            _resolve_script(entry, crop, uncertain, compact, spatial, deadline)
+            if use_print and time.monotonic() < deadline:
+                retry_detail = not entry.get("text") or _weak_pair(entry)
+                high = source_crops(detail, i, {0: crop}, deadline).get(0) if retry_detail else None
+                _verify_print(verifier, parameters, entry, crop, _print_crop(image, boxes[i], crop), high)
+        print("YAGF_PROGRESS", json.dumps({"done": len(results), "total": len(boxes)}),
+              file=sys.stderr, flush=True)
+    for entry in results:
+        if "text" not in entry and "error" not in entry:
+            entry["error"] = ("Formula time budget exhausted" if time.monotonic() >= deadline
+                              else "FastIMR could not read this equation crop.")
     return results
 
 
@@ -524,20 +797,24 @@ def main():
     parser.add_argument("image", type=Path)
     parser.add_argument("boxes", nargs="?", type=Path)
     parser.add_argument("--time-budget", type=float, required=True)
-    parser.add_argument("--inline", action="store_true")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--inline", action="store_true")
+    mode.add_argument("--display-only", action="store_true")
     parser.add_argument("--spelling", action="store_true")
     parser.add_argument("--local-fallback", action="store_true")
     parser.add_argument("--book-pairs", type=Path)
+    parser.add_argument("--masks", type=Path, help="Excluded rectangles relative to each crop")
     parser.add_argument("--book-source")
     parser.add_argument("--book-page", type=int)
+    parser.add_argument("--book-source-page", type=int)
     parser.add_argument("--detail", type=Path)
     args = parser.parse_args()
     deadline = time.monotonic() + args.time_budget
     try:
         from fastimr import Reader
-        readers = readers_for(Reader, args.inline, args.spelling)
+        readers = readers_for(Reader, args.inline, args.spelling, display_only=args.display_only)
     except (ImportError, TypeError, ValueError) as error:
-        sys.exit(f"Install FastIMR 0.6.0 in the selected Python environment ({error}).")
+        sys.exit(f"Install FastIMR 0.7.0 in the selected Python environment ({error}).")
     try:
         installed = version("fastimr")
     except PackageNotFoundError:
@@ -549,10 +826,23 @@ def main():
         for x, y, right, bottom in boxes:
             if not (0 <= x < right <= image.width and 0 <= y < bottom <= image.height):
                 sys.exit("Invalid FastIMR equation crop.")
-        retry_path = args.image if args.local_fallback and not args.spelling else None
+        masks = {}
+        if args.masks:
+            for key, rects in json.loads(args.masks.read_text()).items():
+                i = int(key)
+                if not 0 <= i < len(boxes):
+                    sys.exit("Invalid FastIMR crop mask index.")
+                x, y, r, b = boxes[i]
+                for left, top, end, stop in rects:
+                    if not (0 <= left < end <= r-x and 0 <= top < stop <= b-y):
+                        sys.exit("Invalid FastIMR crop mask.")
+                masks[i] = rects
+        retry_path = args.image if args.local_fallback and not args.spelling and not args.display_only else None
         verifier = spatial = book_pairs = book = None
+        if not args.spelling:
+            book = load_book(os.environ.get("YAGF_FASTIMR_BOOK_DIR"), args.book_source, args.book_page,
+                             source_page=args.book_source_page)
         if args.inline and not args.spelling:
-            book = load_book(os.environ.get("YAGF_FASTIMR_BOOK_DIR"), args.book_source, args.book_page)
             if args.book_pairs:
                 book_pairs = json.loads(args.book_pairs.read_text())
             try:
@@ -565,7 +855,7 @@ def main():
                 spatial = SpatialRetry(Reader)
         results = recognize(readers, image, boxes, deadline, retry_path,
                             book_pairs=book_pairs, verifier=verifier, spatial=spatial, detail=args.detail,
-                            book=book)
+                            book=book, masks=masks)
         print(json.dumps(results, allow_nan=False))
 
 

@@ -29,6 +29,7 @@ QString visibleOperators(QString text)
         {"to","→"},{"rightarrow","→"},{"longrightarrow","→"},{"mapsto","↦"},
         {"in","∈"},{"notin","∉"},{"subset","⊂"},{"subseteq","⊆"},{"cup","∪"},{"cap","∩"},
         {"cdot","·"},{"times","×"},{"pm","±"},{"le","≤"},{"leq","≤"},{"ge","≥"},{"geq","≥"},
+        {"leqslant","≤"},{"geqslant","≥"},
         {"ne","≠"},{"neq","≠"},{"approx","≈"},{"cong","≅"},{"equiv","≡"},{"lt","<"},{"gt",">"},
         {"sim","∼"},{"simeq","≃"},{"doteq","≐"}};
     static const QRegularExpression command(R"(\\([a-zA-Z]+))");
@@ -64,7 +65,7 @@ int expressionEnd(const QVector<core::OcrWord> &words, int first, int anchor, co
         R"(|^[([{]?(?i:an|as|of|by|to|in|or|is|at|we|be|on|if|it|no|so|do|he|up|am)[.,;:)\]}]?$)");
     static const QRegularExpression names(
         R"((?:Link|Hom|Ker|ker|dim|det|sin|cos|tan|log|exp|lim|rank|Int)(?=[(\[{A-Z]|$)|\b[xyzuvw][ijklmnpqr]{2}\b)");
-    static const QRegularExpression splitCall(R"(^(?![aI]$)\p{L}\d*$)");
+    static const QRegularExpression splitCall(R"(^(?![aIи]$)\p{L}\d*$)");
     const auto &seed=words[first];
     QString expected;
     QChar previous;
@@ -162,6 +163,59 @@ InlineExpression surroundingExpression(const QVector<core::OcrWord> &words, int 
         if (last>=anchor && last>first) return {first,last};
     }
     return {anchor,anchor};
+}
+
+bool completeFallbackExpression(const QString &latex, int components, int words)
+{
+    // The local fallback supplies no confidence. A cropped table, an
+    // unfinished relation or an ordinary word in a math font is not
+    // enough evidence to replace a page's existing text.
+    static const QRegularExpression environment(R"(\\(?:begin|end|text)\s*\{|\\operatorname\*?\{[^{}]+\}\s*[.,;:]?$)");
+    static const QRegularExpression style(
+        R"(\\(?:mathrm|mathbf|mathcal|mathfrak|mathbb|mathsf|mathit|boldsymbol|textbf|textit|cal|bf|rm|it|operatorname|textstyle|scriptstyle|displaystyle|quad|qquad|big[lrm]?)\b\*?)");
+    static const QRegularExpression reference(R"(^(?:\d+(?:\.\d+)*(?:\([a-z0-9]\))?|\(\d+\))$)");
+    static const QRegularExpression unfinished(
+        R"(\\(?:(?:cos|sin|tan|ln|log|lim|dim|exp|mid|sqrt|frac|sim)\b|(?:int|sum|prod)(?![a-zA-Z])(?:\s*[_^]\s*\{[^{}]*\}){0,2})[}.,;:\s~]*$)");
+    static const QRegularExpression math(
+        R"([=+*/_^'′<>()\[\]{}≠≤≥→↦≈≅≡∈∉⊂⊆∪∩·×±∼≃≐−-]|\d\\|\|.+\|)");
+    static const QRegularExpression formulaCommand(
+        R"(\\(?:frac|sqrt|sum|int|lim|infty|sin|cos|tan|exp|log|ln|prime|prod|partial|nabla|Delta)\b)");
+    // On small fragments the unscored reader can invent stacked labels,
+    // a row break or a change of type size to explain adjacent text.
+    // Inline fractions often have a legitimate explicit size.
+    static const QRegularExpression fragment(
+        R"(\\(?:stackrel|overset|underset)\b|\\(?:scriptscriptstyle|scriptstyle|textstyle)\b(?!\s*\{?\s*\\(?:[td]?frac|binom)\b)|\\(?:[0-9\\]|$))");
+    if (latex.isEmpty() || latex.contains(environment) || latex.contains(unfinished) || latex.contains(fragment))
+        return false;
+    const auto unstyled=QString(latex).remove(style);
+    QString surface=visibleOperators(unstyled).remove('~');
+    static const QRegularExpression prose(R"(^(?:\p{L}\.){2}(?=.)|·{4,}|(?:^|·)lim[.,;:]*$)");
+    if (surface.contains(prose)) return false;
+    while (!surface.isEmpty() && QStringLiteral(".,;:").contains(surface.back())) surface.chop(1);
+    if (surface.isEmpty() || surface.contains(reference) || (!surface.contains(math) && !unstyled.contains(formulaCommand)) ||
+        (binary+QStringLiteral("=+*/.,;:^_")).contains(surface.front()) ||
+        (binary+QStringLiteral("=+-*/^_")).contains(surface.back())) return false;
+    if (components>=0) {
+        // Even cursive letters can only account for a few symbols per
+        // connected component. Count TeX commands before joining groups.
+        static const QRegularExpression commands(R"(\\[a-zA-Z]+)");
+        static const QRegularExpression spacing(R"(\\(?:left|right)\b|\\[,;!: ])");
+        static const QRegularExpression groups(R"([\s{}~_^])");
+        static const QRegularExpression font(R"(\\(?:mathfrak|mathcal|mathbb|mathbf|boldsymbol|textbf|bf|cal)\b)");
+        const auto symbols=QString(unstyled).remove(spacing).replace(commands,"X").remove(groups);
+        if (symbols.size()>std::max(9,3*components) || (components==1 && symbols.size()>2) ||
+            (components<=5 && symbols.size()<=3 && latex.contains(font)) ||
+            (words>=3 && symbols.size()<words)) return false;
+    }
+    QString expected;
+    for (QChar c : surface) {
+        if (delimiter(c,expected)) continue;
+        // Half-open intervals use a square bracket on only one side.
+        if (expected.isEmpty() || !surface.contains(',') ||
+            !((c==')' && expected.back()==']') || (c==']' && expected.back()==')'))) return false;
+        expected.chop(1);
+    }
+    return expected.isEmpty() && surface.count('|')%2==0;
 }
 
 bool preservesInlineStructure(const QString &native, const QString &latex)

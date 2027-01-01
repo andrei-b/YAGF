@@ -60,7 +60,7 @@ QStringList tableHeaders(const QString &text, const QJsonArray &layout, int posi
 
 std::optional<core::OcrPage> markInlineFormula(QWidget *parent, const core::OcrPage &page,
     int wordIndex, int start, int length, const QImage &image, QRect crop,
-    const processing::OcrService &service, const QString &path, bool unicode, QString &aiToken)
+    const processing::OcrService &service, const core::DocumentPageSource &source, bool unicode, QString &aiToken)
 {
     const auto &word = page.words.at(wordIndex);
     const auto original = core::formulaSourceText(word);
@@ -278,12 +278,12 @@ std::optional<core::OcrPage> markInlineFormula(QWidget *parent, const core::OcrP
         options.historyCoordinates = page.coordinates;
         const auto settings = targetSettings();
         options = processing::croppedOcrOptions(options, crop);
-        watcher.setFuture(QtConcurrent::run([service, path, settings, options, input=image.copy(crop),
+        watcher.setFuture(QtConcurrent::run([service, source, settings, options, input=image.copy(crop),
                                               token=stop.get_token()]() mutable -> Reading {
             auto engine = processing::makeInlineFormulaEngine(service);
             if (!engine) return std::unexpected(processing::OcrError{engine.error()});
             options.history = std::make_shared<processing::RecognitionRecorder>(
-                processing::recognitionSourceHash(path, token), settings);
+                processing::recognitionSourceHash(source.path, token), settings, source.page);
             return (*engine)->recognize(input, options, token);
         }));
     });
@@ -322,7 +322,7 @@ std::optional<core::OcrPage> markInlineFormula(QWidget *parent, const core::OcrP
     target.readingEngine.clear();
     if (history.runs.isEmpty()) {
         const auto settings = targetSettings();
-        processing::RecognitionRecorder recorder(processing::recognitionSourceHash(path, {}), settings);
+        processing::RecognitionRecorder recorder(processing::recognitionSourceHash(source.path, {}), settings, source.page);
         processing::OcrOptions options;
         options.pageNumber = page.number;
         options.historyCoordinates = page.coordinates;

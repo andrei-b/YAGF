@@ -122,6 +122,8 @@ add_library(yagf_ocr STATIC
     src/processing/compactassignment.h
     src/processing/smartblocks.cpp src/processing/smartblocks.h
     src/processing/pageformulas.cpp src/processing/pageformulas.h
+    src/processing/pageequations.cpp src/processing/pageformulaverification.cpp
+    src/processing/pageformulaink.cpp src/processing/pageformulaink.h
     src/processing/inlinesymbols.cpp src/processing/inlinesymbols.h
     src/processing/pagesymbols.cpp src/processing/pagesymbols.h
     src/processing/bookglyphmodel.cpp src/processing/bookglyphmodel.h
@@ -234,7 +236,7 @@ install(DIRECTORY examples/ DESTINATION ${CMAKE_INSTALL_DATADIR}/doc/yagf2/examp
         FILES_MATCHING PATTERN "*.md" PATTERN "*.json" PATTERN "*.png" PATTERN "*.pdf")
 install(FILES tests/data/math/equations.pdf
         DESTINATION ${CMAKE_INSTALL_DATADIR}/doc/yagf2/tests/data/math)
-install(FILES tools/jetson_metrics.py
+install(FILES tools/jetson_metrics.py tools/fastimr_book.py tools/fastimr_ocr.py tools/math_ocr.py
         DESTINATION ${CMAKE_INSTALL_DATADIR}/yagf2/tools)
 install(DIRECTORY service/
         DESTINATION ${CMAKE_INSTALL_DATADIR}/yagf2/service
@@ -317,7 +319,11 @@ if(BUILD_TESTING)
     target_link_libraries(formulagrowth_tests PRIVATE yagf_imaging Qt6::Test)
     target_compile_definitions(formulagrowth_tests PRIVATE MATH_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/data/math")
     add_test(NAME formulagrowth_tests COMMAND formulagrowth_tests)
-    qt_add_executable(smartblocks_tests tests/smartblocks_tests.cpp)
+    qt_add_executable(pageformulas_tests tests/pageformulas_tests.cpp tests/scanfixture.h)
+    target_link_libraries(pageformulas_tests PRIVATE yagf_ocr Qt6::Test)
+    add_test(NAME pageformulas_tests COMMAND pageformulas_tests)
+    set_tests_properties(pageformulas_tests PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+    qt_add_executable(smartblocks_tests tests/smartblocks_tests.cpp tests/scanfixture.h)
     target_link_libraries(smartblocks_tests PRIVATE yagf_ocr Qt6::Test)
     add_test(NAME smartblocks_tests COMMAND smartblocks_tests)
     set_tests_properties(smartblocks_tests PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")

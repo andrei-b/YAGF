@@ -59,7 +59,7 @@ approve corrections before exporting your document.
 | **Surya** | Text, mathematics, ordered layout blocks, and tables | Optional OCR service |
 | **Kraken** | Text OCR with a selected recognition model | Optional OCR service |
 | **Rapid LaTeX OCR** | Formula images to LaTeX | Optional local Python runtime |
-| **FastIMR 0.6.0** | Printed equations, matrices and equation systems to LaTeX | Optional local CPU reader |
+| **FastIMR 0.7.0** | Printed equations, matrices and equation systems to LaTeX | Optional local CPU reader |
 | **PP-FormulaNet_plus-L** | Dedicated formula recognition | Optional formula-only worker |
 | **PP-DocLayoutV3** | AI page-region detection | Optional layout worker |
 | **Adapted native OCR profiles** | Tesseract, Kraken, and configured PaddleOCR training/inference profiles | Native training worker |
@@ -143,26 +143,28 @@ for AirScan discovery, `sane-airscan`; DjVu uses `djvulibre-bin`; PDF/A uses
 
 ### FastIMR for printed equations
 
-For inline and standalone formulas, install [FastIMR 0.6.0](https://github.com/andrei-b/fastimr/tree/v0.6.0)
+For inline and standalone formulas, install [FastIMR 0.7.0](https://github.com/andrei-b/fastimr/tree/v0.7.0)
 in the local math OCR environment.
 
 ```sh
 math_env="${XDG_DATA_HOME:-$HOME/.local/share}/yagf2/math-ocr/venv"
 test -x "$math_env/bin/python" || python3 -m venv "$math_env"
 "$math_env/bin/python" -m pip install --upgrade \
-  "https://github.com/andrei-b/fastimr/archive/refs/tags/v0.6.0.zip"
+  "https://github.com/andrei-b/fastimr/archive/refs/tags/v0.7.0.zip"
 ```
 
-FastIMR 0.5.0 also works. It uses its scientific reader for longer inline expressions.
+Version 0.7.0 includes the shared print classifier and
+[book profiles](docs/benchmarks/book-glyphs.md#reviewed-formula-profiles).
+Each profile can learn script proportions and fit two small layers
+from a book's reviewed examples. FastIMR 0.5.0 also works for basic
+recognition and uses its scientific reader for longer inline expressions.
 
-The shared print classifier and expanded book profiles require the
-updated FastIMR source or a wheel built from it. To use a checkout next
-to YAGF, run the following from the YAGF repository root after setting
-up the Python environment above.
+To install from a checkout next to YAGF, run the following from the
+YAGF repository root after setting up the Python environment above.
 
 ```sh
 "$math_env/bin/python" -m pip install --upgrade ../fastimr
-"$math_env/bin/python" -c 'from fastimr import BookReader, InlineVerifier; assert hasattr(InlineVerifier, "printed")'
+"$math_env/bin/fastimr" --version
 ```
 
 For a separate environment, set `YAGF_FASTIMR_PYTHON` to the absolute path
@@ -173,7 +175,7 @@ that support formula recognition.
 
 - **Original inline reader** uses the bundled script reader and local formula
   OCR. It works without FastIMR.
-- **FastIMR 0.6.0 · Inline** reads expressions such as arrows and products
+- **FastIMR 0.7.0 · Inline** reads expressions such as arrows and products
   and uses a separate reader for short scripts. YAGF checks script
   suggestions against other text in the book. It also accepts high-confidence
   short calls and variable lists such as `F(x)` and `Y,Z,V` on wider crops.
@@ -183,7 +185,7 @@ that support formula recognition.
   For uncertain scripts, the book dictionary can confirm a candidate using
   one reviewed example or two independent matches on other pages. These
   corrections do not train the dictionary.
-- **FastIMR 0.6.0 · Full formulas** checks the layout for multiple lines,
+- **FastIMR 0.7.0 · Full formulas** checks the layout for multiple lines,
   fractions and matrices first. The expression reader handles arrows,
   blackboard-bold letters and indexed operators. Scientific and ordinary
   line readers handle the remaining equations. Unresolved crops with ink
@@ -220,7 +222,7 @@ stay unchanged.
 
 For recurring misreadings such as a printed `α` read as `a`, build a
 [local profile](docs/benchmarks/book-glyphs.md#reviewed-formula-profiles)
-from reviewed project crops or native DjVu regions. This optional reader
+from reviewed project crops, native DjVu regions or indexed JP2 pages. This optional reader
 selects a profile by source fingerprint and excludes examples from the
 page being recognized. To make profiles available to your desktop
 launcher, put the private profile JSON files in
@@ -230,7 +232,7 @@ The bundled paired reader also uses `inline-detail.onnx` to check small
 letters at two ink thresholds. A script correction must already be among
 the reader's candidates and agree with the printed position.
 
-FastIMR 0.6.0 can retry long chains with missing operators and check
+FastIMR 0.7.0 can retry long chains with missing operators and check
 uncertain terms in nested displays using a model trained on whole formulas.
 Its glyph classifier checks Fraktur, blackboard bold and calligraphic
 letters, short operators and dotted exponents. Earlier wheels still work

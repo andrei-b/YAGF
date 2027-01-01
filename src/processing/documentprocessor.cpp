@@ -48,17 +48,50 @@ struct InlineRender {
     std::once_flag attempted;
     QImage pixels;
 };
+}
 
-void prepareInlineDetail(OcrOptions &options, const QImage &input, const QString &path, int page)
+void prepareInlineDetail(OcrOptions &options, const QImage &input, const QString &path, int page,
+                         const core::PreprocessSettings &settings, int dpi)
 {
-    const auto size = input.size() * 2;
-    if (qint64(size.width()) * size.height() > 24000000) return;
+    if (input.isNull() || qint64(input.width())*input.height()>6000000) return;
+    QSize source = input.size();
+    QTransform mapping;
+    if (!settings.isIdentity()) {
+        // Recreate only rotations. Rendering the raw source after
+        // restoration, dewarping or noise removal can reinstate marks
+        // the user removed. Never guess a missing source geometry.
+        auto other = settings;
+        other.quarterTurns = 0;
+        other.deskewDegrees = 0;
+        const auto &geometry = options.historyCoordinates;
+        if (!other.isIdentity() || geometry.sourceFrame != "original" || !geometry.validate()
+                || geometry.outputSize() != input.size() || geometry.steps.isEmpty()) return;
+        const int first = geometry.steps.first().operation == "render" ? 1 : 0;
+        if (first == geometry.steps.size()) return;
+        source = geometry.steps[first].inputSize.toSize();
+        if (source.isEmpty() || qint64(source.width())*source.height()>6000000) return;
+        const auto expected = ImageProcessor::coordinatePipeline(source, settings);
+        if (!expected || expected->steps != geometry.steps.sliced(first)) return;
+        // The normal raster may have a one-pixel margin from rounding
+        // after deskew. Preserve its exact translation at the new pitch.
+        mapping.scale(.5, .5);
+        for (const auto &step : expected->steps) mapping *= step.projective;
+        mapping *= QTransform::fromScale(2., 2.);
+    }
+    const auto size = source * 2;
+    // ddjvu rounds page dimensions when it subsamples a page. Forcing a
+    // 300 dpi scan into twice the rounded 150 dpi dimensions interpolates
+    // even the sharp original strokes. Ask for the physical pitch first.
+    const int pitch=pageSourceKind(path)==PageSourceKind::DjVu && (dpi==150 || dpi==200) ? 2*dpi : 0;
     options.inlineOriginal = input;
-    options.inlineDetail = [cache=std::make_shared<InlineRender>(), path, page, size](std::stop_token stop) {
+    options.inlineDetail = [cache=std::make_shared<InlineRender>(), path, page, size, mapping,
+                            pitch, output=input.size()*2](std::stop_token stop) {
         std::call_once(cache->attempted, [&] {
             QTemporaryDir dir;
             if (!dir.isValid() || stop.stop_requested()) return;
-            const auto render = pagePreviewCommand(path, page, dir.filePath("detail"), size, QRect({},size));
+            const auto prefix=dir.filePath("detail");
+            const auto render = pitch ? pageRenderCommand(path, page, prefix, false, pitch) :
+                                        pagePreviewCommand(path, page, prefix, size, QRect({},size));
             QProcess process;
             process.start(render.program, render.arguments);
             QElapsedTimer timer;
@@ -72,11 +105,29 @@ void prepareInlineDetail(OcrOptions &options, const QImage &input, const QString
             }
             if (process.exitStatus()!=QProcess::NormalExit || process.exitCode()!=0) return;
             QImageReader reader(render.outputPath);
-            if (reader.size()==size) cache->pixels=reader.read().convertToFormat(QImage::Format_Grayscale8);
+            const auto actual=reader.size();
+            const int rounding=pitch ? 4 : 0;
+            if (actual.isEmpty() || std::abs(actual.width()-size.width())>rounding ||
+                std::abs(actual.height()-size.height())>rounding || stop.stop_requested()) return;
+            auto raw=reader.read().convertToFormat(QImage::Format_Grayscale8);
+            if (raw.size()!=actual) return;
+            if (actual!=size) raw=raw.scaled(size, Qt::IgnoreAspectRatio, Qt::FastTransformation);
+            if (mapping.isIdentity()) {
+                cache->pixels=std::move(raw);
+                return;
+            }
+            cache->pixels=QImage(output,QImage::Format_Grayscale8);
+            if (cache->pixels.isNull()) return;
+            cache->pixels.fill(Qt::white);
+            QPainter painter(&cache->pixels);
+            // Avoid greying a one-pixel fraction rule into the paper
+            // when rotating the sampled ink of a DjVu page.
+            painter.setRenderHint(QPainter::SmoothPixmapTransform, !pitch);
+            painter.setTransform(mapping);
+            painter.drawImage(0,0,raw);
         });
         return cache->pixels;
     };
-}
 }
 
 // Compare the processed pixels, excluding any uninitialized scanline padding.
@@ -724,7 +775,8 @@ void DocumentProcessor::startOcrImage(const QString &path, const QImage &image,
             preprocessing = layout->page.preprocessing;
             sourceSize = raw.size();
         } else protectCorrections(layoutBase);
-        options.history=std::make_shared<RecognitionRecorder>(recognitionSourceHash(sourcePath,token),core::preprocessingEvidence(preprocessing,dpi));
+        options.history=std::make_shared<RecognitionRecorder>(recognitionSourceHash(sourcePath,token),
+            core::preprocessingEvidence(preprocessing,dpi),sourceNumber);
         auditInput=input;
         auditPage.id=QStringLiteral("page-%1").arg(options.pageNumber);auditPage.number=options.pageNumber;
         auditPage.width=inputSize.width();auditPage.height=inputSize.height();
@@ -752,9 +804,10 @@ void DocumentProcessor::startOcrImage(const QString &path, const QImage &image,
             input.setDotsPerMeterX(qRound(dpi / 0.0254));
             input.setDotsPerMeterY(qRound(dpi / 0.0254));
         }
-        if (pagedSource && region.isEmpty() && preprocessing.isIdentity() && options.refineInlineScripts &&
-            selectedInlineService && selectedInlineService->provider=="fastimr")
-            prepareInlineDetail(options,input,sourcePath,sourceNumber);
+        if (pagedSource && region.isEmpty() && options.refineInlineScripts &&
+            (selectedFormulaService.provider=="fastimr" ||
+             (selectedInlineService && selectedInlineService->provider=="fastimr")))
+            prepareInlineDetail(options,input,sourcePath,sourceNumber,preprocessing,dpi);
         QVector<QRegion> comparisonAreas;
         QImage comparisonImage=input;
         if (selected.isEmpty()) {

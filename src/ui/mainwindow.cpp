@@ -4858,7 +4858,7 @@ void MainWindow::markSelectedInlineFormula(QRect crop)
     if (crop.isEmpty()) crop = page->words[index].bounds;
     auto edited = markInlineFormula(this, *page, index, start, length, displayedPageImage(), crop,
                                     processor.inlineFormulaService().value_or(processing::localFormulaService()),
-                                    originalPath, document.unicodeFormulas, aiReviewToken);
+                                    document.sourceForPage(page->number), document.unicodeFormulas, aiReviewToken);
     if (!edited) return;
     undoStack.push(new ReplacePageCommand(document, currentPage, std::move(*edited), tr("Mark as inline formula")));
     updateSelection({index});

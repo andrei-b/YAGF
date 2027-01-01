@@ -4,6 +4,7 @@
 #include "inlinemathreader.h"
 
 #include <QRegularExpression>
+#include <QSet>
 #include <algorithm>
 #include <cmath>
 
@@ -33,7 +34,7 @@ QVector<QRect> callLetters(const QImage &gray, QRect box, const QString &text)
 
 // Use the complete right-hand ink, including a detached one-pixel dot. A
 // connected-component filter alone often discards the dot on an i or j.
-Pair split(const QImage &gray, QRect area)
+Pair split(const QImage &gray, QRect area, bool allowTucked=false)
 {
     if (!gray.rect().contains(area) || area.height()<8 || area.height()>240 ||
         area.width()>3*area.height()) return {};
@@ -48,8 +49,10 @@ Pair split(const QImage &gray, QRect area)
             base.left()>area.left()+1) continue;
         // A separate stop, another index or a second baseline letter
         // makes this an unsafe two-glyph crop.
-        if (parts[1].left()<base.right() || parts[1].left()-base.right()>.5*base.height()+1) continue;
-        const auto mark=inkBox(gray,QRect(QPoint(base.right()+1,area.top()),area.bottomRight()));
+        const int gap=parts[1].left()-base.right();
+        if (gap>.5*base.height()+1) continue;
+        if (gap<0 && (!allowTucked || parts.size()!=2 || gap<-.2*base.height())) continue;
+        const auto mark=gap<0 ? parts[1] : inkBox(gray,QRect(QPoint(base.right()+1,area.top()),area.bottomRight()));
         const double h=base.height();
         if (mark.height()<4 || mark.width()<2 || mark.width()>1.12*h ||
             mark.height()<.28*h || mark.height()>1.04*h ||
@@ -179,7 +182,7 @@ void BookGlyphModel::learn(int page, const QImage &gray, const core::OcrWord &w)
         (!w.reviewed && (w.confidence<90 || w.confidence>100 || w.text!=w.originalText ||
             !w.alternative.text.isEmpty() || w.readingEngine==inlineMathEngine ||
             w.readingEngine=="fastimr-book"))) return;
-    const auto add=[&](QChar c, QRect box, bool small) {
+    const auto add=[&](QChar c, QRect box, bool small, QRect base={}, QChar role={}) {
         if (!c.isLetterOrNumber() || box.height()<(small ? 5 : 8) || box.width()<2 ||
             box.width()>1.6*box.height() || (!samples.contains(c) && samples.size()>=128)) return;
         auto &group=samples[c];
@@ -198,7 +201,8 @@ void BookGlyphModel::learn(int page, const QImage &gray, const core::OcrWord &w)
         }
         auto ink=gray.copy(box);
         if (ink.height()>36) ink=ink.scaledToHeight(36,Qt::SmoothTransformation);
-        pool.append({page,box,std::move(ink),w.fontFamily,w.bold,w.italic,w.reviewed});
+        pool.append({page,box,std::move(ink),w.fontFamily,w.bold,w.italic,w.reviewed,
+                     base.height(),box.bottom()-base.bottom(),role});
     };
     if (w.layoutBlock || !w.latexText.isEmpty() || !w.scripts.isEmpty()) {
         QChar base, role, index;
@@ -233,7 +237,7 @@ void BookGlyphModel::learn(int page, const QImage &gray, const core::OcrWord &w)
         const auto pair=split(gray,w.bounds);
         if (pair.role!=role) return;
         add(base,pair.base,false);
-        add(index,pair.mark,true);
+        add(index,pair.mark,true,pair.base,role);
         return;
     }
     // Require a one-to-one mapping for native letters. Ligatures, broken
@@ -258,13 +262,41 @@ void BookGlyphModel::learn(int page, const QImage &gray, const core::OcrWord &w)
     for (int i=0;i<parts.size();++i) add(w.text[i],parts[i],false);
 }
 
+bool BookGlyphModel::fitsBookScript(QRect base, QRect mark, QChar role, int page,
+                                     const core::OcrWord &word) const
+{
+    const auto height=double(base.height());
+    const auto offset=mark.bottom()-base.bottom();
+    QSet<int> pages;
+    for (const auto &group : samples) {
+        for (const auto &ref : group.small) {
+            if (ref.page==page || ref.role!=role || ref.baseHeight<=0 ||
+                ref.bold!=word.bold || ref.italic!=word.italic ||
+                (!ref.family.isEmpty() && !word.fontFamily.isEmpty() && ref.family!=word.fontFamily)) continue;
+            const auto scale=height/ref.baseHeight;
+            if (std::abs(scale*ref.box.width()-mark.width())>.16*height+1 ||
+                std::abs(scale*ref.box.height()-mark.height())>.10*height+1 ||
+                std::abs(scale*ref.baselineOffset-offset)>.08*height+1) continue;
+            pages.insert(ref.page);
+            if (pages.size()>=4) return true;
+        }
+    }
+    return false;
+}
+
 BookGlyphModel::Match BookGlyphModel::match(const QImage &gray, QRect bounds, int page,
                                            const core::OcrWord &word) const
 {
     if (page<=0 || empty() || word.reviewed || gray.format()!=QImage::Format_Grayscale8) return {};
-    const auto pair=split(gray,bounds);
+    const auto pair=split(gray,bounds,true);
     if (pair.role.isNull()) return {};
-    return classify(gray,pair.mark,pair.role,page,word);
+    if (pair.mark.left()>=pair.base.right()) return classify(gray,pair.mark,pair.role,page,word);
+    // An index can tuck under the right side of an italic capital.
+    // Require two disconnected components, independent observations
+    // of this print size and offset, and a verified glyph match.
+    if (!fitsBookScript(pair.base,pair.mark,pair.role,page,word)) return {};
+    const auto vote=classify(gray,pair.mark,pair.role,page,word);
+    return vote.strong || vote.reviewedMatch ? vote : Match{};
 }
 
 BookGlyphModel::Match BookGlyphModel::classify(const QImage &gray, QRect box, QChar role, int page,

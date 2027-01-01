@@ -45,8 +45,8 @@ struct OcrOptions {
     bool historyNativeCall=false;
     bool refineInlineScripts = true;
     std::shared_ptr<const BookSubscripts> inlineBook;
-    // Optional source render at twice the input resolution. Only use where
-    // the OCR image still matches the unprocessed page, including its masks.
+    // Optional source render aligned with the OCR page at twice its pitch.
+    // Apply exclusions relative to inlineOriginal before sharing a crop.
     QImage inlineOriginal;
     std::function<QImage(std::stop_token)> inlineDetail;
 };
