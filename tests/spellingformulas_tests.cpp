@@ -388,6 +388,142 @@ private slots:
         QCOMPARE(selected(true),(QVector<int>{16,17}));
     }
 
+    void narrowSignFollowsInkWithoutTakingAdjacentLetters()
+    {
+        auto p=page({word("Qenc",10),word("=",59),word("@",91,16),word("A.",103)},"zz_ZZ");
+        p.words[0].bounds={10,10,41,21};
+        p.words[0].scripts={{1,3,{.42,.55,.58,.45},core::ScriptPosition::Subscript}};
+        p.words[1].bounds={59,18,17,6};
+        p.words[2].bounds={91,16,5,11};
+        p.words[3].bounds={103,10,19,20};
+        auto scan=image(p);
+        QPainter ink(&scan);
+        ink.fillRect(83,15,14,12,Qt::black);
+        ink.end();
+        auto candidate=[&]() -> QRect {
+            for (const auto &check:processing::spellingCandidates(p,scan,{},{},true))
+                if (check.index==2) return check.symbol;
+            return {};
+        };
+        QCOMPARE(candidate(),QRect(83,15,14,12));
+        p.words[3].text=p.words[3].originalText="A,";
+        QCOMPARE(candidate(),QRect(83,15,14,12));
+        p.words[3].text=p.words[3].originalText="a.org";
+        QVERIFY(candidate().isEmpty());
+        p.words[3].text=p.words[3].originalText="A";
+        p.words[2].reviewed=true;
+        QVERIFY(candidate().isEmpty());
+        p.words[2].reviewed=false;
+        // A stroke continuing into the next word is not an isolated mark.
+        QPainter bridge(&scan);
+        bridge.fillRect(97,19,7,2,Qt::black);
+        bridge.end();
+        QVERIFY(candidate().isEmpty());
+    }
+
+    void sectionSquareRequiresSolidInkAndHeading()
+    {
+        auto p=page({word("1.2",10),word("@",55),word("CALCULUS",75)},"eng");
+        p.words[0].bounds={10,10,29,18};
+        p.words[1].bounds={55,10,8,17};
+        p.words[2].bounds={75,10,115,18};
+        auto scan=image(p);
+        QPainter ink(&scan);
+        ink.fillRect(48,10,17,17,Qt::black);
+        ink.end();
+        auto heading=p;
+        processing::refinePageSymbols(heading,scan);
+        QCOMPARE(heading.words[1].text,"■");
+        QCOMPARE(heading.words[1].bounds,QRect(48,10,17,17));
+        auto text=p;
+        text.words[0].text=text.words[0].originalText="name";
+        processing::refinePageSymbols(text,scan);
+        QCOMPARE(text.words[1].text,"@");
+        QPainter hole(&scan);
+        hole.fillRect(51,14,8,8,Qt::white);
+        hole.end();
+        processing::refinePageSymbols(p,scan);
+        QCOMPARE(p.words[1].text,"@");
+    }
+
+    void sigmaProductProtectsLatinLettersAndHandles()
+    {
+        auto p=page({word("x",10),word("=",32),word("oA,",57),word("where",115)},"zz_ZZ");
+        p.words[0].bounds={10,10,14,21};
+        p.words[1].bounds={32,18,17,6};
+        p.words[2].bounds={57,10,42,21};
+        auto scan=image(p);
+        QPainter ink(&scan);
+        ink.fillRect(p.words[2].bounds,Qt::white);
+        ink.fillRect(57,16,13,13,Qt::black);
+        ink.fillRect(60,19,7,7,Qt::white);
+        ink.fillRect(78,10,14,19,Qt::black);
+        ink.fillRect(95,26,4,5,Qt::black);
+        ink.end();
+        auto candidate=[&]() -> QRect {
+            for (const auto &check:processing::spellingCandidates(p,scan,{},{},true))
+                if (check.index==2) return check.symbol;
+            return {};
+        };
+        // A genuine o has no projecting arm, even following an equals sign.
+        QVERIFY(candidate().isEmpty());
+        QPainter arm(&scan);
+        arm.fillRect(66,16,8,2,Qt::black);
+        arm.end();
+        for (const auto *token:{"oA,","OA,","GA,","@A,"}) {
+            p.words[2].text=p.words[2].originalText=token;
+            QCOMPARE(candidate(),QRect(57,16,17,13));
+        }
+        p.words[0].text=p.words[0].originalText="handle";
+        QVERIFY(candidate().isEmpty());
+        p.words[0].text=p.words[0].originalText="x";
+        p.words[1].line=2;
+        QVERIFY(candidate().isEmpty());
+        p.words[1].line=1;
+        p.words[2].reviewed=true;
+        QVERIFY(candidate().isEmpty());
+    }
+
+    void letterLabelRequiresLoweredInkAndLocalBaseline()
+    {
+        auto p=page({word("In",5),word("this",55),word("Qenc",105),word("is",162)},"eng");
+        for (auto &w:p.words) w.bounds.setHeight(17);
+        p.words[2].bounds={105,10,41,21};
+        auto scan=image(p);
+        QPainter ink(&scan);
+        ink.fillRect(p.words[2].bounds,Qt::white);
+        ink.fillRect(105,10,15,21,Qt::black); // capital with a descending tail
+        ink.fillRect(122,21,24,10,Qt::black); // three joined small letters
+        ink.end();
+        auto math=p;
+        processing::refinePageSymbols(math,scan);
+        QCOMPARE(math.words[2].htmlText(),"Q<sub>enc</sub>");
+        QCOMPARE(math.words[2].scripts[0].imageBox(math.words[2].bounds),QRect(122,21,24,10));
+        auto partial=p;
+        partial.words[2].scripts={{1,1,{.42,.55,.18,.45},core::ScriptPosition::Subscript}};
+        processing::refinePageSymbols(partial,scan);
+        QCOMPARE(partial.words[2].htmlText(),"Q<sub>enc</sub>");
+        auto power=p;
+        power.words[2].scripts={{1,1,{.42,.05,.18,.45},core::ScriptPosition::Superscript}};
+        processing::refinePageSymbols(power,scan);
+        QCOMPARE(power.words[2].htmlText(),"Q<sup>e</sup>nc");
+        auto isolated=p;
+        isolated.words={isolated.words[2]};
+        processing::refinePageSymbols(isolated,scan);
+        QVERIFY(isolated.words[0].scripts.isEmpty());
+        auto reviewed=p;
+        reviewed.words[2].reviewed=true;
+        processing::refinePageSymbols(reviewed,scan);
+        QVERIFY(reviewed.words[2].scripts.isEmpty());
+        p.words[2].text=p.words[2].originalText="Here";
+        QPainter prose(&scan);
+        prose.fillRect(122,16,24,11,Qt::black);
+        prose.fillRect(122,27,24,4,Qt::white);
+        prose.end();
+        processing::refinePageSymbols(p,scan);
+        QVERIFY(p.words[2].scripts.isEmpty());
+    }
+
     void explicitInlineReaderScansFirstPageWithoutExistingBlocks()
     {
         const auto text=page({word("Hello",20),word("world",75)},"eng");
@@ -437,7 +573,7 @@ for i,(l,t,r,b) in enumerate(json.load(open(sys.argv[3]))):
     row={'box':[l,t,r-l,b-t]}
     if i in ids:
         row.update(text={10:r'\in',55:r'\in',100:r'\beta',145:r'\rho',190:'xx',245:r'\infty',305:r'\phi',
-                         65:r'\theta',155:r'\sigma'}[l],
+                         65:r'\theta',155:r'\sigma',320:r'\alpha'}[l],
                    mode='inline' if l==145 else 'symbol',confidence=.94 if l==100 else .99)
     else:
         row.update(error='no reading')
@@ -450,21 +586,33 @@ print(json.dumps(answers))
                      word("$",100,40,2),word("§",145,40,2),word("£",190,40,2),word("@",245,40,2),
                      word("f(@)",280,70,3),word("@",355,70,3),
                      word("when",10,100,4),word("6",65,100,4),word("and",100,100,4),word("0",155,100,4),
-                     word("are",195,100,4),word("O",240,100,4),word("zero",280,100,4)},"zz_ZZ");
+                     word("are",195,100,4),word("O",240,100,4),word("zero",280,100,4),
+                     word("@’",320,100,4),word("@’",360,100,4)},"zz_ZZ");
         for (auto &w:p.words) w.bounds.setSize(QSize(12,16));
+        p.words[7].bounds={253,45,5,11};
+        p.words[7].sourceBoxes={p.words[7].bounds};
         p.words[8].bounds.setWidth(50);
+        for (int i : {17,18}) p.words[i].bounds.setSize(QSize(25,26));
+        p.words[17].scripts={{1,1,{.70,0,.30,.40},core::ScriptPosition::Superscript}};
         auto scan=image(p);
         QPainter ink(&scan);
+        ink.fillRect(245,45,14,11,Qt::black);
         ink.fillRect(p.words[8].bounds,Qt::white);
         for (int x : {280,294,305,322}) ink.fillRect(x,70,7,16,Qt::black);
         for (int x : {65,155,240}) {
             ink.fillRect(x+2,102,8,12,Qt::white);
             if (x!=240) ink.fillRect(x,107,12,2,Qt::black);
         }
+        for (int x : {320,360}) {
+            ink.fillRect(x,100,25,26,Qt::white);
+            ink.fillRect(x,110,15,16,Qt::black);
+            for (int y=0;y<10;++y)
+                ink.fillRect(x+21-(x==320 ? y/3 : 0),100+y,3,1,Qt::black);
+        }
         ink.end();
         QVector<int> round;
         for (const auto &check : processing::spellingCandidates(p,scan,{},{},true))
-            if (check.index>=10 && !check.symbol.isEmpty()) round.append(check.index);
+            if (check.index>=10 && check.index<17 && !check.symbol.isEmpty()) round.append(check.index);
         QCOMPARE(round,(QVector<int>{11,13}));
         Reader engine(Reader::Backend::FastIMRInline);
         processing::OcrOptions settings;
@@ -479,11 +627,16 @@ print(json.dumps(answers))
         QCOMPARE(p.words[5].text,"§");
         QCOMPARE(p.words[6].text,"£");
         QCOMPARE(p.words[7].text,"∞");
+        QCOMPARE(p.words[7].bounds,QRect(245,45,14,11));
+        QCOMPARE(p.words[7].sourceBoxes.first(),QRect(253,45,5,11));
         QCOMPARE(p.words[8].text,"f(ϕ)");
         QCOMPARE(p.words[9].text,"@");
         QCOMPARE(p.words[11].text,"θ");
         QCOMPARE(p.words[13].text,"0");
         QCOMPARE(p.words[15].text,"O");
+        QCOMPARE(p.words[17].text,"α′");
+        QVERIFY(p.words[17].scripts.isEmpty());
+        QCOMPARE(p.words[18].text,"@’"); // upright stroke, not a prime
     }
 
     void mixedLettersAndDigitsBypassSpellingWithoutGuessingScripts()

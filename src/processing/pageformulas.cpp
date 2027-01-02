@@ -538,6 +538,14 @@ QVector<QRegion> relationWindows(const QImage &gray, const Line &line, const QVe
                 const int gap=direction<0 ? edge.left()-p.right()-1 : p.left()-edge.right()-1;
                 if (box.isEmpty() && gap<.20*sign.height()) return QRect{};
                 if (gap>(box.isEmpty() ? 1.1*h : (arrow ? .40 : .34)*h)) break;
+                // A short space before the variable can bring the last
+                // letter of a prose word into the crop. Stop at that word
+                // boundary without clipping the variable to its OCR box.
+                if (!arrow && direction<0 && !box.isEmpty() && gap>0 &&
+                    std::ranges::any_of(words,[&](const auto &w) {
+                        return w.bounds.contains(p.center()) && w.bounds.right()<box.left() &&
+                            w.confidence>=85 && w.text.size()>=3 && w.text.back().isLetter();
+                    })) break;
                 box |= p;
                 if (box.width()>4*h || box.height()>2*h) return QRect{};
             }
@@ -545,8 +553,29 @@ QVector<QRegion> relationWindows(const QImage &gray, const Line &line, const QVe
                 return QRect{};
             return box;
         };
-        const auto left=operand(-1), right=operand(1);
-        if (left.isEmpty() || right.isEmpty()) continue;
+        const auto left=operand(-1);
+        if (left.isEmpty()) continue;
+        auto right=operand(1);
+        // The gap after a comma can be wider than the gap between
+        // operands. Keep the closing brace and any attached punctuation
+        // with the set, even when the ink walk stopped at the comma.
+        if (!arrow) {
+            for (int j=0;j+1<words.size();++j) {
+                // In "z ∈ G, {f_n(z)}" the word containing the sign
+                // may already include G. The next brace is unrelated.
+                if (!words[j].bounds.contains(sign.center()) || words[j].bounds.right()>sign.right()+.25*h ||
+                    !words[j+1].text.startsWith('{')) continue;
+                const int end=setEnumerationEnd(words,j+1);
+                if (end>=0 && words[j+1].bounds.left()-sign.right()<=1.1*h) {
+                    right={};
+                    for (int k=j+1;k<=end;++k) right|=words[k].bounds;
+                } else if (words[j+1].text.contains(',')) {
+                    right={};
+                }
+                break;
+            }
+        }
+        if (right.isEmpty()) continue;
         const auto box=left|sign|right;
         // A lowercase e can pass the shape test in some typefaces. Never
         // carve a relation out of a clear word, a price or a reference.
@@ -1054,11 +1083,11 @@ QVector<QRegion> pageFormulaWindows(const QImage &image, const QVector<OcrWord> 
 
 static bool coversInlineHint(const QImage &gray, const ImageRegion &hint, const QRegion &shape)
 {
-    // A previous layout pass can leave a mixed hint around just the
-    // fraction in a product. Reading it as a second paragraph duplicates
-    // that ink and prevents the larger expression from being checked.
+    // A previous layout or inline scan can enclose just the fraction
+    // in a product, or the right operand of a membership relation.
     const auto &b=hint.bounds;
-    if (!hint.autoDetected || hint.notText || hint.content!="mixed" || hint.detectedLabel!="inline_formula" ||
+    const bool mixed=hint.content=="mixed" && hint.detectedLabel=="inline_formula";
+    if (!hint.autoDetected || hint.notText || (!mixed && !isScannedFormula(hint)) ||
         !hint.roleOverride.isEmpty() || !hint.language.isEmpty() || !hint.parts.isEmpty() ||
         gray.format()!=QImage::Format_Grayscale8 || !gray.rect().contains(b) ||
         shape.boundingRect().width()<b.width()+.5*b.height()) return false;

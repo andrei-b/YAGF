@@ -1,5 +1,6 @@
 #include "mathocrengine.h"
 #include "pageformulas.h"
+#include "pagesymbols.h"
 #include "recognitionrecorder.h"
 #include "scanfixture.h"
 #include "smartblocks.h"
@@ -56,6 +57,92 @@ private slots:
         ink.fillRect(34,18,12,1,Qt::white);
         ink.end();
         QVERIFY(processing::pageFormulaWindows(image,source.words).isEmpty());
+    }
+
+    void membershipKeepsTheWholeSignedSet()
+    {
+        const auto raw=reading({word(1,1,{4,10,40,20},"label"),word(1,1,{54,10,6,20},"y"),
+                                word(1,1,{68,14,16,16},"€"),word(1,1,{94,7,44,25},"{—1,"),
+                                word(1,1,{150,7,27,25},"1}.")},{190,42});
+        auto image=scan(raw);
+        QPainter ink(&image);
+        // The text box clipped the left side of y. A narrow space
+        // separates it from prose and a wider space follows the comma.
+        ink.fillRect(49,10,11,20,Qt::black);
+        ink.fillRect(68,14,16,16,Qt::white);
+        ink.fillRect(68,18,2,8,Qt::black);
+        for (int y : {15,25}) ink.fillRect(69,y,3,4,Qt::black);
+        for (int y : {14,28}) ink.fillRect(72,y,12,2,Qt::black);
+        ink.fillRect(68,21,16,2,Qt::black);
+        ink.end();
+        const auto windows=processing::pageFormulaWindows(image,raw.words);
+        QCOMPARE(windows.size(),1);
+        QVERIFY(windows.front().contains(QPoint(49,18)));
+        QVERIFY(windows.front().contains(QPoint(176,18)));
+        QVERIFY(!windows.front().intersects(raw.words[0].bounds));
+
+        auto page=raw;
+        processing::refinePageSymbols(page,image);
+        QCOMPARE(page.words[2].text,"∈");
+        QCOMPARE(page.words[3].text,"{−1,");
+        const auto gray=image.convertToFormat(QImage::Format_Grayscale8);
+        // A previous scan may have saved just the first part of the set.
+        // Reuse its identity only when the new window contains all its ink.
+        QVector<core::ImageRegion> blocks{
+            {"paragraph",gray.rect(),{},false,"mixed",true,"text"},
+            {"old",{47,5,92,29},{},false,"math",true,"inline_formula_scan"}};
+        QCOMPARE(processing::reservePageFormulas(blocks,windows,gray),QVector<int>({1}));
+        QCOMPARE(blocks[1].id,"old");
+        QCOMPARE(blocks[1].shape(),windows.front());
+        auto answer=word(1,1,windows.front().boundingRect(),{});
+        answer.readingEngine="fastimr";
+        const auto accepted=[&](const QString &text) {
+            answer.text=text;
+            return processing::plausiblePageFormula(raw.words,{1,2,3,4},answer,gray);
+        };
+        QVERIFY(accepted(R"(y\in\{-1,1\}.)"));
+        QVERIFY(!accepted(R"(y\in\{1,1\}.)"));
+        QVERIFY(!accepted(R"(y\in\{-1,2\}.)"));
+        QVERIFY(!accepted(R"(y\in\{-1,1\})"));
+        QVERIFY(!accepted(R"(y\in\{-1,)"));
+        QVERIFY(!accepted(R"(y\epsilon\{-1,1\}.)"));
+        QVERIFY(!accepted(R"(\in\{-1,1\}.)"));
+
+        // A joined set name before a separate braced expression must
+        // retain its own window, even if the second expression has a comma.
+        auto joined=raw.words;
+        joined[2].bounds|=joined[3].bounds;
+        joined[2].text=joined[2].originalText="eG,";
+        joined.removeAt(3);
+        joined[3].text=joined[3].originalText="{f,(z)}";
+        const auto separate=processing::pageFormulaWindows(image,joined);
+        QVERIFY(std::ranges::any_of(separate,[](const auto &w) {
+            return w.contains(QPoint(49,18)) && w.contains(QPoint(108,20)) && !w.contains(QPoint(166,20));
+        }));
+        page=raw;
+        page.words[3].text=page.words[3].originalText="{-2.5,";
+        page.words[4].text=page.words[4].originalText="–3,+4};";
+        processing::refinePageSymbols(page,image);
+        QCOMPARE(page.words[3].text,"{−2.5,");
+        QCOMPARE(page.words[4].text,"−3,+4};");
+        for (int i=0;i<4;++i) {
+            page=raw;
+            if (i==0) page.words[4].reviewed=true;
+            if (i==1) page.words[4].line=2;
+            if (i==2) page.words[4].text="2}.";
+            if (i==3) page.words.removeLast();
+            processing::refinePageSymbols(page,image);
+            QCOMPARE(page.words[2].text,"€");
+            QCOMPARE(page.words[3].text,"{—1,");
+        }
+        // A genuine currency symbol has a second crossbar.
+        ink.begin(&image);
+        ink.fillRect(68,18,16,1,Qt::black);
+        ink.end();
+        page=raw;
+        processing::refinePageSymbols(page,image);
+        QCOMPARE(page.words[2].text,"€");
+        QCOMPARE(page.words[3].text,"{—1,");
     }
 
     void suspectFunctionIncludesItsArgument()

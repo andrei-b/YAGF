@@ -255,6 +255,40 @@ printf '1\t1\t0\t0\t0\t0\t0\t0\t50\t78\t-1\t\n5\t1\t1\t1\t1\t1\t18\t18\t14\t42\t
     assert(page.words[1].htmlText()=="S?");
 }
 
+void testSubscriptCaseUsesAdjacentLetters()
+{
+    using yagf::core::ScriptPosition;
+    yagf::core::OcrPage page;
+    for (int i=0;i<3;++i) {
+        auto &word=page.words.emplaceBack(yagf::core::OcrWord{
+            1,1,1,i+1,{10,10+30*i,40,20},"Qenc","Qenc",92});
+        word.scripts={{1,1,{.4,.6,.2,.4},ScriptPosition::Subscript},
+                      {2,1,{.6,.6,.2,.4},ScriptPosition::Subscript},
+                      {3,1,{.8,.6,.2,.4},ScriptPosition::Subscript}};
+    }
+    page.words[1].confidence=50;
+    page.words[2].scripts.last().relativeBox={.8,.4,.2,.6};
+    QImage image(70,105,QImage::Format_Grayscale8);
+    image.fill(Qt::black);
+    QTemporaryDir bin;
+    QFile script(bin.filePath("tesseract"));
+    assert(script.open(QIODevice::WriteOnly));
+    script.write(R"SH(#!/bin/sh
+i=0
+for letter in e n C e n C e n C; do
+    i=$((i+1))
+    printf '1\t%d\t0\t0\t0\t0\t0\t0\t50\t78\t-1\t\n5\t%d\t1\t1\t1\t1\t18\t18\t14\t42\t90\t%s\n' "$i" "$i" "$letter"
+done
+)SH");
+    script.close();
+    assert(script.setPermissions(QFileDevice::ReadOwner|QFileDevice::ExeOwner));
+    assert(rereadScripts(page,image,script.fileName(),bin.path(),QProcessEnvironment::systemEnvironment(),
+                         [] { return false; }));
+    assert(page.words[0].text=="Qenc" && page.words[0].originalText=="Qenc");
+    assert(page.words[1].text=="QenC");
+    assert(page.words[2].text=="QenC");
+}
+
 void testSplitNegativeExponent()
 {
     using yagf::core::ScriptPosition;
@@ -570,6 +604,7 @@ int main(int argc, char **argv)
     testGroupedScriptRun();
     testRaisedRuns();
     testTouchingPower();
+    testSubscriptCaseUsesAdjacentLetters();
     testSplitNegativeExponent();
     testInlineScriptRefinement();
     TesseractEngine engine;

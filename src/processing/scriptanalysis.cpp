@@ -263,6 +263,31 @@ bool editable(const OcrWord &w, const QImage &gray)
         gray.rect().contains(w.bounds) && core::mathTextSpans(w.text).isEmpty();
 }
 
+// In a label such as Q_enc the capital's tail can descend as far as
+// the index and the small letters can touch. Compare their whole run
+// with the surrounding prose baseline, not the bottom of the capital.
+bool loweredLabel(OcrWord &word, const QVector<Glyph> &ink, Line line)
+{
+    if (ink.size()<2 || ink.size()>word.text.size()) return false;
+    const auto base=ink.first().box;
+    const int h=line.baseline-base.top()+1;
+    if (h<11 || base.top()>=line.middle || std::abs(base.bottom()-line.baseline)>.35*h ||
+        base.width()<.35*h || base.width()>1.55*h) return false;
+    QRect label;
+    for (int j=1;j<ink.size();++j) {
+        const auto part=ink[j].box;
+        const int gap=part.left()-ink[j-1].box.right()-1;
+        if (gap<(j==1 ? 0 : -.10*h) || gap>.32*h || part.top()<line.baseline-.45*h ||
+            part.bottom()<line.baseline+.13*h || part.bottom()>line.baseline+.50*h ||
+            part.height()<.30*h || part.height()>.78*h) return false;
+        label|=part;
+    }
+    const int length=word.text.size()-1;
+    if (label.width()<.22*h*length || label.width()>.85*h*length) return false;
+    word.scripts={script(word.bounds,label,1,length)};
+    return true;
+}
+
 // Recover a single span even if OCR originally marked only the digits.
 bool nativeIndex(OcrWord &word, const QVector<Glyph> &ink, Line line)
 {
@@ -396,6 +421,7 @@ void collectScriptRuns(const core::OcrPage &page, const QImage &gray, BookSubscr
 void checkScriptLayout(core::OcrPage &page, const QImage &gray, const BookSubscripts &book, std::stop_token stop)
 {
     static const QRegularExpression possible(R"([+\-−(|\d;])");
+    static const QRegularExpression label(R"(^[A-Z][a-z]{2,4}$)");
     for (int i=0; i<page.words.size(); ++i) {
         if (stop.stop_requested()) return;
         auto &word=page.words[i];
@@ -404,13 +430,19 @@ void checkScriptLayout(core::OcrPage &page, const QImage &gray, const BookSubscr
         const bool split=i && page.words.at(i-1).text.size()==1;
         const bool product=!book.runs.isEmpty() && word.text.size()>=2 &&
             (word.confidence<65 || possible.match(word.text).hasMatch());
-        if (!split && !product && !possible.match(word.text).hasMatch()) continue;
+        const bool checkLabel=label.match(word.text).hasMatch() &&
+            !(word.scripts.size()==1 && word.scripts.first().length==word.text.size()-1);
+        const bool checkRun=split || product || possible.match(word.text).hasMatch();
+        if (!checkLabel && !checkRun) continue;
         const auto line=localLine(page,i);
         if (split) splitIndex(page,i,gray,line,book);
         if (word.text.size()<3 || word.bounds.height()<9 ||
             std::ranges::any_of(std::as_const(word.scripts),[](const auto &s){
                 return s.start==0 || s.position==ScriptPosition::Superscript;
             })) continue;
+        // The text reader may have marked only the first small letter.
+        if (checkLabel && line.baseline && loweredLabel(word,letters(gray,word.bounds,175),line)) continue;
+        if (!checkRun) continue;
         for (int threshold : {-1,90,205}) {
             const auto ink=letters(gray,word.bounds,threshold);
             if (ink.isEmpty()) continue;

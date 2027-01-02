@@ -793,7 +793,34 @@ static QSet<int> coveredFormulas(const QImage &gray, const QVector<core::ImageRe
     return covered;
 }
 
-static std::expected<core::OcrPage, OcrError> recognizeBlocks(const QImage &image, const OcrOptions &options,
+// Old projects can already have an automatically proposed strip. On a
+// full-page retry, reconsider it only when the detected frame crosses it
+// and the remaining ink is sparse. The row pass still sees all that ink.
+bool automaticFrameStrip(const core::ImageRegion &region, const QImage &gray, const QImage &clean)
+{
+    const auto &b=region.bounds;
+    if (!region.autoDetected || region.notText || !region.detectedLabel.isEmpty() ||
+        !region.language.isEmpty() || !region.roleOverride.isEmpty() || !region.parts.isEmpty() ||
+        !gray.rect().contains(b)) return false;
+    const bool tall=b.height()>3*b.width() && b.height()>.10*gray.height();
+    const bool edge=b.width()>10*b.height() && (b.top()<.03*gray.height() || b.bottom()>.97*gray.height());
+    if (!tall && !edge) return false;
+    int remaining=0;
+    bool touched=false;
+    for (int y=b.top();y<=b.bottom();++y) {
+        const auto *before=gray.constScanLine(y);
+        const auto *after=clean.constScanLine(y);
+        for (int x=b.left();x<=b.right();++x) {
+            if (before[x]>=175) continue;
+            if (after[x]>=175) touched=true;
+            else if (++remaining>.01*b.width()*b.height()) return false;
+        }
+    }
+    return touched;
+}
+
+static std::expected<core::OcrPage, OcrError> recognizeBlocks(const QImage &image, const QImage &gray,
+    QImage uncovered, const OcrOptions &options,
     QVector<core::ImageRegion> regions, bool splitOnly, std::stop_token stop, bool includeUnmarked,
     const core::OcrPage *initialReading, QStringList *warnings, IOcrEngine *textProvider, IOcrEngine *formulaProvider,
     bool readBaseline, bool parallelFormulas, const core::OcrPage *detectedFormulas, const QRegion *scanExclusions,
@@ -808,12 +835,6 @@ static std::expected<core::OcrPage, OcrError> recognizeBlocks(const QImage &imag
         options.progress(stage, done, total);
     };
     FormulaPrefetch formulaReadings(stop);
-    QImage gray(image.size(), QImage::Format_Grayscale8);
-    gray.fill(Qt::white);
-    {
-        QPainter painter(&gray);
-        painter.drawImage(0, 0, image);
-    }
     const core::RegionInk ink(gray);
     const auto redundant = coveredFormulas(gray, regions);
     QRegion seen, sharedAreas;
@@ -822,7 +843,6 @@ static std::expected<core::OcrPage, OcrError> recognizeBlocks(const QImage &imag
         sharedAreas |= seen & shape;
         seen |= shape;
     }
-    QImage uncovered = gray;
     if (includeUnmarked && !regions.isEmpty()) {
         QPainter mask(&uncovered);
         for (const auto &region : regions) for (QRect part : region.shape()) mask.fillRect(part, Qt::white);
@@ -1942,6 +1962,15 @@ std::expected<core::OcrPage, OcrError> recognizeSmartBlocks(const QImage &image,
     // Page OCR may borrow ink from adjacent text or unmarked margins. Selected
     // block OCR has a fixed output coordinate frame and stays within that block.
     auto regions = savedRegions;
+    QImage gray(image.size(), QImage::Format_Grayscale8);
+    gray.fill(Qt::white);
+    {
+        QPainter painter(&gray);
+        painter.drawImage(0, 0, image);
+    }
+    QImage uncovered=gray;
+    if (includeUnmarked && maskScanFrame(uncovered))
+        regions.removeIf([&](const auto &r){return automaticFrameStrip(r,gray,uncovered);});
     auto *inlineReader = inlineProvider ? inlineProvider : formulaProvider;
     const bool refine = !splitOnly && options.refineInlineScripts &&
         (inlineReader || !MathOcrEngine::pythonPath().isEmpty());
@@ -2000,7 +2029,7 @@ std::expected<core::OcrPage, OcrError> recognizeSmartBlocks(const QImage &image,
         }
         if (warnings) *warnings += failures;
     }
-    auto result = recognizeBlocks(image,options,crops,splitOnly,stop,includeUnmarked,initialReading,
+    auto result = recognizeBlocks(image,gray,std::move(uncovered),options,crops,splitOnly,stop,includeUnmarked,initialReading,
                                   warnings,textProvider,formulaProvider,readBaseline,parallelFormulas,
                                   detectedFormulas ? &*detectedFormulas : nullptr,scanExclusions,inlineProvider);
     if (result && adjusted) {

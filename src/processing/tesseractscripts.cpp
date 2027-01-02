@@ -9,6 +9,7 @@
 #include <QProcess>
 #include <QXmlStreamReader>
 #include <algorithm>
+#include <utility>
 
 namespace yagf::processing {
 namespace {
@@ -623,6 +624,20 @@ bool rereadScripts(core::OcrPage &page, const QImage &image, const QString &exec
             continue;
         }
         if (word.scripts.isEmpty()) continue;
+        // A single enlarged crop loses the size cue for c/C and
+        // similar pairs. Keep a confident lowercase reading when the
+        // neighboring subscript letter has the same height.
+        if (word.confidence>=85 && word.text[start].isLower() && word.text[start].toUpper()==text[0]) {
+            const auto &scripts=std::as_const(word.scripts);
+            const auto current=std::ranges::find(scripts,start,&core::ScriptGlyph::start);
+            if (current!=scripts.end() && current->position==ScriptPosition::Subscript &&
+                std::ranges::any_of(scripts,[&](const auto &other) {
+                    return other.position==current->position && other.length==1 &&
+                        std::abs(other.start-start)==1 && word.text[other.start].isLower() &&
+                        std::abs(other.relativeBox.height()-current->relativeBox.height())<=
+                            .17*current->relativeBox.height();
+                })) continue;
+        }
         word.originalText[start] = text[0];
         word.text[start] = text[0];
     }

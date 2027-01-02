@@ -10,6 +10,7 @@
 #include "mathocrengine.h"
 #include "tesseractengine.h"
 #include "spellchecker.h"
+#include "symbolshape.h"
 #include "wordspelling.h"
 
 #include <QRegularExpression>
@@ -448,7 +449,8 @@ QVector<SpellingCandidate> spellingCandidates(const core::OcrPage &page, const Q
     for (auto &word : plain.words) {
         word.layoutBlock = excluded.contains(word.id) || !word.latexText.isEmpty() ||
             word.readingEngine=="rapid-latex-ocr" || !core::mathTextSpans(word.text).isEmpty() ||
-            (!word.inlineScripts().empty() && !mixedMathToken(word));
+            (!word.inlineScripts().empty() && !mixedMathToken(word) &&
+             !(checkSymbols && pageink::possiblePrimedSymbol(word)));
     }
     const auto spelling = core::wordSpelling(plain);
     const auto assignments = compactAssignmentWords(page.words);
@@ -476,7 +478,8 @@ QVector<SpellingCandidate> spellingCandidates(const core::OcrPage &page, const Q
         const bool suspect = suspiciousRelation(page,i) || mixed;
         if (checkSymbols && pageink::possibleMathSymbol(page.words,i,true)) {
             if (gray.isNull()) gray=image.convertToFormat(QImage::Format_Grayscale8);
-            const auto part=pageink::suspectGlyph(gray,word);
+            const bool factor=word.text!="@" && pageink::possibleSigmaFactor(page.words,i);
+            const auto part=pageink::suspectGlyph(gray,word,factor);
             if (!part.isEmpty()) {
                 result.append({i,language,miss,false,true,{},part});
                 continue;
@@ -693,14 +696,31 @@ std::expected<QStringList, OcrError> collectSpellingFormulaReadings(
         static const QRegularExpression math(R"(^[\p{Greek}\p{Sm}A-Za-z\x{1D400}-\x{1D7FF}ℰℒℳℛ]$)");
         if (!math.match(*value).hasMatch()) continue;
         static const QRegularExpression sign(R"([§@€£$])");
-        if (word.text.contains(sign)) word.text.replace(sign,*value);
-        else {
+        const bool factor=word.text!="@" && pageink::possibleSigmaFactor(page.words,index);
+        if (factor) {
+            if (*value!="σ" || reading.confidence<99) continue;
+            word.text[0]=u'σ';
+        } else if (word.text.contains(sign)) {
+            if (pageink::possiblePrimedSymbol(word)) {
+                if (!value->front().isLetter() || reading.confidence<99) continue;
+                word.text[1]=u'′';
+                word.scripts.clear(); // The Unicode prime is already raised.
+            }
+            word.text.replace(sign,*value);
+        } else {
             if (*value!="θ" || reading.confidence<99) continue;
             word.text=*value;
         }
+        // A partial native box may cover only one stroke. Keep the
+        // original source box, but select the entire confirmed mark.
+        if (word.originalText.size()==1 && !word.bounds.contains(reading.bounds)) {
+            word.bounds|=reading.bounds;
+            word.symbolShape=symbolShape(image,word.bounds);
+        }
+        // The classifier saw only one character of a joined product.
+        if (!factor || word.originalText.size()==1) word.confidence=reading.confidence;
         word.originalText=word.text;
         word.readingEngine=reading.readingEngine;
-        word.confidence=reading.confidence;
     }
     for (auto [index,alternative] : alternatives.asKeyValueRange()) {
         auto &anchor=page.words[index];

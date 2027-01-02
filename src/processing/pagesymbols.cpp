@@ -3,6 +3,7 @@
 #include "inlinemathreader.h"
 #include "formulagrowth.h"
 #include "pageformulaink.h"
+#include "symbolshape.h"
 #include "formulatext.h"
 
 #include <QRegularExpression>
@@ -28,14 +29,39 @@ bool sameLine(const OcrWord &a, const OcrWord &b)
     return a.block==b.block && a.paragraph==b.paragraph && a.line==b.line;
 }
 
+// A solid square sometimes separates a section number from a heading.
+// It has no inner counter, unlike either an at sign or a Greek letter.
+void checkHeadingSquare(core::OcrPage &page, int i, const QImage &gray)
+{
+    auto &word=page.words[i];
+    if (word.text!="@" || i==0 || i+1>=page.words.size() || !word.scripts.isEmpty()) return;
+    const auto &number=page.words.at(i-1), &title=page.words.at(i+1);
+    static const QRegularExpression section(R"(^\d+(?:\.\d+)+$)");
+    if (!sameLine(word,number) || !sameLine(word,title) || !section.match(number.text).hasMatch() ||
+        title.text.size()<2 || !title.text.front().isUpper() || !title.text[1].isLetter()) return;
+    const auto box=pageink::suspectGlyph(gray,word);
+    const int h=box.height();
+    if (h<9 || std::abs(box.width()-h)>.10*h || h<.65*title.bounds.height() ||
+        h>1.25*title.bounds.height() || box.left()<=number.bounds.right() ||
+        box.right()>=title.bounds.left() || std::abs(box.center().y()-title.bounds.center().y())>.25*h) return;
+    int dark=0;
+    for (int y=box.top();y<=box.bottom();++y)
+        for (int x=box.left();x<=box.right();++x) dark+=gray.constScanLine(y)[x]<165;
+    if (dark<.94*box.width()*h) return;
+    word.bounds|=box;
+    word.symbolShape=symbolShape(gray,word.bounds);
+    word.originalText=word.text=QStringLiteral("■");
+}
+
 bool betweenOperands(const core::OcrPage &page, int i, bool membership=false)
 {
     if (i<=0 || i+1>=page.words.size()) return false;
     const auto &word = page.words[i];
+    const bool list=membership && pageink::setEnumerationEnd(page.words,i+1)>=0;
     for (int j : {i-1,i+1}) {
         const auto &other = page.words[j];
         if (!sameLine(word,other)) return false;
-        if (!mathOperand(other)) {
+        if (!mathOperand(other) && !(list && (j>i || other.text==u'§'))) {
             // A set-builder expression may end in a brace or a misread
             // single symbol. A following amount is never a set name.
             static const QRegularExpression setEnd(R"(^\p{L}\}[\.,;]?$)");
@@ -55,10 +81,13 @@ bool betweenOperands(const core::OcrPage &page, int i, bool membership=false)
     return true;
 }
 
-void checkMembership(const core::OcrPage &page, int i, OcrWord &word, const QImage &gray)
+void checkMembership(core::OcrPage &page, int i, OcrWord &word, const QImage &gray)
 {
     const int pos=word.text.indexOf(QChar(0x20ac));
-    if (pos<0 || !word.scripts.isEmpty()) return;
+    if ((pos<0 && word.text!=u'∈') || !word.scripts.isEmpty()) return;
+    const int end=pos==word.text.size()-1 || word.text==u'∈' ?
+        pageink::setEnumerationEnd(page.words,i+1) : -1;
+    if (pos<0 && end<0) return;
     auto box=word.bounds;
     bool splitOperand=false;
     if (word.text.size()==1) {
@@ -75,7 +104,8 @@ void checkMembership(const core::OcrPage &page, int i, OcrWord &word, const QIma
             if (j<0 || j>=page.words.size()) return;
             const auto &other=page.words[j];
             const int gap=left ? other.bounds.left()-box.right() : box.left()-other.bounds.right();
-            if (!sameLine(word,other) || !mathOperand(other) || gap<0 || gap>2*box.height()) return;
+            if (!sameLine(word,other) || (!mathOperand(other) && !(left && end>=0)) ||
+                gap<0 || gap>2*box.height()) return;
             splitOperand=true;
         }
         auto parts=inkComponents(gray,box);
@@ -83,9 +113,15 @@ void checkMembership(const core::OcrPage &page, int i, OcrWord &word, const QIma
         std::ranges::sort(parts,{},&QRect::left);
         box=parts[pos];
     }
-    if (pageink::membershipInk(gray,box,splitOperand)) {
-        word.text[pos]=QChar(0x2208);
-        word.originalText=word.text;
+    if (!pageink::membershipInk(gray,box,splitOperand || end>=0)) return;
+    if (pos>=0) word.text[pos]=u'∈';
+    word.originalText=word.text;
+    // Inside a verified enumeration these are unary signs. Preserve
+    // them even when the inline reader is unavailable or abstains.
+    for (int j=i+1;j<=end;++j) {
+        auto &item=page.words[j];
+        item.text.replace('-',u'−').replace(u'–',u'−').replace(u'—',u'−');
+        item.originalText=item.text;
     }
 }
 
@@ -1431,6 +1467,7 @@ void refinePageSymbols(core::OcrPage &page, const QImage &image, std::stop_token
         if (!powers.isEmpty()) refinePower(gray,word,powers);
         refineNegativePower(gray,word,inverseBases);
         checkMembership(page,i,word,gray);
+        checkHeadingSquare(page,i,gray);
         const bool candidate = suspiciousRelation(page,i) ||
             (congruence && (word.text=="=" || word.text=="&" || word.text=="12") && betweenOperands(page,i));
         if (candidate && congruenceSign(gray,word.bounds)) {

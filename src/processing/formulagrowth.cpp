@@ -580,6 +580,46 @@ QRegion completeInlineStrokes(const QImage &gray, QRect box, bool expectScript)
     return shape;
 }
 
+// A binding shadow can connect the top and bottom scan edges. The row
+// projection then sees a single page-high line and splits it into vertical
+// strips at every excluded block. Erase only the connected frame pixels
+// from automatic detection, leaving the source and selected crops intact.
+bool maskScanFrame(QImage &uncovered)
+{
+    const int w=uncovered.width(), h=uncovered.height();
+    if (w<256 || h<256 || uncovered.format()!=QImage::Format_Grayscale8) return false;
+    const cv::Mat gray(h,w,CV_8UC1,const_cast<uchar *>(uncovered.constBits()),uncovered.bytesPerLine());
+    cv::Mat mask=gray<175;
+    // Any component spanning the page must cross this row. Flood filling
+    // here avoids a full page of integer labels for high-resolution scans.
+    constexpr uchar visited=128, frame=64;
+    bool found=false;
+    const auto visit=[&](cv::Point seed) {
+        if (mask.at<uchar>(seed)!=255) return;
+        cv::Rect box;
+        const int area=cv::floodFill(mask,seed,visited,&box,{},{},8);
+        const bool margin=box.x<.05*w || box.x+box.width>.95*w;
+        const bool binding=w>h && std::abs(box.x+.5*box.width-.5*w)<.10*w;
+        const bool spans=box.height>=.90*h && area<=.18*w*h &&
+            (box.width>=.80*w || (box.width<.20*w && (margin || binding)));
+        // Deskewing can break a faint outer edge into parallel hairlines
+        // and tiny, low-contrast fragments between them.
+        const bool fragment=(box.x<w/50 || box.x+box.width>w-w/50) &&
+            box.width<=std::max(2,w/500) &&
+            (box.height>=5*box.width || (box.width<=2 && !cv::countNonZero(gray(box)<145)));
+        if (spans || fragment) cv::floodFill(mask,seed,frame,nullptr,{},{},8);
+        found |= spans;
+    };
+    for (int x=0;x<w;++x) visit({x,h/2});
+    if (!found) return false;
+    for (int y=0;y<h;++y) for (int dx=0;dx<w/50;++dx) {
+        visit({dx,y});
+        visit({w-1-dx,y});
+    }
+    cv::Mat(h,w,CV_8UC1,uncovered.bits(),uncovered.bytesPerLine()).setTo(255,mask==frame);
+    return true;
+}
+
 QRect inkBox(const QImage &gray, QRect area)
 {
     if (!area.isValid() || gray.format() != QImage::Format_Grayscale8) return {};

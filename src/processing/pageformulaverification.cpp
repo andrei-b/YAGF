@@ -511,6 +511,15 @@ bool plausiblePageFormula(const QVector<OcrWord> &words, const QVector<int> &spa
     if (std::ranges::any_of(span,[&](int i){return i<0 || i>=words.size();})) return false;
     auto native=nativeSpan(words,span,reading,gray,fractionRule,detail);
     if (native.trimmed().isEmpty()) return false;
+    // Balanced braces alone cannot tell whether the reader dropped a
+    // minus, changed an element, or swallowed the final punctuation.
+    const int brace=native.indexOf('{');
+    if (brace>0 && (native[brace-1]==u'€' || native[brace-1]==u'∈') &&
+        isSetEnumeration(native.mid(brace))) {
+        const auto display=core::unicodeFormulaText(latex,true).text.remove(' ');
+        const auto set=native.mid(brace).replace('-',u'−').replace(u'–',u'−').replace(u'—',u'−');
+        if (display.size()<=set.size()+1 || !display.endsWith(u'∈'+set)) return false;
+    }
     if ((span.size()==2 || (span.size()==3 && words[span[1]].text.size()==1 && words[span[1]].text[0].isDigit())) &&
         greekTrigProduct(words[span.first()].text,words[span.last()].text)) {
         // Keep the text model's function, letters and punctuation. Only

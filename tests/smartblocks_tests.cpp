@@ -97,6 +97,58 @@ class SmartBlocksTests : public QObject, private test::ScanFixture {
     }
 
 private slots:
+    void bindingAndScanBordersDoNotMakeVerticalBlocks()
+    {
+        auto raw=reading({word(1,1,{50,80,74,16},"chapter"),
+                          word(2,1,{380,172,80,16},"reading"),
+                          word(3,1,{54,285,88,16},"unmarked")},{640,400});
+        raw.language="eng";
+        const QVector<core::ImageRegion> blocks{
+            {"left",{40,72,160,40},{},false,"text",true,"text"},
+            {"right",{370,158,180,48},{},false,"text",true,"text"}};
+        auto image=scan(raw);
+        QPainter ink(&image);
+        // A two-page spread with a sloping spine connected to scanner
+        // edges. There is real unmarked text inside the frame.
+        ink.setPen(QPen(Qt::black,18));
+        ink.drawLine(308,5,324,395);
+        ink.setPen(QPen(Qt::black,3));
+        ink.drawLine(0,2,639,8);
+        ink.drawLine(0,391,639,398);
+        ink.fillRect(570,308,3,2,Qt::black);
+        ink.fillRect(632,85,1,145,Qt::gray);
+        ink.end();
+        const auto original=image.copy();
+        const core::ImageRegion strip{"old",{562,308,21,91},{},false,"text",true};
+        for (bool split : {true,false}) {
+            ConcurrentState state;
+            state.overlap=false;
+            ConcurrentEngine native(state,raw,false), math(state,{},true);
+            auto input=blocks;
+            if (!split) input.append(strip);
+            const auto result=processing::recognizeSmartBlocks(image,{.language="eng"},input,split,
+                {},true,&raw,nullptr,&native,&math);
+            QVERIFY(result);
+            QCOMPARE(state.started.load(),0);
+            QCOMPARE(result->imageRegions.size(),3);
+            QVERIFY(result->imageRegions.back().bounds.contains(raw.words.last().bounds.center()));
+            for (const auto &block : result->imageRegions) QVERIFY(block.bounds.height()<60);
+            if (!split) QCOMPARE(text(*result),text(raw));
+        }
+        for (bool manual : {true,false}) {
+            auto input=blocks;
+            input.append(strip);
+            if (manual) input.last().autoDetected=false;
+            else input.last().detectedLabel="text";
+            const auto result=processing::recognizeSmartBlocks(image,{.language="eng"},input,true,{},true,&raw);
+            QVERIFY(result);
+            QVERIFY(std::ranges::any_of(result->imageRegions,[&](const auto &r) {
+                return r.id==strip.id && r.bounds==strip.bounds;
+            }));
+        }
+        QCOMPARE(image,original);
+    }
+
     void membershipNeedsMathContextAndOneCrossbar()
     {
         auto p=reading({word(1,1,{5,8,12,16},"x"),word(1,1,{22,10,12,13},"€"),

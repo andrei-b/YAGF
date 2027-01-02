@@ -741,7 +741,10 @@ void DocumentProcessor::startOcrImage(const QString &path, const QImage &image,
         QVector<core::OcrWord> reviewed;
         const auto protectCorrections = [&](const core::OcrPage &page) {
             for (const auto &w : page.words) {
-                if (w.reviewed || w.text!=w.originalText) protectedWords |= w.bounds;
+                // A saved Unicode rendering of an unchanged LaTeX reading
+                // can still be part of a larger automatic inline crop.
+                if (w.reviewed || (w.text!=w.originalText && core::formulaSourceText(w)!=w.originalText))
+                    protectedWords |= w.bounds;
                 if (w.reviewed && options.refineInlineScripts && region.isEmpty() && selected.isEmpty() &&
                     page.number==options.pageNumber && input.size()==QSize(page.width,page.height))
                     reviewed.append(w);

@@ -289,6 +289,27 @@ bool equalsSign(const Line &line, QRect area, const QImage &gray)
     return !printedEquals(line.glyphs,area,line.height,gray).isEmpty();
 }
 
+// A round initial in a product can be joined to the following capital
+// or split off as a separate word. Require a nearby assignment first.
+bool possibleSigmaFactor(const QVector<OcrWord> &words, int index)
+{
+    if (index<2 || index>=words.size() || words[index-1].text!="=") return false;
+    const auto &w=words[index], &left=words[index-2];
+    if (w.text.isEmpty() || !QStringLiteral("oOG@").contains(w.text.front()) ||
+        (left.inlineScripts().empty() && (left.text.size()!=1 || !left.text.front().isLetter()))) return false;
+    const bool joined=w.text.size()>1;
+    if (!joined && index+1>=words.size()) return false;
+    static const QRegularExpression capital(R"(^[A-Z][.,;:]?$)");
+    if (!capital.match(joined ? w.text.mid(1) : words[index+1].text).hasMatch()) return false;
+    for (int j=index-2;j<(joined ? index : index+1);++j) {
+        const auto &a=words[j], &b=words[j+1];
+        if (a.block!=b.block || a.paragraph!=b.paragraph || a.line!=b.line ||
+            a.bounds.right()>=b.bounds.left() ||
+            b.bounds.left()-a.bounds.right()>std::max(left.bounds.height(),w.bounds.height())) return false;
+    }
+    return true;
+}
+
 // These marks often appear in OCR in place of Greek letters, script
 // capitals and relations. They invite a visual check, never a fixed
 // substitution. Exclude ordinary currency, addresses and references.
@@ -301,6 +322,7 @@ bool possibleMathSymbol(const QVector<OcrWord> &words, int index, bool checkRoun
     if (s.isEmpty() || s.size()>16 || word.reviewed || word.layoutBlock ||
         word.geometryInferred || s!=word.originalText || !word.alternative.text.isEmpty() ||
         !word.latexText.isEmpty() || !core::mathTextSpans(s).isEmpty()) return false;
+    if (checkRound && possibleSigmaFactor(words,index)) return true;
     if (checkRound && (s=="6" || s=="0" || s=="O")) {
         // Only a lone glyph in running text, never a number in a list
         // or a digit beside an operator. Check the actual crossbar below.
@@ -388,23 +410,8 @@ bool thetaProductInk(const QImage &gray, const Line &line, const QRect &box)
     return false;
 }
 
-// Never infer a character position in a joined or damaged word. For an
-// isolated mark the native box may cover only the middle of the stroke.
-// Follow that component out to the paper, keeping punctuation separate.
-QRect suspectGlyph(const QImage &gray, const OcrWord &word)
+static QVector<QRect> overlappingParts(const QImage &gray, QRect box, QRect search)
 {
-    const auto &s=word.text;
-    static const QRegularExpression single(R"(^[([]?[§@£€$][)\]]?[,.;:]?$)");
-    static const QRegularExpression call(R"(^(?:\p{L}\([§@£€$]\)|[§@£€$]\(\p{L}\))[,.;]?$)");
-    static const QRegularExpression sign(R"([§@£€$])");
-    const auto box=word.bounds;
-    const bool round=s=="6" || s=="0" || s=="O";
-    if ((!round && !single.match(s).hasMatch() && !call.match(s).hasMatch()) || !word.inlineScripts().empty() ||
-        gray.format()!=QImage::Format_Grayscale8 ||
-        !gray.rect().contains(box) || box.height()<9 || box.height()>240 || box.width()>6*box.height())
-        return {};
-    const int pad=std::clamp(box.height()*2/3,6,64);
-    const auto search=box.adjusted(-pad,-pad,pad,pad)&gray.rect();
     QVector<QRect> parts;
     for (const auto &b : inkComponents(gray,search)) {
         const auto covered=b&box;
@@ -412,16 +419,116 @@ QRect suspectGlyph(const QImage &gray, const OcrWord &word)
         if (covered.width()<.18*b.width() || covered.height()<.35*b.height()) continue;
         parts.append(b);
     }
+    return parts;
+}
+
+// A lowercase sigma projects to the right above the oval. A real o/O
+// or the open side of a G must not be changed on context alone.
+static bool sigmaArm(const QImage &gray, QRect box)
+{
+    const int h=box.height(), w=box.width();
+    if (w<h || w>1.65*h) return false;
+    const auto top=inkBox(gray,box.adjusted(0,0,0,-3*h/4));
+    const auto body=inkBox(gray,box.adjusted(0,h/3,0,-h/4));
+    return !top.isEmpty() && !body.isEmpty() && top.width()>=.60*w &&
+        top.right()-body.right()>=.10*w;
+}
+
+bool possiblePrimedSymbol(const OcrWord &word)
+{
+    static const QRegularExpression primed(R"(^[§@£€$][’′'][,.;:]?$)");
+    if (!primed.match(word.text).hasMatch()) return false;
+    const auto scripts=word.inlineScripts();
+    return scripts.empty() || (scripts.size()==1 && scripts[0].start==1 && scripts[0].length==1 &&
+        scripts[0].position==core::ScriptPosition::Superscript);
+}
+
+// Never infer a character position in a joined or damaged word. For an
+// isolated mark the native box may cover only the middle of the stroke.
+// Follow that component out to the paper, keeping punctuation separate.
+QRect suspectGlyph(const QImage &gray, const OcrWord &word, bool sigmaFactor)
+{
+    const auto &s=word.text;
+    static const QRegularExpression single(R"(^[([]?[§@£€$][)\]]?[,.;:]?$)");
+    static const QRegularExpression call(R"(^(?:\p{L}\([§@£€$]\)|[§@£€$]\(\p{L}\))[,.;]?$)");
+    static const QRegularExpression sign(R"([§@£€$])");
+    const auto box=word.bounds;
+    const bool round=!sigmaFactor && (s=="6" || s=="0" || s=="O");
+    const bool prime=possiblePrimedSymbol(word);
+    if ((!round && !sigmaFactor && !prime && !single.match(s).hasMatch() && !call.match(s).hasMatch()) ||
+        s.isEmpty() || (!prime && !word.inlineScripts().empty()) ||
+        gray.format()!=QImage::Format_Grayscale8 ||
+        !gray.rect().contains(box) || box.height()<9 || box.height()>240 || box.width()>6*box.height())
+        return {};
+    const int pad=std::clamp(box.height()*2/3,6,64);
+    auto search=box.adjusted(-pad,-pad,pad,pad)&gray.rect();
+    auto parts=overlappingParts(gray,box,search);
+    // At low resolution OCR can box just one side of a letter.
+    // Widen only a clipped crop. Enlarging every search can change
+    // the local ink threshold enough to lose fine strokes.
+    if (!round && s.size()==1 && parts.size()==1 && box.width()<box.height() &&
+        (parts[0].left()==search.left() || parts[0].right()==search.right())) {
+        const auto clipped=parts[0];
+        search=search.adjusted(-pad,0,pad,0)&gray.rect();
+        parts=overlappingParts(gray,box,search);
+        if (parts.size()!=1 || !parts[0].contains(clipped.center())) return {};
+    }
     if (parts.size()!=s.size()) return {};
     std::ranges::sort(parts,{},&QRect::left);
-    const int pos=round ? 0 : s.indexOf(sign);
+    const int pos=round || sigmaFactor ? 0 : s.indexOf(sign);
     const auto b=parts[pos];
     if (!search.adjusted(1,1,-1,-1).contains(b) || b.height()<9 || b.width()<5 ||
         b.height()<.40*box.height() || b.width()>2.2*b.height() ||
         (pos && parts[pos-1].right()>=b.left()) ||
         (pos+1<parts.size() && parts[pos+1].left()<=b.right())) return {};
     if (round && !barredOval(gray,b)) return {};
+    if (sigmaFactor && !sigmaArm(gray,b)) return {};
+    if (prime) {
+        // A separate prime leans up to the right. Keep the mark and
+        // any sentence punctuation out of the base-letter crop.
+        const auto mark=parts[1];
+        const int trim=mark.height()*2/3;
+        if (!word.scripts.isEmpty() && !word.scripts[0].imageBox(box).contains(mark.center())) return {};
+        if (mark.height()<.20*b.height() || mark.height()>.80*b.height() ||
+            mark.width()>.85*mark.height() || mark.left()-b.right()>.45*b.height() ||
+            mark.bottom()>b.top()+.35*b.height() || mark.top()<b.top()-.9*b.height() ||
+            !search.adjusted(1,1,-1,-1).contains(mark)) return {};
+        const auto tip=inkBox(gray,mark.adjusted(0,0,0,-trim));
+        const auto foot=inkBox(gray,mark.adjusted(0,trim,0,0));
+        if (tip.isEmpty() || foot.isEmpty() || tip.center().x()<=foot.center().x()) return {};
+    }
     return b;
+}
+
+// A space after a comma often splits an enumerated set into several
+// OCR words. Only join a complete, short list on one line.
+bool isSetEnumeration(const QString &text)
+{
+    static const QRegularExpression list(
+        R"(^\{[+\-−–—]?(?:\d+(?:\.\d+)?|\p{L})(?:,[+\-−–—]?(?:\d+(?:\.\d+)?|\p{L})){1,7}\}[.,;:]?$)");
+    return list.match(text).hasMatch();
+}
+
+int setEnumerationEnd(const QVector<OcrWord> &words, int first)
+{
+    if (first<0 || first>=words.size() || !words[first].text.startsWith('{')) return -1;
+    const auto &start=words[first];
+    QString list;
+    for (int j=first;j<words.size() && j<first+16;++j) {
+        const auto &w=words[j];
+        if (w.block!=start.block || w.paragraph!=start.paragraph || w.line!=start.line ||
+            w.reviewed || w.geometryInferred || w.layoutBlock || w.text!=w.originalText ||
+            !w.latexText.isEmpty() || !w.alternative.text.isEmpty() || !w.scripts.isEmpty() ||
+            w.bounds.isEmpty() || w.text.isEmpty() || list.size()+w.text.size()>48) break;
+        if (j>first) {
+            const auto &prev=words[j-1].bounds;
+            if (w.bounds.left()<=prev.left() ||
+                w.bounds.left()-prev.right()>std::max(start.bounds.height(),w.bounds.height())) break;
+        }
+        list+=w.text;
+        if (list.contains('}')) return isSetEnumeration(list) ? j : -1;
+    }
+    return -1;
 }
 
 // The open side of ∈ has three horizontal bands. A euro has two

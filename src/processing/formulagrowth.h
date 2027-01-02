@@ -21,6 +21,9 @@ QVector<QRect> inkComponents(const QImage &gray, QRect area, int threshold = -1)
 // Follow clipped strokes. For a known pair also look for a detached index.
 QRegion completeInlineStrokes(const QImage &gray, QRect box, bool expectScript = false);
 
+// Suppress the scanned frame in the grayscale image used to find unmarked rows.
+bool maskScanFrame(QImage &uncovered);
+
 // Bounding box of dark ink in a grayscale image, clipped to the image frame.
 QRect inkBox(const QImage &gray, QRect area);
 
