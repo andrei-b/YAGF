@@ -857,7 +857,11 @@ void DocumentProcessor::startOcrImage(const QString &path, const QImage &image,
                     result.warnings.append(QStringLiteral("AI page layout failed: %1 Used the existing blocks and local detection.").arg(layout.error().message));
                 } else local=mergePageAreas(local,layout->areas,true);
             }
-            const bool scanInline=pageScan && (mathProject || std::ranges::any_of(local,[](const auto &r) {
+            // A new project has no mixed blocks yet. An explicit local
+            // inline reader can check the intact line before automatic
+            // splitting loses a power or cuts through a relation.
+            const bool localInline=automatic && selectedInlineService && selectedInlineService->provider=="fastimr";
+            const bool scanInline=pageScan && (mathProject || localInline || std::ranges::any_of(local,[](const auto &r) {
                     return r.content=="mixed" || r.content=="math";
                 }));
             result.outcome = recognizeSmartBlocks(input, options, local, splitOnly, token,

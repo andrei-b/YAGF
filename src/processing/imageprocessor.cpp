@@ -4,6 +4,7 @@
 
 #include <QPainter>
 #include <QTransform>
+#include <opencv2/imgproc.hpp>
 
 #include <algorithm>
 #include <array>
@@ -264,6 +265,45 @@ QImage stretchContrast(const QImage &source)
 }
 
 } // namespace
+
+QImage ImageProcessor::descreenTextLine(const QImage &line)
+{
+    // In a screened heading the strokes consist almost entirely of tiny
+    // disconnected dots. Treating every dot as a character can even make
+    // Tesseract fail on a single line. Avoid filtering normal thin type.
+    if (line.height()<64 || line.width()<64 || qint64(line.width())*line.height()>4'000'000) return line;
+    const auto gray=line.convertToFormat(QImage::Format_Grayscale8);
+    if (gray.isNull()) return line;
+    int ink=0, tips=0, solid=0;
+    for (int y=1; y+1<gray.height(); ++y) {
+        const auto *above=gray.constScanLine(y-1), *row=gray.constScanLine(y), *below=gray.constScanLine(y+1);
+        for (int x=1; x+1<gray.width(); ++x) {
+            if (row[x]>=160) continue;
+            const int neighbors=(above[x]<160)+(below[x]<160)+(row[x-1]<160)+(row[x+1]<160);
+            ++ink;
+            tips+=neighbors<=1;
+            solid+=neighbors>=3;
+        }
+    }
+    if (ink<300 || ink<.01*gray.width()*gray.height() || tips<.5*ink || solid>.04*ink) return line;
+
+    // Average several screen dots together. Require both a paper background
+    // and coherent darker strokes after averaging, unlike scattered noise.
+    const double scale=1./std::min(8,gray.height()/16);
+    const cv::Mat source(gray.height(),gray.width(),CV_8UC1,
+                         const_cast<uchar *>(gray.constBits()),gray.bytesPerLine());
+    cv::Mat reduced;
+    cv::resize(source,reduced,{},scale,scale,cv::INTER_AREA);
+    if (cv::countNonZero(reduced<210)<.02*reduced.total() ||
+        cv::countNonZero(reduced>240)<.40*reduced.total()) return line;
+    QImage result(gray.size(),QImage::Format_Grayscale8);
+    if (result.isNull()) return line;
+    cv::Mat target(result.height(),result.width(),CV_8UC1,result.bits(),result.bytesPerLine());
+    cv::resize(reduced,target,target.size(),0,0,cv::INTER_LINEAR);
+    result.setDotsPerMeterX(line.dotsPerMeterX());
+    result.setDotsPerMeterY(line.dotsPerMeterY());
+    return result;
+}
 
 QImage ImageProcessor::normalizedTextPilot(const QImage &pilot)
 {

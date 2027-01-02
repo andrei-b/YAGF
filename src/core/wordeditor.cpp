@@ -22,6 +22,7 @@ void setText(OcrWord &word, const EditedWord &edit, bool reviewed = true)
     if (word.text != edit.text) {
         word.alternative = {};
         word.readingEngine.clear();
+        word.formulaConfidence = -1;
         word.latexText.clear();
     }
     word.text = edit.text;
@@ -88,6 +89,7 @@ QVector<OcrWord> changedSpan(const OcrPage &page, const QVector<OcrWord> &old,
             word.alternative = {};
             word.readingEngine.clear();
             word.confidence = -1;
+            word.formulaConfidence = -1;
             const auto start = static_cast<int>(qBound(
                 0, gapStart + available * charactersBefore / totalCharacters, page.width - 1));
             charactersBefore += std::max<qsizetype>(1, replacement.at(newStart + i).text.size());
@@ -178,6 +180,7 @@ QVector<OcrWord> changedSpan(const OcrPage &page, const QVector<OcrWord> &old,
         word.symbolShape.clear();
         word.alternative = {};
         word.readingEngine.clear();
+        word.formulaConfidence = -1;
         word.confidence = -1;
         word.bounds = placement.first();
         for (int j = 1; j < placement.size(); ++j)
@@ -226,6 +229,7 @@ std::expected<OcrPage, QString> WordEditor::acceptSpecialist(const OcrPage &page
         block.symbolShape.clear();
         block.readingEngine = engine;
         block.confidence = -1;
+        block.formulaConfidence = -1;
         for (int i : span.sliced(1)) {
             const auto &word = page.words[i];
             block.bounds |= word.bounds;

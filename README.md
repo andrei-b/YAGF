@@ -191,6 +191,21 @@ that support formula recognition.
   line readers handle the remaining equations. Unresolved crops with ink
   can retry locally with Rapid LaTeX OCR if installed in the same environment.
 
+With the updated FastIMR checkout, the inline spelling pass can recheck
+isolated `@`, `§`, `$`, `£` and `€` against the scan. It excludes likely
+prices, email addresses, section references and edited words. A replacement
+needs a confident reading of the individual glyph. The page detector also
+looks for the printed strokes of membership signs and right arrows when
+text OCR splits an expression or misses part of it.
+
+Inline FastIMR can supply a second confidence estimate for review. The
+verification queue and word tooltip use that estimate while the original
+reading is intact. Recognition decisions still use the decoder score.
+Older readers continue to work with their original scores. To use a model
+trained on your own checked readings, set `YAGF_FASTIMR_CONFIDENCE_MODEL`
+to the absolute path of the calibration JSON before starting YAGF. See
+`training/calibrate_confidence.py` in the FastIMR checkout.
+
 For small inline crops on an unmodified PDF or DjVu page, YAGF can render
 the source again at twice the page resolution. It retains the page coordinates
 and masks. The extra view is optional and limited to 24 million pixels per

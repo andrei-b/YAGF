@@ -8,6 +8,8 @@
 namespace yagf::processing {
 // A currency sign between mathematical operands merits a specialist reading.
 bool suspiciousRelation(const core::OcrPage &page, int index);
+// Only a standalone mark with nearby mathematical operands can be a set relation.
+bool membershipContext(const core::OcrPage &page, int index);
 
 // Check the native token and a competing inline formula against the same ink.
 bool keepNativePower(const QImage &gray, const core::OcrWord &native, const core::OcrWord &formula);

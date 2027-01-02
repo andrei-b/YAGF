@@ -25,6 +25,13 @@ bool embeddedScript(const Line &line, const core::OcrWord &token, bool besideOpe
 bool completeIndexedTerm(const Line &line, const core::OcrWord &word, bool inList);
 bool equalsSign(const Line &line, QRect area, const QImage &gray={});
 bool slashedEquals(const QImage &gray, const core::OcrWord &word);
+bool membershipInk(const QImage &gray, QRect box, bool requireArc = true);
+bool rightArrowInk(const QImage &gray, QRect component);
+bool possibleMathSymbol(const QVector<core::OcrWord> &words, int index, bool checkRound = false);
+QString damagedTrigFunction(const QString &text);
+bool greekTrigProduct(const QString &name, const QString &product);
+bool thetaProductInk(const QImage &gray, const Line &line, const QRect &box);
+QRect suspectGlyph(const QImage &gray, const core::OcrWord &word);
 QRect printedPlus(const QImage &gray, const Line &line, QRect gap);
 QRect overlappingSum(const QImage &gray, const Line &line, const core::OcrWord &left, const core::OcrWord &right);
 bool printedEllipsis(const Line &line, QRect gap);

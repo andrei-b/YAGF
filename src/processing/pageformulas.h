@@ -64,7 +64,10 @@ struct SharedScripts {
 };
 QVector<QRegion> pageFormulaWindows(const QImage &image, const QVector<core::OcrWord> &words,
                                    std::stop_token stop = {}, QVector<SharedScripts> *shared = nullptr);
-void reservePageFormulas(QVector<core::ImageRegion> &blocks, const QVector<QRegion> &windows);
+// Return the new formula indices. The optional scan permits a complete
+// expression to supersede a smaller automatic hint in the same paragraph.
+QVector<int> reservePageFormulas(QVector<core::ImageRegion> &blocks, const QVector<QRegion> &windows,
+                                 const QImage &gray = {});
 // Locate the paired strokes within a row, including slight ink bleed.
 QRect printedEquals(const QVector<QRect> &glyphs, QRect area, int height, const QImage &gray);
 bool plausiblePageFallback(const QImage &gray, const core::OcrWord &reading, int words = 0);

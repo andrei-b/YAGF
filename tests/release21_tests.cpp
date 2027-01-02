@@ -1,4 +1,5 @@
 #include "correctionretention.h"
+#include "formulatext.h"
 #include "verificationqueue.h"
 #include "spellchecker.h"
 #include "wordeditor.h"
@@ -133,6 +134,38 @@ private slots:
         json = doc.toJson(); pages = json["pages"].toArray(); item = pages[0].toObject(); item["render_dpi"] = 0; pages[0] = item; json["pages"] = pages;
         QVERIFY(!OcrDocument::fromJson(json, &loaded, &error));
     }
+    void formulaReviewScoresSurviveProjectsAndUnicodeDisplay() {
+        OcrDocument doc;
+        doc.sourcePath="book.pdf";
+        doc.totalPages=1;
+        auto p=page();
+        auto &w=p.words.first();
+        w.text=w.originalText=R"(\(h\to 0\))";
+        w.readingEngine="fastimr-book";
+        w.layoutBlock=true;
+        QCOMPARE(w.reviewConfidence(),95.);
+        w.formulaConfidence=44.;
+        QCOMPARE(w.reviewConfidence(),44.);
+        setFormulaOutput(p,true);
+        QCOMPARE(w.reviewConfidence(),44.);
+        doc.replacePage(p);
+        OcrDocument loaded;
+        QString error;
+        QVERIFY2(OcrDocument::fromJson(doc.toJson(),&loaded,&error),qPrintable(error));
+        auto &formula=loaded.pages[0].words[0];
+        QCOMPARE(formula.confidence,95.);
+        QCOMPARE(formula.reviewConfidence(),44.);
+        auto queue=buildVerificationQueue(loaded);
+        QCOMPARE(queue.items.size(),1);
+        QVERIFY(queue.items[0].reasons & LowConfidence);
+        QCOMPARE(queue.items[0].confidence,44.);
+        setFormulaOutput(loaded.pages[0],false);
+        formula.text="h=0";
+        QCOMPARE(formula.reviewConfidence(),95.);
+        formula.formulaConfidence=110.;
+        QVERIFY(!OcrDocument::fromJson(loaded.toJson(),&doc,&error));
+    }
+
     void queueReasonsAndCompletion() {
         OcrDocument doc; doc.sourcePath = "book.pdf"; doc.totalPages = 3;
         auto p = page(); p.words[0].confidence = 40;

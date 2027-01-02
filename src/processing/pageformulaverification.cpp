@@ -12,6 +12,8 @@ namespace yagf::processing {
 using core::OcrWord;
 using namespace pageink;
 
+static const QRegularExpression rightArrow(R"(→|\\(?:to|(?:long)?rightarrow)(?![A-Za-z]))");
+
 // Text OCR often loses the detached lower stroke of ≤ or ≥. Check the
 // printed angle and its bar (including the slanted style) before allowing
 // a change from a strict inequality. Require evidence for every sign.
@@ -38,6 +40,26 @@ static bool printedInequalities(const QImage &gray, QRect box, int expected)
         count+=std::ranges::any_of(ink,below);
     }
     return count==expected;
+}
+
+// A narrow arrowhead can be the only part of a right arrow that the
+// text reader notices. Require a connected shaft, two wings to its right
+// and ink on both sides. A detached dash followed by '>' is insufficient.
+static bool printedRightArrow(const QImage &gray, QRect box, QRect native)
+{
+    if (box.height()<9 || !gray.rect().contains(box) || qint64(box.width())*box.height()>8000000)
+        return false;
+    const auto parts=inkComponents(gray,box,165);
+    for (const auto &part : parts) {
+        if (part.width()<.6*box.height() || !native.contains(part.center()) ||
+            part.left()-box.left()<.22*box.height() || box.right()-part.right()<.22*box.height() ||
+            std::abs(part.center().y()-box.center().y())>.25*box.height()) continue;
+        if (rightArrowInk(gray,part) &&
+            std::ranges::any_of(parts,[&](QRect r){return r.right()<part.left() && r.height()>=.3*box.height();}) &&
+            std::ranges::any_of(parts,[&](QRect r){return r.left()>part.right() && r.height()>=.3*box.height();}))
+            return true;
+    }
+    return false;
 }
 
 // A Cyrillic word can also be the Latin base and small index of a
@@ -203,9 +225,34 @@ static QString nativeSpan(const QVector<OcrWord> &words, const QVector<int> &spa
     const auto &latex=reading.text;
     const bool missingEquality=latex.contains('-') && latex.contains('=') &&
         std::ranges::count_if(span,[&](int i){return words[i].text.contains('=');})>latex.count('=');
+    static const QRegularExpression angle(">");
+    static const QRegularExpression dash(QStringLiteral("[−–—-]"));
+    const bool hasArrow=latex.count(rightArrow)==1;
+    const bool missingArrow=hasArrow &&
+        std::ranges::none_of(span,[&](int i){return words[i].text.contains(u'→');});
+    const bool hasAngle=missingArrow && std::ranges::any_of(span,[&](int i){return words[i].text.contains('>');});
+    const auto &arrowGuess=hasAngle ? angle : dash;
+    const bool checkArrow=reading.readingEngine.startsWith("fastimr") && reading.confidence>=90 &&
+        missingArrow && std::ranges::count_if(span,[&](int i){return words[i].text.contains(arrowGuess);})==1;
     QString native;
     for (int i : span) {
         const auto &word=words[i];
+        // A wide OCR box and the smaller sign box nested within it
+        // can both report the same arrow. Count the printed mark once.
+        if (hasArrow && word.text==u'→' && native.endsWith(u'→') &&
+            reading.readingEngine.startsWith("fastimr") && reading.confidence>=90 &&
+            std::ranges::any_of(span,[&](int j) {
+                return words[j].text.size()>1 && words[j].text.endsWith(u'→') &&
+                    words[j].bounds.contains(word.bounds.center());
+            }) && printedRightArrow(gray,reading.bounds,word.bounds)) continue;
+        if (missingArrow && word.text.count(arrowGuess)==1) {
+            if (checkArrow && (word.confidence<85 || !hasAngle) &&
+                printedRightArrow(gray,reading.bounds,word.bounds)) {
+                native+=QString(word.text).replace(arrowGuess,QStringLiteral("→"));
+                continue;
+            }
+            if (!hasAngle && !latex.contains('-') && !latex.contains(u'−')) return {};
+        }
         // A thin numerator directly above the fraction bar can resemble
         // a plus. Keep all signs outside the independently located column.
         if (!fractionRule.isEmpty() && word.text.startsWith('+') && word.confidence<80 &&
@@ -286,6 +333,18 @@ static bool plausibleSingleWord(const OcrWord &word, QString native, const OcrWo
     // A one-letter guess cannot account for the other ink in a word
     // selected because it looked indexed, even with garbled punctuation.
     if (native.size()>1 && latex.size()==1 && latex.front().isLetter()) return false;
+    // Some page segmentations keep the base and the first few script
+    // strokes as one short word, discarding the arrow and its target.
+    // Only trust an extension if the entire arrow is outside that word.
+    if (native.size()<=2 && word.confidence>=0 && word.confidence<55 &&
+        reading.readingEngine.startsWith("fastimr") && reading.confidence>=94 &&
+        reading.bounds.contains(word.bounds.center()) &&
+        reading.bounds.right()>word.bounds.right()+reading.bounds.height() &&
+        latex.count(rightArrow)==1) {
+        auto missing=reading.bounds;
+        missing.setLeft(word.bounds.right()+1);
+        if (printedRightArrow(gray,reading.bounds,missing)) return true;
+    }
     // A single, unreliable word can span both floors of the stack.
     // In that case it provides no independent evidence for a base letter.
     if (!fractionRule.isEmpty() && latex.startsWith("\\frac{")) {
@@ -380,6 +439,67 @@ static bool plausibleSingleWord(const OcrWord &word, QString native, const OcrWo
     return true;
 }
 
+// When a script has no Unicode equivalent YAGF displays it as ^(q) or
+// _(q). A re-read can correct that glyph without preserving the two
+// formatting parentheses. Require a single displaced mark on the scan.
+static bool printedScriptNotation(const QImage &gray, const OcrWord &word, const OcrWord &reading)
+{
+    const auto &s=word.text, &latex=reading.text;
+    if ((s.size()!=5 && s.size()!=7) || s[2]!='(' || s[4]!=')' || (s[1]!='^' && s[1]!='_') ||
+        !s[0].isLetter() || !s[3].isLetterOrNumber() || (s.size()==7 && (s[5]!='=' || !s[6].isLetterOrNumber())) ||
+        word.reviewed || s!=word.originalText || word.layoutBlock || word.geometryInferred ||
+        !word.alternative.text.isEmpty() || !word.latexText.isEmpty() || word.confidence<0 || word.confidence>=85 ||
+        (reading.readingEngine!="fastimr" && reading.readingEngine!="fastimr-book") || reading.confidence<98 ||
+        latex.size()!=s.size() || latex.left(2)!=s.left(2) || latex[2]!='{' || latex[4]!='}' ||
+        !latex[3].isLetterOrNumber() || latex.mid(5)!=s.mid(5)) return false;
+    const auto &box=reading.bounds;
+    if (!gray.rect().contains(box) || !box.contains(word.bounds.center()) ||
+        box.height()<10 || box.height()>240 || box.width()>8*box.height()) return false;
+    // At the normal threshold, two italic strokes can touch. Only try
+    // separating them when there are too few components, never drop ink
+    // from an extra delimiter to make the count fit.
+    const int count=s.size()==5 ? 2 : 5;
+    auto parts=inkComponents(gray,box);
+    if (parts.size()<count) parts=inkComponents(gray,box,135);
+    if (parts.size()!=count) return false;
+    std::ranges::sort(parts,{},&QRect::left);
+    const auto base=parts[0], mark=parts[1];
+    const int h=base.height();
+    if (h<9 || mark.height()<.32*h || mark.height()>h || mark.width()>1.1*h ||
+        mark.left()<=base.center().x() || mark.left()-base.right()>.5*h) return false;
+    if (count==5) {
+        const auto sign=printedEquals({parts[2],parts[3]},box,h,gray);
+        if (sign.isEmpty() || sign.left()<=mark.right() || parts[4].left()<=sign.right() ||
+            std::abs(parts[4].bottom()-base.bottom())>.30*h) return false;
+    }
+    if (s[1]=='^') return mark.top()<base.top() && mark.bottom()<=base.bottom()-.22*h;
+    return mark.top()>=base.top()+.35*h && mark.bottom()>=base.bottom()+.15*h;
+}
+
+// A narrow digit or the start of the Greek product can own a whole
+// fraction. Require a separate rule with a glyph above and below it.
+static bool printedFactor(const QImage &gray, QRect box, QRect argument)
+{
+    if (box.height()<14 || box.height()>240 || box.width()>12*box.height() ||
+        !gray.rect().contains(box)) return false;
+    const auto ink=inkComponents(gray,box,165);
+    if (ink.size()>64) return false;
+    for (const auto &bar : ink) {
+        if (!argument.contains(bar.center()) || bar.width()<3*bar.height() ||
+            bar.width()<.2*box.height() || bar.width()>.75*box.height() ||
+            std::abs(bar.center().y()-box.center().y())>.16*box.height()) continue;
+        bool above=false, below=false;
+        for (const auto &g : ink) {
+            if (g.height()<.2*box.height() || g.width()>1.2*bar.width() ||
+                std::abs(g.center().x()-bar.center().x())>.25*bar.width()) continue;
+            above |= g.bottom()<bar.top();
+            below |= g.top()>bar.bottom();
+        }
+        if (above && below) return true;
+    }
+    return false;
+}
+
 bool plausiblePageFormula(const QVector<OcrWord> &words, const QVector<int> &span, const OcrWord &reading,
                           const QImage &gray, QRect fractionRule, const QImage &detail)
 {
@@ -391,6 +511,27 @@ bool plausiblePageFormula(const QVector<OcrWord> &words, const QVector<int> &spa
     if (std::ranges::any_of(span,[&](int i){return i<0 || i>=words.size();})) return false;
     auto native=nativeSpan(words,span,reading,gray,fractionRule,detail);
     if (native.trimmed().isEmpty()) return false;
+    if ((span.size()==2 || (span.size()==3 && words[span[1]].text.size()==1 && words[span[1]].text[0].isDigit())) &&
+        greekTrigProduct(words[span.first()].text,words[span.last()].text)) {
+        // Keep the text model's function, letters and punctuation. Only
+        // a visible fraction can replace or supply the missing factor.
+        const auto display=core::unicodeFormulaText(latex,true).text.remove(' ');
+        if (display!=native) {
+            const auto &name=words[span.first()].text;
+            const auto &product=words[span.last()].text;
+            static const QRegularExpression fraction(R"(^\(\d/[1-9]\)$)");
+            if (reading.confidence<90 || !reading.readingEngine.startsWith("fastimr") ||
+                !display.startsWith(name) || !display.endsWith(product) ||
+                !fraction.match(display.mid(name.size(),display.size()-name.size()-product.size())).hasMatch() ||
+                !printedFactor(gray,reading.bounds,words[span[1]].bounds)) return false;
+        }
+    }
+    if (const auto name=damagedTrigFunction(native); !name.isEmpty()) {
+        // The extra window was justified by a printed theta. Reject
+        // a result which drops that factor or changes the function.
+        if (reading.confidence<90 || !latex.contains("\\theta") ||
+            !(latex.startsWith("\\"+name) || latex.startsWith("\\operatorname{"+name+"}"))) return false;
+    }
     if (const auto &w=words[span.first()]; w.text.size()==2 && w.text.front().isDigit() &&
         QStringLiteral(".,;").contains(w.text.back()) && native.trimmed()==w.text &&
         reading.bounds.right()>w.bounds.right()+.45*w.bounds.height()) {
@@ -400,6 +541,8 @@ bool plausiblePageFormula(const QVector<OcrWord> &words, const QVector<int> &spa
     }
     if (span.size()==1) {
         const auto &w=words[span.first()];
+        if (printedScriptNotation(gray,w,reading))
+            native.remove('(').remove(')');
         if (leadingFunction(gray,w)) {
             static const QRegularExpression call(R"(^[A-Za-z]\((?:[A-Z]|\\[A-Z][a-z]+)\)$)");
             return reading.readingEngine.startsWith("fastimr") && reading.confidence>=97 &&

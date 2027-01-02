@@ -1,4 +1,5 @@
 #include "tesseractengine.h"
+#include "imageprocessor.h"
 #include "recognitionrecorder.h"
 #include "tesseractscripts.h"
 #include <QScopeGuard>
@@ -279,7 +280,8 @@ std::expected<core::OcrPage, OcrError> TesseractEngine::recognize(
     if (!temporary.isValid())
         return std::unexpected(OcrError{QStringLiteral("Could not create OCR temporary files.")});
     const QString imagePath = temporary.filePath(QStringLiteral("input.png"));
-    if (!image.save(imagePath, "PNG"))
+    const auto input=options.singleTextLine ? ImageProcessor::descreenTextLine(image) : image;
+    if (!input.save(imagePath, "PNG"))
         return std::unexpected(OcrError{QStringLiteral("Could not prepare the OCR image.")});
     if (interrupted()) return std::unexpected(OcrError{{}, true});
     OcrOptions resolved = options;
@@ -320,6 +322,7 @@ std::expected<core::OcrPage, OcrError> TesseractEngine::recognize(
         }
     });
     QJsonObject modelEvidence{{"inline_subscripts", scripts}};
+    if (input.cacheKey()!=image.cacheKey()) modelEvidence["descreened_line"]=true;
     if(options.history) {
         // Resolve version and data location once per executable/environment.
         // Recheck traineddata fingerprints independently, using file identity.
@@ -415,10 +418,10 @@ std::expected<core::OcrPage, OcrError> TesseractEngine::recognize(
     auto page = parseTsv(tsv, image.size(), resolved);
     if (scripts && page) {
         QFile hocr(outputBase + ".hocr");
-        if (!hocr.open(QIODevice::ReadOnly) || !applyHocrScripts(*page, hocr, options.refineInlineScripts, &image)) {
+        if (!hocr.open(QIODevice::ReadOnly) || !applyHocrScripts(*page, hocr, options.refineInlineScripts, &input)) {
             structuredOutput["warnings"] = QJsonArray{QStringLiteral("Tesseract's hOCR output could not be read for script positions.")};
         } else if (options.refineInlineScripts &&
-                   !rereadScripts(*page, image, executable, temporary.path(), environment, interrupted)) {
+                   !rereadScripts(*page, input, executable, temporary.path(), environment, interrupted)) {
             structuredOutput["warnings"] = QJsonArray{QStringLiteral("Inline script rereading failed. Kept the original characters.")};
         }
         if (interrupted()) return std::unexpected(OcrError{{}, true});

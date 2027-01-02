@@ -172,7 +172,8 @@ private slots:
                      "while [ \"$#\" -gt 1 ]; do\n"
                      "    if [ \"$1\" = \"--book-pairs\" ]; then\n"
                      "        grep -Fq '\"0\":\"S^3\"' \"$2\" || exit 2\n"
-                     "        echo '[{\"box\":[10,10,23,20],\"text\":\"S^{3}\",\"confidence\":0.62,\"mode\":\"inline-book\"}]'\n"
+                     "        echo '[{\"box\":[10,10,23,20],\"text\":\"S^{3}\",\"confidence\":0.62,"
+                     "\"review_confidence\":0.87,\"mode\":\"inline-book\"}]'\n"
                      "        exit 0\n"
                      "    fi\n"
                      "    shift\n"
@@ -205,6 +206,8 @@ private slots:
         QVERIFY2(result, qPrintable(result ? QString() : result.error().message));
         QCOMPARE(result->words.size(), 1);
         QCOMPARE(result->words.first().readingEngine, "fastimr-book");
+        QCOMPARE(result->words.first().confidence, 62.);
+        QCOMPARE(result->words.first().reviewConfidence(), 87.);
         processing::refinePageSymbols(*result, scan, {}, dictionary.get());
         QCOMPARE(dictionary->powers.size(), 1);
     }

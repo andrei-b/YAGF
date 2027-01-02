@@ -514,6 +514,10 @@ def _gated_print(verifier, reading, crop, original, extended, parameters):
         check = partial(check, original_confidence=reading.confidence)
     match = _read_print(check, original, extended, reading.latex if trusted else "")
     if not match:
+        # The sequence reader may identify the crop as math but be
+        # unsure about a single letter. Require visual confirmation.
+        if not trusted and hasattr(type(verifier), "confirm_symbol"):
+            return verifier.confirm_symbol(original, reading.latex, reading.confidence)
         return None
     text, score = match
     if (score >= .92 or _strong_layout(text, score, minimum=.84)
@@ -527,6 +531,56 @@ def _weak_pair(entry):
         text = entry.get("text", "").replace(" ", "")
         if PAIR.fullmatch(text):
             return text
+
+
+def _retry_small_fraction(reader, crop, deadline):
+    """Recheck a failed crop with a visible stack of two small figures."""
+    w, h = crop.size
+    if not (24 <= h <= 120 and h <= w <= 8*h):
+        return None
+    gray = np.asarray(crop.convert("L"))
+    paper = int(np.searchsorted(np.bincount(gray.ravel(), minlength=256).cumsum(), .72*gray.size))
+    contrast = paper-int(gray.min())
+    if contrast < 45:
+        return None
+    ink = gray < paper-.30*contrast
+
+    def edges(mask):
+        return np.flatnonzero(np.diff(mask, prepend=False, append=False))
+
+    # Look for an isolated column containing a thin rule and a figure on
+    # either side. An equals sign or a dot above a letter has only two bands.
+    for left, right in edges(ink.any(0)).reshape(-1, 2):
+        width = right-left
+        if not .20*h <= width <= .85*h:
+            continue
+        column = ink[:, left:right]
+        rows = edges(column.any(1))
+        if len(rows) != 6:
+            continue
+        a, b, top, bottom, c, d = rows
+        if (min(b-a, d-c) >= .22*h and bottom-top <= .10*h and .33*h <= top <= .61*h
+                and column[top:bottom].sum(1).max() >= .90*width):
+            break
+    else:
+        return None
+
+    # The thin gaps around the rule can disappear when resampling. Require
+    # two complete matching readings, including any terminal punctuation.
+    y, x = np.nonzero(ink)
+    tight = crop.crop((x.min(), y.min(), x.max()+1, y.max()+1))
+    votes = []
+    for height in (32, 36):
+        if time.monotonic() >= deadline:
+            return None
+        size = round(tight.width*height/tight.height), height
+        match = reader(tight.resize(size, Image.Resampling.BICUBIC), "")
+        if not match or match[1] < .90 or not re.search(r"\\frac\{\d\}\{[1-9]\}", match[0]):
+            return None
+        votes.append(match)
+    if votes[0][0] == votes[1][0] and max(p for _, p in votes) >= .94:
+        return min(votes, key=lambda v: v[1])
+    return None
 
 
 def _verify_print(verifier, parameters, entry, crop, extended, detail):
@@ -574,7 +628,8 @@ def _crop(image, box, exclusions):
 
 
 def recognize(readers, image, boxes, deadline, retry_path=None, *,
-              book_pairs=None, verifier=None, spatial=None, detail=None, book=None, masks=None):
+              book_pairs=None, verifier=None, spatial=None, detail=None, book=None, masks=None,
+              symbol_crops=(), symbol_check=None):
     results = []
     masks = masks or {}
     use_print = "inline" in readers and verifier and hasattr(type(verifier), "printed")
@@ -609,6 +664,16 @@ def recognize(readers, image, boxes, deadline, retry_path=None, *,
             if time.monotonic() >= deadline:
                 break
             crop = _crop(image, box, masks.get(start+i, ()))
+            if start+i in symbol_crops:
+                # This rectangle holds exactly one suspect printed mark.
+                # Never turn it into a formula through another decoder.
+                entry = entries[i]
+                match = symbol_check(crop) if symbol_check else None
+                if match and match[1] >= .97:
+                    entry.update(text=match[0], confidence=match[1], mode="symbol")
+                else:
+                    entry.update(mode="unchanged")
+                continue
             bounds = ImageOps.invert(crop).point(lambda v: 255 if v > 65 else 0).getbbox()
             if bounds:
                 if use_print or (book is not None and "inline" in readers):
@@ -773,6 +838,20 @@ def recognize(readers, image, boxes, deadline, retry_path=None, *,
     if candidates:
         for i in _repeated_scripts(results, candidates):
             deferred.pop(i, None)
+    if deferred and use_print:
+        # A page of difficult crops can exhaust the deadline in the
+        # fallback decoder. Check small printed fractions first, after
+        # all book matches, without displacing a compact reading.
+        for i, (_, compact) in list(deferred.items()):
+            if time.monotonic() >= deadline:
+                break
+            if compact:
+                continue
+            crop = _crop(image, boxes[i], masks.get(i, ()))
+            match = _retry_small_fraction(verifier.printed, crop, deadline)
+            if match:
+                _use_print(results[i], match)
+                del deferred[i]
     if deferred:
         fallback(retry_path, boxes, results, list(deferred), deadline, masks)
         for i, (uncertain, compact) in deferred.items():
@@ -786,10 +865,31 @@ def recognize(readers, image, boxes, deadline, retry_path=None, *,
         print("YAGF_PROGRESS", json.dumps({"done": len(results), "total": len(boxes)}),
               file=sys.stderr, flush=True)
     for entry in results:
-        if "text" not in entry and "error" not in entry:
+        if "text" not in entry and "error" not in entry and entry.get("mode") != "unchanged":
             entry["error"] = ("Formula time budget exhausted" if time.monotonic() >= deadline
                               else "FastIMR could not read this equation crop.")
     return results
+
+
+def review_confidences(results, image, boxes, masks, deadline):
+    """Score only the final inline choice. Selection still uses raw scores."""
+    try:
+        from fastimr import ConfidenceModel
+    except ImportError:
+        return  # Older versions return only the decoder confidence.
+    try:
+        model = ConfidenceModel(os.environ.get("YAGF_FASTIMR_CONFIDENCE_MODEL") or None)
+        for i, (entry, box) in enumerate(zip(results, boxes, strict=True)):
+            if time.monotonic() >= deadline:
+                break
+            if (entry.get("mode") not in ("inline", "inline-book", "expression")
+                    or not entry.get("text") or "confidence" not in entry):
+                continue
+            crop = _crop(image, box, masks.get(i, ()))
+            entry["review_confidence"] = model.estimate(
+                crop, entry["text"], entry["confidence"], verification=entry.get("verification"))
+    except (OSError, ValueError, RuntimeError) as error:
+        print(f"Skipping optional FastIMR review estimate: {error}", file=sys.stderr)
 
 
 def main():
@@ -801,6 +901,7 @@ def main():
     mode.add_argument("--inline", action="store_true")
     mode.add_argument("--display-only", action="store_true")
     parser.add_argument("--spelling", action="store_true")
+    parser.add_argument("--symbol-crops", help="Comma-separated indices of isolated marks in a spelling batch")
     parser.add_argument("--local-fallback", action="store_true")
     parser.add_argument("--book-pairs", type=Path)
     parser.add_argument("--masks", type=Path, help="Excluded rectangles relative to each crop")
@@ -823,6 +924,13 @@ def main():
         print("YAGF_PROGRESS", json.dumps({"model_version": installed}), file=sys.stderr, flush=True)
     with Image.open(args.image) as image:
         boxes = json.loads(args.boxes.read_text()) if args.boxes else [[0, 0, *image.size]]
+        symbols = set()
+        if args.symbol_crops:
+            if not (args.inline and args.spelling and re.fullmatch(r"[0-9]+(?:,[0-9]+)*", args.symbol_crops)):
+                sys.exit("Symbol checks require indices in an inline spelling batch.")
+            symbols = {int(i) for i in args.symbol_crops.split(",")}
+            if any(i >= len(boxes) for i in symbols):
+                sys.exit("Invalid FastIMR symbol crop index.")
         for x, y, right, bottom in boxes:
             if not (0 <= x < right <= image.width and 0 <= y < bottom <= image.height):
                 sys.exit("Invalid FastIMR equation crop.")
@@ -842,20 +950,28 @@ def main():
         if not args.spelling:
             book = load_book(os.environ.get("YAGF_FASTIMR_BOOK_DIR"), args.book_source, args.book_page,
                              source_page=args.book_source_page)
-        if args.inline and not args.spelling:
-            if args.book_pairs:
+        symbol_check = None
+        if args.inline and (not args.spelling or symbols):
+            if not args.spelling and args.book_pairs:
                 book_pairs = json.loads(args.book_pairs.read_text())
             try:
                 from fastimr import InlineVerifier
             except ImportError:
                 pass  # Older FastIMR wheels have no independent glyph classifier.
             else:
-                verifier = InlineVerifier()
-            if args.local_fallback and os.environ.get("YAGF_FASTIMR_SPATIAL_RETRY", "1") != "0":
+                # Spelling batches can also contain ordinary text. Enabling
+                # a glyph check cannot change how the other crops are read.
+                if args.spelling:
+                    symbol_check = getattr(InlineVerifier(), "symbol", None)
+                else:
+                    verifier = InlineVerifier()
+            if not args.spelling and args.local_fallback and os.environ.get("YAGF_FASTIMR_SPATIAL_RETRY", "1") != "0":
                 spatial = SpatialRetry(Reader)
         results = recognize(readers, image, boxes, deadline, retry_path,
                             book_pairs=book_pairs, verifier=verifier, spatial=spatial, detail=args.detail,
-                            book=book, masks=masks)
+                            book=book, masks=masks, symbol_crops=symbols, symbol_check=symbol_check)
+        if args.inline and not args.spelling:
+            review_confidences(results, image, boxes, masks, deadline)
         print(json.dumps(results, allow_nan=False))
 
 

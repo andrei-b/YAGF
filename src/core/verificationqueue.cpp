@@ -106,7 +106,7 @@ void indexPageTargets(const OcrPage &page, const QHash<QString,unsigned> &issues
         const auto flags = issues.value(word.id);
         VerificationItem item{page.number,word.id,word.text,word.bounds,flags};
         item.reviewed = word.reviewed;
-        item.confidence = word.confidence;
+        item.confidence = word.reviewConfidence();
         if ((flags & uncertain) && !word.layoutBlock) queue.uncertainWords.append(item);
         const int ocr=hierarchy.value(word.id,-1);
         int owner=imageOwner(word,true);
@@ -202,7 +202,8 @@ VerificationQueue buildVerificationQueue(const OcrDocument &document, const Spel
             if ((word.layoutBlock && (word.readingEngine == "rapid-latex-ocr" || isFormulaWord(*page, word) ||
                                      !mathTextSpans(formulaSourceText(word)).isEmpty())) ||
                 (word.alternative.formula && !word.alternative.text.isEmpty())) reasons |= MathReading;
-            if (word.confidence >= 0 && word.confidence < threshold) reasons |= LowConfidence;
+            const auto confidence=word.reviewConfidence();
+            if (confidence >= 0 && confidence < threshold) reasons |= LowConfidence;
             if (!word.alternative.text.isEmpty() && word.alternative.text.simplified() != word.text.simplified()) reasons |= ConflictingReading;
             if (geometry.contains(i)) reasons |= GeometryAnomaly;
             if (unknown) {
@@ -212,7 +213,7 @@ VerificationQueue buildVerificationQueue(const OcrDocument &document, const Spel
             if (reasons) {
                 issues.insert(word.id,reasons);
                 result.items.append({number, word.id, word.text, word.bounds, reasons, false});
-                result.items.last().confidence=word.confidence;
+                result.items.last().confidence=confidence;
             }
         }
         for (const auto &word : page->pendingCorrections)

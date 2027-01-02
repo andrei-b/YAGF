@@ -3877,7 +3877,8 @@ void MainWindow::showDocument()
     for (OcrWord &word : page->words) {
         const int i = wordList->count();
         displayedWords.append(&word);
-        const bool uncertain = !word.reviewed && word.confidence >= 0 && word.confidence < 70;
+        const auto confidence=word.reviewConfidence();
+        const bool uncertain = !word.reviewed && confidence >= 0 && confidence < 70;
         const QColor outline = uncertain ? QColor(185, 108, 10) : QColor(20, 90, 220);
         const QColor fill = uncertain ? QColor(245, 170, 45, 45) : QColor(20, 90, 220, 35);
         QPainterPath path;
@@ -3899,10 +3900,10 @@ void MainWindow::showDocument()
         }
         auto *item = new QListWidgetItem(word.text, wordList);
         if (word.reviewed) item->setForeground(QColor(0, 90, 20));
-        else if (word.confidence >= 0 && word.confidence < 70)
+        else if (uncertain)
             item->setForeground(QColor(160, 95, 0));
         item->setToolTip(tr("Confidence: %1; box: %2, %3, %4 × %5; source fragments: %6")
-                         .arg(word.confidence).arg(word.bounds.x()).arg(word.bounds.y())
+                         .arg(confidence).arg(word.bounds.x()).arg(word.bounds.y())
                          .arg(word.bounds.width()).arg(word.bounds.height()).arg(word.sourceBoxes.size()));
         if (!page->specialistSpan(i).isEmpty()) {
             item->setIcon(style()->standardIcon(QStyle::SP_FileDialogContentsView));
@@ -4722,8 +4723,8 @@ void MainWindow::updateSelection(const QVector<int> &indices, bool openEditor)
     wordList->clearSelection();
     for (int i = 0; i < wordBoxes.size(); ++i) {
         const bool selected = selectedSet.contains(i);
-        const bool uncertain = !displayedWords.at(i)->reviewed &&
-                               displayedWords.at(i)->confidence >= 0 && displayedWords.at(i)->confidence < 70;
+        const auto confidence=displayedWords.at(i)->reviewConfidence();
+        const bool uncertain = !displayedWords.at(i)->reviewed && confidence >= 0 && confidence < 70;
         wordBoxes[i]->setPen(overlayPen(selected ? QColor(215, 65, 25) :
                                        uncertain ? QColor(185, 108, 10) : QColor(20, 90, 220),
                                        selected ? 2 : 1,

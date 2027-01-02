@@ -21,6 +21,116 @@ spec.loader.exec_module(fastimr_ocr)
 
 
 class FastImrFallbackTests(unittest.TestCase):
+    def test_fraction_retry_requires_a_rule_and_the_same_reading_at_both_sizes(self):
+        image = Image.new("L", (164, 54), 231)
+        draw = ImageDraw.Draw(image)
+        for box in [(6, 14, 53, 38), (80, 4, 88, 23), (77, 29, 90, 49), (105, 10, 153, 38)]:
+            draw.rectangle(box, fill=18)
+        text = r"\cos\frac{1}{2}\theta\pi,"
+        retry = fastimr_ocr._retry_small_fraction
+        read = Mock()
+        deadline = time.monotonic()+10
+        self.assertIsNone(retry(read, image, deadline))
+        draw.rectangle((73, 25, 94, 26), fill=18)
+        self.assertIsNone(retry(read, image, time.monotonic()-1))
+        read.assert_not_called()
+        for second in [None, (text[:-1], .99), (text, .89), ("x=2", .99), (text.replace("2", "3"), .98)]:
+            read.side_effect = [(text, .97), second]
+            self.assertIsNone(retry(read, image, deadline))
+        read.side_effect = [(text, .91), (text, .93)]
+        self.assertIsNone(retry(read, image, deadline))
+        read.reset_mock()
+        read.side_effect = [(text, .91), (text, .98)]
+        self.assertEqual(retry(read, image, deadline), (text, .91))
+        self.assertEqual([call.args[0].height for call in read.call_args_list], [32, 36])
+
+    def test_confirmed_small_fraction_precedes_slow_page_fallback(self):
+        image = Image.new("L", (328, 54), 231)
+        draw = ImageDraw.Draw(image)
+        for box in [(6, 14, 53, 38), (80, 4, 88, 23), (73, 25, 94, 26),
+                    (77, 29, 90, 49), (105, 10, 153, 38), (180, 8, 198, 41)]:
+            draw.rectangle(box, fill=18)
+        text = r"\cos\frac{1}{2}\theta\pi,"
+        weak = SimpleNamespace(latex="x_{i}", confidence=.52, math_score=.94, alternatives=())
+        readers = {"inline": SimpleNamespace(recognize_many=lambda crops: [weak, None])}
+
+        class Verifier:
+            def printed(self, crop, original):
+                return (text, .96) if crop.height in (32, 36) else None
+
+        def retry(path, boxes, entries, pending, *args):
+            self.assertEqual(pending, [1])
+            self.assertEqual(entries[0]["text"], text)
+            entries[1]["error"] = "Formula time budget exhausted"
+
+        spatial = Mock()
+        with patch.object(fastimr_ocr, "fallback", side_effect=retry) as fallback:
+            first, second = fastimr_ocr.recognize(
+                readers, image, [(0, 0, 164, 54), (164, 0, 328, 54)], time.monotonic()+10,
+                Path("page.png"), verifier=Verifier(), spatial=spatial)
+        fallback.assert_called_once()
+        spatial.check.assert_not_called()
+        self.assertEqual((first["text"], first["verification"]), (text, "print"))
+        self.assertEqual(second["error"], "Formula time budget exhausted")
+
+    def test_confidence_uses_final_choice_and_mask_without_changing_decoder_score(self):
+        model = Mock()
+        model.estimate.return_value = .46
+        image = Image.new("L", (60, 32), 0)
+        boxes = [(0, 0, 20, 32), (20, 0, 40, 32), (40, 0, 60, 32)]
+        results = [dict(mode="expression", text=r"h\to0", verification="print", confidence=.97),
+                   dict(mode="rapid-latex-ocr", text="x"), dict(mode="unchanged")]
+        with patch.dict(sys.modules, fastimr=SimpleNamespace(ConfidenceModel=lambda path: model)):
+            fastimr_ocr.review_confidences(results, image, boxes, {0: [[0, 0, 4, 32]]}, time.monotonic()+1)
+        model.estimate.assert_called_once()
+        crop, latex, score = model.estimate.call_args.args
+        self.assertEqual((crop.size, crop.getpixel((0, 5)), crop.getpixel((10, 5))), ((20, 32), 255, 0))
+        self.assertEqual((latex, score, model.estimate.call_args.kwargs), (r"h\to0", .97, {"verification": "print"}))
+        self.assertEqual(results[0]["confidence"], .97)
+        self.assertEqual(results[0]["review_confidence"], .46)
+        self.assertTrue(all("review_confidence" not in entry for entry in results[1:]))
+
+    def test_review_is_optional_with_an_older_reader_or_exhausted_budget(self):
+        model = Mock()
+        results = [dict(mode="inline-book", text="x^{2}", confidence=.91)]
+        args = results, Image.new("L", (20, 32)), [(0, 0, 20, 32)], {}
+        with patch.dict(sys.modules, fastimr=SimpleNamespace()):
+            fastimr_ocr.review_confidences(*args, time.monotonic()+1)
+        with patch.dict(sys.modules, fastimr=SimpleNamespace(ConfidenceModel=lambda path: model)):
+            fastimr_ocr.review_confidences(*args, time.monotonic()-1)
+        model.estimate.assert_not_called()
+        self.assertNotIn("review_confidence", results[0])
+
+    def test_suspect_glyphs_only_use_the_dedicated_check(self):
+        image = Image.new("L", (420, 22), 220)
+        boxes = [(i*12, 0, i*12+10, 22) for i in range(35)]
+        for box in boxes:
+            ImageDraw.Draw(image).rectangle(box, fill=0)
+        checked = Mock(side_effect=[(r"\in", .99), (r"\epsilon", .96), None])
+        ordinary = []
+
+        def read(images):
+            images = list(images)
+            ordinary.extend(images)
+            return [None for _ in images]
+
+        readers = {"inline": SimpleNamespace(recognize_many=read)}
+        results = fastimr_ocr.recognize(readers, image, boxes, time.monotonic()+10,
+                                        symbol_crops={2, 31, 33}, symbol_check=checked)
+        self.assertEqual(len(ordinary), 32)
+        self.assertEqual(checked.call_count, 3)
+        self.assertEqual(results[2], dict(text=r"\in", mode="symbol", confidence=.99, box=[24, 0, 10, 22]))
+        for index in (31, 33):
+            self.assertEqual(results[index]["mode"], "unchanged")
+            self.assertNotIn("text", results[index])
+            self.assertNotIn("error", results[index])
+        # Older installations lack the symbol method. Avoid the normal
+        # formula decoder even when every crop in a batch is a single mark.
+        skipped, = fastimr_ocr.recognize(readers, image, boxes[:1], time.monotonic()+10,
+                                        symbol_crops={0})
+        self.assertEqual(skipped["mode"], "unchanged")
+        self.assertEqual(len(ordinary), 32)
+
     def test_single_equation_rows_are_a_fallback_in_mixed_selections(self):
         image = Image.new("L", (200, 36), 255)
         ImageDraw.Draw(image).rectangle((10, 5, 135, 32), fill=0)

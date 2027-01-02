@@ -173,7 +173,10 @@ std::expected<core::OcrPage, OcrError> recognizeFormulaBoxes(
         word.bounds = box; word.layoutBlock = true; word.text = word.originalText = text;
         word.geometryInferred = true; // The selected crop is an editing extent, not a formula-model word box.
         word.readingEngine = provider->id();
-        if (reading->words.size() == 1) word.confidence = reading->words.first().confidence;
+        if (reading->words.size() == 1) {
+            word.confidence = reading->words.first().confidence;
+            word.formulaConfidence = reading->words.first().formulaConfidence;
+        }
         page.words.append(std::move(word));
         appendRecognitionEvidence(page, *reading, box.topLeft());
     }
@@ -251,7 +254,8 @@ std::expected<RecognitionResult, OcrError> MathOcrEngine::recognizeResult(
 
 std::expected<core::OcrPage, OcrError> MathOcrEngine::recognizeBoxes(
     const QImage &image, const OcrOptions &options, std::stop_token stop, const QList<QRect> &boxes,
-    QStringList *warnings, int timeBudgetMs, const QHash<QRect,QRegion> &masks, Pass pass)
+    QStringList *warnings, int timeBudgetMs, const QHash<QRect,QRegion> &masks, Pass pass,
+    const QSet<int> &symbolCrops)
 {
     const bool record=options.history && !options.historyNativeCall;
     core::RecognitionRun run;if(record)run=options.history->begin(id(),modelIdentifier(),image,options);
@@ -334,7 +338,15 @@ std::expected<core::OcrPage, OcrError> MathOcrEngine::recognizeBoxes(
         if (physical > 0 && physical != options.pageNumber)
             arguments << "--book-source-page" << QString::number(physical);
     }
-    if (fastImr && pass==Pass::Full && options.historyRole == "spelling-formula") arguments << "--spelling";
+    if (fastImr && pass==Pass::Full && options.historyRole == "spelling-formula") {
+        arguments << "--spelling";
+        if (inlineOnly && !symbolCrops.isEmpty()) {
+            QStringList indices;
+            for (int i=0;i<boxes.size();++i)
+                if (symbolCrops.contains(i)) indices.append(QString::number(i));
+            arguments << "--symbol-crops" << indices.join(',');
+        }
+    }
     else if (fastImr) {
         const bool display=pass==Pass::DisplayScan;
         if (display) arguments << "--display-only";
@@ -486,6 +498,10 @@ std::expected<core::OcrPage, OcrError> MathOcrEngine::recognizeBoxes(
             (!boxes.isEmpty() && !boxes.contains(bounds)))
             return std::unexpected(OcrError{QStringLiteral("Invalid local math OCR reading.")});
         seen.append(bounds);
+        // A single-symbol check can only accept an explicit result from
+        // the glyph verifier. Older readers abstain on these crops.
+        const bool symbol=!symbolCrops.isEmpty() && symbolCrops.contains(boxes.indexOf(bounds));
+        if (symbol && (entry["mode"].toString()!="symbol" || entry["confidence"].toDouble()<.97)) continue;
         // A tentative display is only a positive detection when the
         // layout reader recognized it. Abstaining keeps the native text.
         if (pass==Pass::DisplayScan && (entry["mode"].toString()!="display" ||
@@ -517,7 +533,14 @@ std::expected<core::OcrPage, OcrError> MathOcrEngine::recognizeBoxes(
             if (!(score >= 0 && score <= 1))
                 return std::unexpected(OcrError{QStringLiteral("Invalid FastIMR confidence.")});
             word.confidence = 100 * score;
+            if (inlineOnly && !symbol && entry.contains("review_confidence")) {
+                const double review=entry["review_confidence"].toDouble(-1);
+                if (!(review>=0 && review<=1))
+                    return std::unexpected(OcrError{QStringLiteral("Invalid FastIMR review confidence.")});
+                word.formulaConfidence=100*review;
+            }
             if (entry["mode"].toString()=="inline-book") word.readingEngine = "fastimr-book";
+            if (symbol) word.readingEngine = "fastimr-symbol";
             word.geometryInferred = true;
         }
         page.words.append(std::move(word));

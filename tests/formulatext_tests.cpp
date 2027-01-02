@@ -30,6 +30,13 @@ int main(int argc,char **argv)
         {R"(\psi\leq\alpha+\beta)","ψ≤α+β"},
         {R"(l\leqslant k-1,\quad\alpha_i\geqslant0)","l⩽k−1,\u2003αᵢ⩾0"},
         {R"(x^{2}+n^{-1})","x²+n⁻¹"},
+        {R"(x^{q}=n)","x^(q)=n"},
+        {R"(‘x^{2}<2’)","‘x²<2’"},
+        {R"(‘x^{2}>2.’)","‘x²>2.’"},
+        {R"((x+h)^{p/q})","(x+h)^(p/q)"},
+        {R"(\xi^{1-s}\to0)","ξ^(1−s)→0"},
+        {R"(\phi(n)\to0.)","ϕ(n)→0."},
+        {R"(h\to0,)","h→0,"},
         {R"(a_{n+1}+b_{ij})","aₙ₊₁+bᵢⱼ"},
         {R"(\frac{a+b}{c})","(a+b)/c"},
         {R"(\frac{a}{bc})","a/(bc)"},
@@ -39,6 +46,8 @@ int main(int argc,char **argv)
         {R"(\mathbb{R}\to\mathbb{C})","ℝ→ℂ"},
         {R"(\mathfrak{ACHIRZ})","𝔄ℭℌℑℜℨ"},
         {R"(\mathbf{x}+\mathcal{F})","𝐱+ℱ"},
+        {R"(\boldsymbol{\chi}+\mathbf{x}+\boldsymbol{x})","𝛘+𝐱+𝒙"},
+        {R"(\mathcal{Y}(y)\in X)","𝒴(y)∈X"},
         {R"(\mathscr{L}(1)\ltimes X\Longrightarrow Y)","ℒ(1)⋉X⟹Y"},
         {R"(A\xrightarrow[i]{n}B\xleftarrow{f}C)","A⟶ᵢⁿB⟵^(f)C"},
         {R"(\not\in A)","∉A"},
@@ -49,6 +58,10 @@ int main(int argc,char **argv)
     for (const auto &[latex,expected]:expressions) {
         const auto converted=core::unicodeMath(latex);
         if (!converted || *converted!=expected) qFatal("Conversion %s: expected [%s], got [%s]",qPrintable(latex),qPrintable(expected),qPrintable(converted?*converted:converted.error()));
+    }
+    for (const auto c:QStringLiteral("𝛘𝐱𝒙𝒴𝛃𝛟").toUcs4()) {
+        const auto latex=core::latexForUnicode(c);
+        assert(!latex.isEmpty() && core::unicodeMath(latex)==QString::fromUcs4(&c,1));
     }
     assert(!core::unicodeMath(R"(\input{secret})"));
     assert(!core::unicodeMath(R"(\frac{a}{b)"));

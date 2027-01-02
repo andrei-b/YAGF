@@ -53,22 +53,27 @@ QString styled(const QString &text,const QString &style)
             if (style=="mathfrak") code=fraktur.value(c,0x1d504+c.unicode()-'A');
             else if (style=="mathbb") code=doubleStruck.value(c,0x1d538+c.unicode()-'A');
             else if (style=="mathcal") code=calligraphic.value(c,0x1d49c+c.unicode()-'A');
-            else if (style=="mathbf" || style=="boldsymbol") code=0x1d400+c.unicode()-'A';
+            else if (style=="mathbf") code=0x1d400+c.unicode()-'A';
+            else if (style=="boldsymbol") code=0x1d468+c.unicode()-'A';
             else if (style=="mathit") code=0x1d434+c.unicode()-'A';
         } else if (c>='a' && c<='z') {
             if (style=="mathfrak") code=0x1d51e + c.unicode()-'a';
             else if (style=="mathbb") code=0x1d552+c.unicode()-'a';
             else if (style=="mathcal") code=calligraphic.value(c,0x1d4b6+c.unicode()-'a');
-            else if (style=="mathbf" || style=="boldsymbol") code=0x1d41a+c.unicode()-'a';
+            else if (style=="mathbf") code=0x1d41a+c.unicode()-'a';
+            else if (style=="boldsymbol") code=0x1d482+c.unicode()-'a';
             else if (style=="mathit") code=c=='h'?0x210e:0x1d44e + c.unicode()-'a';
         } else if (c>='0' && c<='9') {
             if (style=="mathbb") code=0x1d7d8+c.unicode()-'0';
             else if (style=="mathbf" || style=="boldsymbol") code=0x1d7ce + c.unicode()-'0';
         }
         if (style=="boldsymbol" || style=="mathbf") {
-            const QString upper=QString::fromUtf8("ΑΒΓΔΕΖΗΘΙΚΛΜΝΞΟΠΡϴΣΤΥΦΧΨΩ"), lower=QString::fromUtf8("αβγδεζηθικλμνξοπρςστυφχψω");
+            const auto upper=QStringLiteral("ΑΒΓΔΕΖΗΘΙΚΛΜΝΞΟΠΡϴΣΤΥΦΧΨΩ");
+            const auto lower=QStringLiteral("αβγδεζηθικλμνξοπρςστυφχψω");
+            const auto variants=QStringLiteral("ϵϑϰϕϱϖ");
             if (upper.contains(c)) code=0x1d6a8+upper.indexOf(c);
             else if (lower.contains(c)) code=0x1d6c2+lower.indexOf(c);
+            else if (variants.contains(c)) code=0x1d6dc+variants.indexOf(c);
         }
         out+=QString::fromUcs4(&code,1);
     }
@@ -314,6 +319,11 @@ QString latexForUnicode(char32_t symbol)
         for (const auto &name:names) {
             const auto points=symbols().value(name).toUcs4();
             if (points.size()==1 && points[0]>=128 && !QChar::isSpace(points[0]) && !map.contains(points[0])) map.insert(points[0],"\\"+name+' ');
+            if (points.size()==1 && QChar::script(points[0])==QChar::Script_Greek) {
+                const auto bold=styled(symbols().value(name),"boldsymbol").toUcs4();
+                if (bold.size()==1 && bold[0]!=points[0])
+                    map.insert(bold[0],"\\boldsymbol{\\"+name+'}');
+            }
         }
         map.insert(0x2212,"-");
         for (bool upper:{false,true}) {
@@ -327,7 +337,7 @@ QString latexForUnicode(char32_t symbol)
             const auto points=script(QString(c),false).toUcs4();
             if (points.size()==1) map.insert(points[0],QStringLiteral("{}_{")+c+'}');
         }
-        for (const auto &style:QStringList{"mathbb","mathcal","mathbf","mathit","mathfrak"})
+        for (const auto &style:QStringList{"mathbb","mathcal","boldsymbol","mathbf","mathit","mathfrak"})
             for (const auto c:QStringLiteral("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789")) {
                 const auto points=styled(QString(c),style).toUcs4();
                 if (points.size()==1 && points[0]!=c.unicode() && (style!="mathfrak" || !map.contains(points[0]))) map.insert(points[0],"\\"+style+'{'+c+'}');

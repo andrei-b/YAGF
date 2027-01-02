@@ -1,6 +1,7 @@
 #include "spellingformulas.h"
 #include "nestedformula.h"
 #include "inlinemathreader.h"
+#include "mathocrengine.h"
 #include "pagesymbols.h"
 #include "documentprocessor.h"
 #include "spellchecker.h"
@@ -361,6 +362,128 @@ private slots:
         QCOMPARE(p.specialistSpan(1),QVector<int>{1});
         QCOMPARE(p.words[1].alternative.text,"\\cong");
         QCOMPARE(p.words[1].text,"$");
+    }
+
+    void isolatedSignChecksProtectPricesReferencesAndEdits()
+    {
+        auto p=page({word("$",10),word("24",55),word("£40",100),word("€",145),word("2.50",190),
+                     word("a@b.org",10,40,2),word("@name",55,40,2),word("§",100,40,2),
+                     word("IV",145,40,2),word("§",190,40,2),word("5.",235,40,2),
+                     word("@",10,70,3),word("£",55,70,3),word("€",100,70,3),word("$",145,70,3),
+                     word("§",190,70,3),word("@",235,70,3),word("£",280,70,3)},"zz_ZZ");
+        for (auto &w:p.words) w.bounds.setSize(QSize(12,16));
+        p.words[11].reviewed=true;
+        p.words[12].originalText="edited";
+        p.words[13].geometryInferred=true;
+        p.words[14].alternative.text="x";
+        p.imageRegions={{"manual",p.words[15].bounds,{},false,"math"}};
+        const auto scan=image(p);
+        auto selected=[&](bool enabled) {
+            QVector<int> ids;
+            for (const auto &check:processing::spellingCandidates(p,scan,{},{},enabled))
+                if (!check.symbol.isEmpty()) ids.append(check.index);
+            return ids;
+        };
+        QVERIFY(selected(false).isEmpty());
+        QCOMPARE(selected(true),(QVector<int>{16,17}));
+    }
+
+    void explicitInlineReaderScansFirstPageWithoutExistingBlocks()
+    {
+        const auto text=page({word("Hello",20),word("world",75)},"eng");
+        core::OcrDocument fresh;
+        fresh.sourcePath=temporary.filePath("first-page.png");
+        QVERIFY(image(text).save(fresh.sourcePath));
+        processing::DocumentProcessor processor(nullptr,&fresh);
+        processor.setEngine(std::make_unique<FixtureTextEngine>(text));
+        const auto read=[&](bool enabled) {
+            std::optional<processing::OcrService> service;
+            if (enabled) service=processing::fastImrService();
+            QVERIFY(processor.setFormulaReaders(processing::localFormulaService(),service));
+            QSignalSpy steps(&processor,&processing::DocumentProcessor::recognitionStage);
+            QSignalSpy result(&processor,&processing::DocumentProcessor::recognized);
+            QSignalSpy failed(&processor,&processing::DocumentProcessor::failed);
+            processor.recognize(fresh.sourcePath,"eng",1);
+            QTRY_VERIFY_WITH_TIMEOUT(!processor.isBusy(),5000);
+            QVERIFY(failed.isEmpty());
+            QCOMPARE(result.size(),1);
+            QCOMPARE(std::ranges::any_of(steps,[](const auto &step) {
+                return step[1].toString()=="Locating inline formulas before splitting";
+            }),enabled);
+            const auto recognized=result.first().first().value<core::OcrPage>();
+            QCOMPARE(recognized.words.size(),2);
+            QCOMPARE(recognized.words[0].text,"Hello");
+            QCOMPARE(recognized.words[1].text,"world");
+        };
+        read(false);
+        read(true);
+    }
+
+    void isolatedGlyphReadingsNeedEvidenceAndContext()
+    {
+        using Reader=processing::MathOcrEngine;
+        const auto old=qgetenv("YAGF_FASTIMR_PYTHON");
+        const auto restore=qScopeGuard([&] {
+            if (old.isNull()) qunsetenv("YAGF_FASTIMR_PYTHON");
+            else qputenv("YAGF_FASTIMR_PYTHON",old);
+        });
+        const auto helper=temporary.filePath("symbol-check");
+        write(helper,R"py(#!/usr/bin/python3
+import json,sys
+assert '--spelling' in sys.argv and '--inline' in sys.argv
+ids=set(map(int,sys.argv[sys.argv.index('--symbol-crops')+1].split(',')))
+answers=[]
+for i,(l,t,r,b) in enumerate(json.load(open(sys.argv[3]))):
+    row={'box':[l,t,r-l,b-t]}
+    if i in ids:
+        row.update(text={10:r'\in',55:r'\in',100:r'\beta',145:r'\rho',190:'xx',245:r'\infty',305:r'\phi',
+                         65:r'\theta',155:r'\sigma'}[l],
+                   mode='inline' if l==145 else 'symbol',confidence=.94 if l==100 else .99)
+    else:
+        row.update(error='no reading')
+    answers.append(row)
+print(json.dumps(answers))
+)py");
+        QVERIFY(QFile::setPermissions(helper,QFileDevice::ReadOwner|QFileDevice::ExeOwner));
+        qputenv("YAGF_FASTIMR_PYTHON",QFile::encodeName(helper));
+        auto p=page({word("€",10),word("x",36),word("€",55),word("A",74),
+                     word("$",100,40,2),word("§",145,40,2),word("£",190,40,2),word("@",245,40,2),
+                     word("f(@)",280,70,3),word("@",355,70,3),
+                     word("when",10,100,4),word("6",65,100,4),word("and",100,100,4),word("0",155,100,4),
+                     word("are",195,100,4),word("O",240,100,4),word("zero",280,100,4)},"zz_ZZ");
+        for (auto &w:p.words) w.bounds.setSize(QSize(12,16));
+        p.words[8].bounds.setWidth(50);
+        auto scan=image(p);
+        QPainter ink(&scan);
+        ink.fillRect(p.words[8].bounds,Qt::white);
+        for (int x : {280,294,305,322}) ink.fillRect(x,70,7,16,Qt::black);
+        for (int x : {65,155,240}) {
+            ink.fillRect(x+2,102,8,12,Qt::white);
+            if (x!=240) ink.fillRect(x,107,12,2,Qt::black);
+        }
+        ink.end();
+        QVector<int> round;
+        for (const auto &check : processing::spellingCandidates(p,scan,{},{},true))
+            if (check.index>=10 && !check.symbol.isEmpty()) round.append(check.index);
+        QCOMPARE(round,(QVector<int>{11,13}));
+        Reader engine(Reader::Backend::FastIMRInline);
+        processing::OcrOptions settings;
+        settings.refineInlineScripts=true;
+        const auto result=processing::collectSpellingFormulaReadings(
+            p,scan,{},{},&engine,settings,nullptr,p.words[9].bounds,nullptr,false);
+        QVERIFY(result);
+        QCOMPARE(p.words[0].text,"€");
+        QCOMPARE(p.words[2].text,"∈");
+        QCOMPARE(p.words[2].readingEngine,"fastimr-symbol");
+        QCOMPARE(p.words[4].text,"$");
+        QCOMPARE(p.words[5].text,"§");
+        QCOMPARE(p.words[6].text,"£");
+        QCOMPARE(p.words[7].text,"∞");
+        QCOMPARE(p.words[8].text,"f(ϕ)");
+        QCOMPARE(p.words[9].text,"@");
+        QCOMPARE(p.words[11].text,"θ");
+        QCOMPARE(p.words[13].text,"0");
+        QCOMPARE(p.words[15].text,"O");
     }
 
     void mixedLettersAndDigitsBypassSpellingWithoutGuessingScripts()

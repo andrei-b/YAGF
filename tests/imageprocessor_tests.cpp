@@ -12,8 +12,47 @@
 using yagf::core::PreprocessSettings;
 using yagf::processing::ImageProcessor;
 
+static void testDescreenTextLine()
+{
+    QImage line(384,128,QImage::Format_Grayscale8);
+    line.fill(Qt::white);
+    line.setDotsPerMeterX(11811);
+    line.setDotsPerMeterY(11811);
+    const auto unchanged=[](const QImage &im) {
+        assert(ImageProcessor::descreenTextLine(im).cacheKey()==im.cacheKey());
+    };
+    unchanged(line);
+    // Fine, widely scattered points alone must remain untouched.
+    for (int y=4;y<124;y+=8)
+        for (int x=4;x<380;x+=8) line.scanLine(y)[x]=0;
+    unchanged(line);
+    line.fill(Qt::white);
+    // Dense pairs of tiny dots forming large strokes.
+    for (int start : {24,108,196,280})
+        for (int y=16;y<112;y+=2)
+            for (int x=start;x<start+24;x+=4) {
+                line.scanLine(y)[x]=0;
+                line.scanLine(y)[x+1]=0;
+            }
+    const auto original=line.copy();
+    const auto result=ImageProcessor::descreenTextLine(line);
+    assert(line==original && result.size()==line.size());
+    assert(result.dotsPerMeterX()==11811 && result.dotsPerMeterY()==11811);
+    assert(result.constScanLine(50)[36]>100 && result.constScanLine(50)[36]<210);
+    assert(result.constScanLine(50)[75]==255);
+    unchanged(result);
+    unchanged(line.copy(0,0,180,48));
+    // Solid type, including a small raised glyph, rules out filtering.
+    QPainter painter(&line);
+    painter.fillRect(60,40,18,55,Qt::black);
+    painter.fillRect(80,23,10,19,Qt::black);
+    painter.end();
+    unchanged(line);
+}
+
 int main()
 {
+    testDescreenTextLine();
     QImage clean(900, 650, QImage::Format_ARGB32);
     clean.fill(Qt::white);
     {

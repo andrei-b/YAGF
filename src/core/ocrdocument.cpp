@@ -72,6 +72,7 @@ QJsonObject wordJson(const OcrWord &word)
                                    {"font_size_pt", word.fontSizePt},
                                    {"source_font_size_pt", word.sourceFontSizePt}}}};
     writeScriptGlyphs(result, word.scripts);
+    if (word.formulaConfidence>=0) result.insert("formula_confidence",word.formulaConfidence);
     if (!word.readingEngine.isEmpty()) result.insert("reading_engine", word.readingEngine);
     if (!word.latexText.isEmpty()) result.insert("latex_text", word.latexText);
     if (!word.alternative.sourceTokens.isEmpty()) {
@@ -137,6 +138,10 @@ bool parseWord(const QJsonObject &json, int pageNumber, int width, int height, O
     word->text = json.value(QStringLiteral("text")).toString();
     if (!readScriptGlyphs(json, word->originalText, word->scripts)) return false;
     word->confidence = json.value(QStringLiteral("confidence")).toDouble();
+    if (json.contains("formula_confidence")) {
+        word->formulaConfidence=json["formula_confidence"].toDouble(-1);
+        if (!(word->formulaConfidence>=0 && word->formulaConfidence<=100)) return false;
+    }
     word->reviewed = json.value(QStringLiteral("reviewed")).toBool();
     word->id = json.value(QStringLiteral("id")).toString();
     if (json.contains(QStringLiteral("source_word_ids"))) {
@@ -177,6 +182,15 @@ bool parseWord(const QJsonObject &json, int pageNumber, int width, int height, O
          word->sourceFontSizePt < 0 || word->sourceFontSizePt > 72)) return false;
     return std::isfinite(word->confidence);
 }
+}
+
+double OcrWord::reviewConfidence() const
+{
+    // Unicode display preserves the formula source. A changed reading
+    // no longer has the evidence on which this estimate was based.
+    if (formulaConfidence>=0 && formulaConfidence<=100 && readingEngine.startsWith("fastimr") &&
+        formulaSourceText(*this)==originalText) return formulaConfidence;
+    return confidence;
 }
 
 QString OcrWord::fontFamilyCss() const

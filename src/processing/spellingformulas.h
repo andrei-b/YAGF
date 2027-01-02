@@ -12,10 +12,11 @@ struct SpellingCandidate {
     bool assignment;
     bool mathNotation;
     QRect ink;
+    QRect symbol;
 };
 // Check every text element locally, even when no formula service is installed.
 QVector<SpellingCandidate> spellingCandidates(const core::OcrPage &page, const QImage &image,
-    const QString &fallbackLanguage, std::stop_token stop);
+    const QString &fallbackLanguage, std::stop_token stop, bool checkSymbols=false);
 // Retry suspicious text in context. Only structurally confirmed expressions
 // can replace OCR automatically. Dictionary misses alone remain alternatives.
 std::expected<QStringList, OcrError> collectSpellingFormulaReadings(

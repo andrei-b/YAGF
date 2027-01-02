@@ -219,7 +219,14 @@ Token classify(const QImage &gray, const OcrWord &word, const Line &line, bool r
     const bool adjacent=operatorBefore || operatorAfter;
     static const QRegularExpression withArgument(R"(^(?:arc)?(?:sin|cos|tan|cot|ln|log|exp)([tuvxyz])[.,;:]?$)");
     const auto attached=withArgument.match(s);
-    const bool functionArg=attached.hasMatch() && (adjacent || s.startsWith("arc") || attached.captured(1)=="x");
+    // A product containing Greek letters can be joined to the function
+    // name, e.g. sin nθπ. A lowercase word beginning in "sin" or "cos"
+    // alone is insufficient evidence.
+    static const QRegularExpression attachedProduct(
+        R"(^(?:arc)?(?:sin|cos|tan|cot)(?=[\p{L}\d]{2,5}(?:[+=−-]|[.,;:]?$))[\p{L}\d]*[A-Zα-ω\d+=−-])");
+    const bool functionArg=(attached.hasMatch() && (adjacent || s.startsWith("arc") || attached.captured(1)=="x")) ||
+        (word.confidence>=0 && word.confidence<65 && s.size()<=16 &&
+         (attachedProduct.match(s).hasMatch() || (!damagedTrigFunction(s).isEmpty() && thetaProductInk(gray,line,b))));
     // In a Cyrillic line the lowercase italic m in max can look like т.
     const bool named=names.match(s).hasMatch() || functionArg ||
         (beforeGroup && word.confidence<60 && (s=="тах" || s=="мах"));
@@ -300,6 +307,12 @@ Token classify(const QImage &gray, const OcrWord &word, const Line &line, bool r
     t.startsOp=signs.contains(s.front()) || s.front()==u'—' || s.front()=='-';
     t.endsOp=signs.contains(s.back()) || s.back()==u'—' || s.back()=='-' ||
              (!embedded && (s.back()==':' || s.back()==u'®'));
+    // Infinity can end a limit. A differential or integral can begin
+    // an expression without an operand to its left.
+    if (s.startsWith(u'∞')) t.startsOp=false;
+    if (s.endsWith(u'∞')) t.endsOp=false;
+    if (s.startsWith(u'∂') || s.startsWith(u'∫')) t.startsOp=false;
+    if (s=="∞" || s=="∂" || s=="∫") t.op=false;
     return t;
 }
 
@@ -498,6 +511,68 @@ QVector<QRegion> damagedEquations(const QImage &gray, const Line &line, const QV
     return result;
 }
 
+// Text OCR can join a set relation into one word ("ze" for z ∈),
+// or stop before a right arrow. Locate the sign and both operands in
+// the original line. Never substitute characters in the text reading.
+QVector<QRegion> relationWindows(const QImage &gray, const Line &line, const QVector<OcrWord> &words)
+{
+    const int h=line.height;
+    QVector<QRegion> result;
+    auto parts=line.glyphs;
+    std::ranges::sort(parts,{},&QRect::left);
+    for (int i=1;i+1<parts.size();++i) {
+        const auto sign=parts[i];
+        const bool arrow=sign.width()>=.8*h && sign.width()<=2.2*h &&
+            std::abs(sign.center().y()-line.baseline+.35*h)<.28*h && rightArrowInk(gray,sign);
+        if (!arrow && (sign.height()<.48*h || sign.height()>1.2*h || sign.width()<.62*sign.height() ||
+                       sign.width()>1.18*sign.height() || std::abs(sign.bottom()+1-line.baseline)>.3*h ||
+                       sign.left()-parts[i-1].right()<.20*sign.height() ||
+                       !membershipInk(gray,sign))) continue;
+        const auto operand=[&](int direction) {
+            QRect box;
+            for (int j=i+direction;j>=0 && j<parts.size();j+=direction) {
+                const auto p=parts[j];
+                if (p.bottom()<sign.top()-(arrow ? .6 : .3)*h || p.top()>sign.bottom()+.3*h) continue;
+                if (sign.contains(p)) continue; // detached piece of the centre bar
+                const auto edge=box.isEmpty() ? sign : box;
+                const int gap=direction<0 ? edge.left()-p.right()-1 : p.left()-edge.right()-1;
+                if (box.isEmpty() && gap<.20*sign.height()) return QRect{};
+                if (gap>(box.isEmpty() ? 1.1*h : (arrow ? .40 : .34)*h)) break;
+                box |= p;
+                if (box.width()>4*h || box.height()>2*h) return QRect{};
+            }
+            if (box.height()<.48*h || !box.intersects(QRect(box.left(),sign.top(),box.width(),sign.height())))
+                return QRect{};
+            return box;
+        };
+        const auto left=operand(-1), right=operand(1);
+        if (left.isEmpty() || right.isEmpty()) continue;
+        const auto box=left|sign|right;
+        // A lowercase e can pass the shape test in some typefaces. Never
+        // carve a relation out of a clear word, a price or a reference.
+        static const QRegularExpression prose(R"(\p{L}\p{Ll}{2})");
+        static const QRegularExpression currency(R"([§@€£$])");
+        bool covered=false, blocked=false;
+        for (int j=0;j<words.size();++j) {
+            const auto &w=words[j];
+            if (!w.bounds.intersects(box)) continue;
+            covered=true;
+            if (w.reviewed || w.geometryInferred || w.layoutBlock || w.text!=w.originalText ||
+                !w.latexText.isEmpty() || !w.alternative.text.isEmpty() ||
+                (w.confidence>=85 && prose.match(w.text).hasMatch()) ||
+                (!arrow && w.bounds.intersects(sign) && w.text.contains(currency) && !possibleMathSymbol(words,j)) ||
+                w.bounds.left()<box.left()-.25*h || w.bounds.right()>box.right()+.25*h) {
+                blocked=true;
+                break;
+            }
+        }
+        if (!covered || blocked) continue;
+        const int pad=std::clamp(h/9,1,4);
+        result.append(box.adjusted(-pad,-pad,pad,pad)&gray.rect());
+    }
+    return result;
+}
+
 // Only the candidate geometry uses the split words and inserted plus
 // signs. The original page words remain unchanged during recognition.
 QSet<int> prepareOperands(const QImage &gray, const Line &line, QVector<OcrWord> &words)
@@ -556,7 +631,7 @@ QVector<Token> classifyOperands(const QImage &gray, const Line &line, QVector<Oc
         static const QRegularExpression call(R"(^\p{L}\([\p{L}\d]{2,6}\)$)");
         const bool repeatedCall=w.confidence>=0 && w.confidence<35 && i+2<words.size() &&
             words[i+1].text=="=" && call.match(w.text).hasMatch() && words[i+2].text.startsWith(w.text.left(2));
-        static const QString operators=QStringLiteral("+=−±<>≤≥");
+        static const QString operators=QStringLiteral("+=−±<>≤≥≠∈∉→∂∫");
         const bool before=i>0 && !words[i-1].text.isEmpty() && operators.contains(words[i-1].text.back()) &&
             w.bounds.left()-words[i-1].bounds.right()-1<=1.25*line.height;
         const bool after=i+1<words.size() && !words[i+1].text.isEmpty() && operators.contains(words[i+1].text.front()) &&
@@ -591,6 +666,38 @@ QVector<Token> classifyOperands(const QImage &gray, const Line &line, QVector<Oc
             }
         }
         auto token=classify(gray,w,line,repeatedCall,before,after,beforeGroup,norm);
+        // A phi often appears as a cent sign in a separate word box.
+        // Only consider it as the head of a nearby function call.
+        const bool suspect=possibleMathSymbol(words,i);
+        if (!suspect && w.text.size()==1 && QStringLiteral("§@£€$").contains(w.text)) {
+            tokens.append(Token{});
+            continue;
+        }
+        if (suspect || (w.text==u'¢' && beforeGroup && !w.reviewed &&
+                w.text==w.originalText && !w.geometryInferred && w.alternative.text.isEmpty())) {
+            // Inside a sum, a call or a delimited group the damaged mark
+            // can be an operand. Between two variables it can be a sign.
+            if (w.text.size()<=7 && w.bounds.width()<=5*line.height) {
+                token.operand=true;
+                // The function name can have its own word box, e.g.
+                // a capital phi transcribed as @ just before "(x)".
+                static const QRegularExpression argument(R"(^\([\p{L}§@£€$][₀-₉\d]*\))");
+                static const QRegularExpression multiple(R"(^\(\d[\p{L}\d]\))");
+                const bool function=beforeGroup && w.text.size()==1 && w.confidence>=0 && w.confidence<85 &&
+                    words[i+1].bounds.left()-w.bounds.right()<=.6*line.height &&
+                    (argument.match(words[i+1].text).hasMatch() ||
+                     (w.text==u'¢' && multiple.match(words[i+1].text).hasMatch()));
+                if (function) token.call=true;
+                if (before || after || function) token.op=false;
+                if (w.text.size()==1 && !before && !after && !function && i && i+1<words.size()) {
+                    static const QRegularExpression term(R"(^\p{L}[\d,;₀-₉]*[.,]?$)");
+                    if (term.match(words[i-1].text).hasMatch() && term.match(words[i+1].text).hasMatch())
+                        token.op=true;
+                }
+                if (before || after || function || w.text.contains('(') || w.text.contains('='))
+                    token.seed=true;
+            }
+        }
         if (!token.operand && before && w.text.endsWith('+') && w.text.size()<=5 &&
             w.confidence>=0 && w.confidence<75 && i+1<words.size() && words[i+1].text.contains('='))
             token.operand=token.seed=token.op=token.endsOp=true;
@@ -621,8 +728,52 @@ QVector<Token> classifyOperands(const QImage &gray, const Line &line, QVector<Oc
     return tokens;
 }
 
-void linkExpressions(const Line &line, const QVector<OcrWord> &words, QVector<Token> &tokens)
+void linkExpressions(const QImage &gray, const Line &line, QVector<OcrWord> &words, QVector<Token> &tokens)
 {
+    // The text reader may split a product into a function name, a
+    // parenthesized factor and a short run of garbled Greek letters.
+    // Keep the run only when the spacing and OCR evidence both agree.
+    static const QRegularExpression trig(R"(^[+−—-]?(?:arc)?(?:sin|cos|tan|cot)[?²³]?$)");
+    static const QRegularExpression factor(R"(^\([\p{L}\d]+[+−-][\p{L}\d]+\)$)");
+    static const QRegularExpression product(R"(^(?=[\p{L}\d]*[A-Zα-ω\d])[\p{L}\d]{2,4}[,.;:]?$)");
+    for (int i=0;i+1<words.size();++i) {
+        if (!trig.match(words[i].text).hasMatch()) continue;
+        // A text model that knows Greek can be very sure of θπ while
+        // missing the fraction immediately before it. It may also put
+        // the whole argument inside the box for the function name.
+        const auto &name=words[i];
+        const auto &next=words[i+1];
+        const bool nested=i+2<words.size() && next.text.size()==1 && next.text[0].isDigit() &&
+            next.bounds.height()>1.5*next.bounds.width() && next.bounds.left()>name.bounds.left()+line.height &&
+            next.bounds.right()<words[i+2].bounds.left() && name.bounds.contains(next.bounds.center()) &&
+            name.bounds.contains(words[i+2].bounds.center()) && greekTrigProduct(name.text,words[i+2].text);
+        const int end=i+1+int(nested || (i+2<words.size() && factor.match(next.text).hasMatch()));
+        const auto &tail=words[end];
+        const bool greek=nested || (end==i+1 && greekTrigProduct(name.text,tail.text));
+        if (tail.confidence<0 || (tail.confidence>=70 && !greek) || tail.bounds.width()>3.5*line.height) continue;
+        if (!product.match(tail.text).hasMatch() &&
+            (end!=i+1 || damagedTrigFunction(words[i].text+tail.text).isEmpty() ||
+             !thetaProductInk(gray,line,tail.bounds))) continue;
+        bool valid=true;
+        for (int j=i;j<=end;++j) {
+            const auto &word=words[j];
+            if (word.reviewed || word.geometryInferred || word.layoutBlock || word.text!=word.originalText ||
+                !word.alternative.text.isEmpty() || !word.latexText.isEmpty() ||
+                (j>i && word.bounds.left()-words[j-1].bounds.right()>.85*line.height)) valid=false;
+        }
+        if (!valid) continue;
+        if (nested) {
+            // Separate the boxes on this line's working copy only.
+            // Keep the entire argument's ink, including the fraction.
+            words[i+1].bounds&=name.bounds;
+            words[i].bounds.setRight(next.bounds.left()-1);
+        }
+        for (int j=i;j<=end;++j) {
+            tokens[j].operand=true;
+            tokens[j].linked |= j<end;
+        }
+        tokens[i].seed=true;
+    }
     // An isolated lower-case pair is often prose. An operand in a complete
     // sum or delimited expression has stronger evidence from its neighbors.
     for (const auto [first,last] : inlineExpressions(words)) {
@@ -631,7 +782,7 @@ void linkExpressions(const Line &line, const QVector<OcrWord> &words, QVector<To
             const auto &s=words[i].text;
             t.operand=true;
             t.seed |= i==first;
-            t.linked=i<last;
+            t.linked |= i<last;
             if (!t.norm) t.depth=s.count('(')+s.count('[')+s.count('{')-s.count(')')-s.count(']')-s.count('}');
         }
     }
@@ -680,7 +831,16 @@ bool FormulaLine::includeNext(int first, int last, int depth, bool &seed) const
         (overrun || left.text.endsWith('>') || left.text.endsWith('<') || (depth>0 && b.depth<0));
     const bool overlap=((depth>0 && left.text.endsWith(',')) || functionArg || overlapsOperand) &&
         right.bounds.right()>left.bounds.right() && gap>=-(overlapsOperand ? 2.2 : 1.5)*h;
-    if (gap>2.6*h || (gap<-.6*h && !overlap) ||
+    // A native call can own the full width of f(n)=0 while the sign
+    // and target also have their own boxes. Cutting at either smaller
+    // box would give the reader a fragment of the printed operator.
+    const bool nested=gap<-.6*h && gap>=-3*h && left.text.endsWith(')') &&
+        (right.text=="=" || right.text==u'→') && last+2<words.size() &&
+        tokens[last+2].operand && right.bounds.left()>left.bounds.left()+h &&
+        left.bounds.contains(right.bounds.center()) &&
+        left.bounds.contains(words[last+2].bounds.center()) &&
+        words[last+2].bounds.left()>right.bounds.center().x();
+    if (gap>2.6*h || (gap<-.6*h && !overlap && !nested) ||
         std::abs(left.bounds.center().y()-right.bounds.center().y())>.68*h) return false;
     // A spaced parenthesized condition following a complete pair
     // has its own reading, e.g. (X-A,Y-B) (i=1,2).
@@ -775,9 +935,10 @@ QVector<QRegion> lineWindows(const QImage &gray, QVector<OcrWord> words, int hei
     const auto line=measureLine(gray,words,height);
     if (line.glyphs.isEmpty()) return {};
     auto result=damagedEquations(gray,line,words);
+    result+=relationWindows(gray,line,words);
     const auto afterPrefix=prepareOperands(gray,line,words);
     auto tokens=classifyOperands(gray,line,words,raised);
-    linkExpressions(line,words,tokens);
+    linkExpressions(gray,line,words,tokens);
     const FormulaLine context{gray,line,words,tokens,afterPrefix};
     for (int first=0;first<words.size();++first) {
         if (!tokens[first].operand) continue;
@@ -805,7 +966,8 @@ QVector<QRegion> lineWindows(const QImage &gray, QVector<OcrWord> words, int hei
         // A stray closing bracket in the middle can mean that the window
         // started after an opening delimiter or swallowed a neighboring term.
         if (depth<0 && text.contains(']') && !text.contains('[') && !text.endsWith(']')) continue;
-        if (!tokens[first].script && !comparison && !std::ranges::any_of(text,[](QChar c){return c.isLetter();}) &&
+        if (!tokens[first].script && !comparison && !(tokens[first].call && words[first].text==u'¢') &&
+            !std::ranges::any_of(text,[](QChar c){return c.isLetter();}) &&
             !text.contains('=') && !text.contains('+') && !text.contains(QChar(0x2211)) &&
             !(text.contains("...") && text.count(',')>=2)) continue;
         if (first==last && ((text.size()<2 && !text.front().isLetter() && !tokens[first].script) ||
@@ -890,15 +1052,38 @@ QVector<QRegion> pageFormulaWindows(const QImage &image, const QVector<OcrWord> 
     return result;
 }
 
-void reservePageFormulas(QVector<ImageRegion> &blocks, const QVector<QRegion> &windows)
+static bool coversInlineHint(const QImage &gray, const ImageRegion &hint, const QRegion &shape)
 {
-    for (auto shape : windows) {
+    // A previous layout pass can leave a mixed hint around just the
+    // fraction in a product. Reading it as a second paragraph duplicates
+    // that ink and prevents the larger expression from being checked.
+    const auto &b=hint.bounds;
+    if (!hint.autoDetected || hint.notText || hint.content!="mixed" || hint.detectedLabel!="inline_formula" ||
+        !hint.roleOverride.isEmpty() || !hint.language.isEmpty() || !hint.parts.isEmpty() ||
+        gray.format()!=QImage::Format_Grayscale8 || !gray.rect().contains(b) ||
+        shape.boundingRect().width()<b.width()+.5*b.height()) return false;
+    const auto ink=inkBox(gray,b);
+    if (ink.isEmpty() || !(QRegion(ink)-shape).isEmpty()) return false;
+    for (const auto &part : shape-b)
+        if (inkBox(gray,part).width()>=.25*b.height()) return true;
+    return false;
+}
+
+QVector<int> reservePageFormulas(QVector<ImageRegion> &blocks, const QVector<QRegion> &windows,
+                                 const QImage &gray)
+{
+    QVector<int> reserved;
+    for (const auto &shape : windows) {
         if (blocks.size()>=1000) break;
-        int parent=-1;
+        int parent=-1, hint=-1;
         bool blocked=false;
         for (int i=0;i<blocks.size();++i) {
             const auto &r=blocks[i];
             if (!r.bounds.intersects(shape.boundingRect()) || !r.shape().intersects(shape)) continue;
+            if (hint<0 && coversInlineHint(gray,r,shape)) {
+                hint=i;
+                continue;
+            }
             if (r.notText || !(r.content=="mixed" || (r.autoDetected && r.content=="text" && r.layoutRole().isEmpty())) ||
                 !(shape-r.shape()).isEmpty() || parent>=0 || r.bounds==shape.boundingRect()) {
                 blocked=true;
@@ -907,8 +1092,12 @@ void reservePageFormulas(QVector<ImageRegion> &blocks, const QVector<QRegion> &w
             parent=i;
         }
         if (blocked || shape.isEmpty()) continue;
+        // The parent contains the entire new shape, which in turn contains
+        // all the ink from the hint. Its blank padding can extend past the
+        // paragraph by a pixel when the fraction ends the last line.
+        if (hint>=0 && (parent<0 || !blocks[parent].autoDetected)) continue;
         ImageRegion child;
-        child.id=QUuid::createUuid().toString(QUuid::WithoutBraces);
+        child.id=hint>=0 ? blocks[hint].id : QUuid::createUuid().toString(QUuid::WithoutBraces);
         child.content="math";
         child.autoDetected=true;
         child.detectedLabel="inline_formula_scan";
@@ -917,7 +1106,10 @@ void reservePageFormulas(QVector<ImageRegion> &blocks, const QVector<QRegion> &w
             blocks[parent].content="mixed";
             child.language=blocks[parent].language;
         }
-        blocks.append(child);
+        if (hint>=0) blocks[hint]=child;
+        else blocks.append(child);
+        reserved.append(hint>=0 ? hint : int(blocks.size()-1));
     }
+    return reserved;
 }
 }

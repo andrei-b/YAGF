@@ -1,6 +1,7 @@
 #include "pageformulaink.h"
 
 #include "formulagrowth.h"
+#include "formulatext.h"
 #include "pageformulas.h"
 
 #include <QRegularExpression>
@@ -21,6 +22,31 @@ bool simpleDifferential(const QString &text)
 {
     static const QRegularExpression change(R"(^[AΔd][xyz][,;.]?$)");
     return change.match(text).hasMatch();
+}
+
+// Test a single connected component. A horizontal rule has no wings,
+// a comparison sign has no shaft and a left arrow has its wings reversed.
+bool rightArrowInk(const QImage &gray, QRect component)
+{
+    const int w=component.width(), h=component.height();
+    if (w<12 || h<5 || w<1.8*h || w>6*h || gray.format()!=QImage::Format_Grayscale8 ||
+        !gray.rect().contains(component)) return false;
+    bool upper=false, lower=false, shaft=false;
+    for (int y=0;y<h;++y) {
+        const auto *row=gray.constScanLine(component.top()+y)+component.left();
+        const bool edge=y<.22*h || y+1>.78*h;
+        int count=0;
+        for (int x=0;x<w;++x) {
+            if (row[x]>=165) continue;
+            ++count;
+            if (!edge) continue;
+            if (x<.34*w || x>.88*w) return false;
+            if (y<h/2) upper=true;
+            else lower=true;
+        }
+        if (!edge && count>=.72*w) shaft=true;
+    }
+    return shaft && upper && lower;
 }
 
 // Italic i,j can be transcribed as an opening brace, comma and slash.
@@ -261,6 +287,173 @@ bool completeIndexedTerm(const Line &line, const OcrWord &word, bool inList)
 bool equalsSign(const Line &line, QRect area, const QImage &gray)
 {
     return !printedEquals(line.glyphs,area,line.height,gray).isEmpty();
+}
+
+// These marks often appear in OCR in place of Greek letters, script
+// capitals and relations. They invite a visual check, never a fixed
+// substitution. Exclude ordinary currency, addresses and references.
+bool possibleMathSymbol(const QVector<OcrWord> &words, int index, bool checkRound)
+{
+    if (index<0 || index>=words.size()) return false;
+    const auto &word=words[index];
+    const auto &s=word.text;
+    static const QRegularExpression suspect(R"([§@€£$])");
+    if (s.isEmpty() || s.size()>16 || word.reviewed || word.layoutBlock ||
+        word.geometryInferred || s!=word.originalText || !word.alternative.text.isEmpty() ||
+        !word.latexText.isEmpty() || !core::mathTextSpans(s).isEmpty()) return false;
+    if (checkRound && (s=="6" || s=="0" || s=="O")) {
+        // Only a lone glyph in running text, never a number in a list
+        // or a digit beside an operator. Check the actual crossbar below.
+        if (index==0 || index+1>=words.size()) return false;
+        for (int j : {index-1,index+1}) {
+            const auto &other=words[j];
+            if (other.block!=word.block || other.paragraph!=word.paragraph || other.line!=word.line ||
+                other.text.size()<2 || !other.text[0].isLetter() || !other.text[1].isLetter()) return false;
+        }
+        return true;
+    }
+    if (!s.contains(suspect)) return false;
+    static const QRegularExpression prose(
+        R"(\s|://|\p{L}{4}|[\p{L}\d._%+-]@[\p{L}\d]|^@[\p{L}\d_]|[§€£$][+-]?[.,]?\d|\d[€£$]|§§)");
+    if (s.contains(prose)) return false;
+    if (s.indexOf(suspect)==0 && (s.size()==1 || QStringLiteral(",.;:").contains(s[1]))) {
+        static const QRegularExpression section(R"(^(?:[IVXLCDM]+|[A-Z])\b)");
+        static const QRegularExpression amount(R"(^[+-]?[.,]?\d[\d.,]*$)");
+        for (int j : {index-1,index+1}) {
+            if (j<0 || j>=words.size()) continue;
+            const auto &other=words[j];
+            if (word.block!=other.block || word.paragraph!=other.paragraph || word.line!=other.line) continue;
+            const auto &t=other.text;
+            if (t.isEmpty()) continue;
+            // A preceding expression such as i-1 or x2 can end in a
+            // digit. Only a separate number is evidence of a price.
+            if (j>index ? t.front().isDigit() : amount.match(t).hasMatch()) return false;
+            if (s.front()=='@' && t.contains('.')) return false;
+            if (j>index && s.front()==QChar(0x00a7) && section.match(t).hasMatch()) return false;
+            if (j<index && t.compare("i.",Qt::CaseInsensitive)==0) return false;
+        }
+    }
+    return true;
+}
+
+// A round digit has no straight crossbar between two enclosed spaces.
+// Only send a possible theta to the reader when both spaces, both
+// sides and an unbroken central bar are visible in the original ink.
+static bool barredOval(const QImage &gray, const QRect &box)
+{
+    const int w=box.width(), h=box.height();
+    if (h<14 || w<.38*h || w>.90*h) return false;
+    int upper=0, lower=0, bar=0;
+    for (int y=0;y<h;++y) {
+        const auto *row=gray.constScanLine(box.top()+y)+box.left();
+        int runs=0, ink=0;
+        for (int x=0;x<w;++x) {
+            if (row[x]>=165) continue;
+            ++ink;
+            if (!x || row[x-1]>=165) ++runs;
+        }
+        if (runs==2 && ink>=.20*w && ink<=.82*w) {
+            if (y<.42*h) ++upper;
+            if (y>.58*h) ++lower;
+        }
+        if (runs==1 && ink>=.80*w && y>=.39*h && y<=.61*h) ++bar;
+    }
+    return upper>=.15*h && lower>=.15*h && bar>=.04*h && bar<=.18*h;
+}
+
+// A trig function and its short product may occupy one or two word
+// boxes. An address or a price alone must never trigger this check.
+QString damagedTrigFunction(const QString &text)
+{
+    static const QRegularExpression product(
+        R"(^((?:arc)?(?:sin|cos|tan|cot))\p{L}?[§@€£$][\p{L}\d]{0,2}\p{L}[.,;:]?$)");
+    return product.match(text).captured(1);
+}
+
+bool greekTrigProduct(const QString &name, const QString &product)
+{
+    static const QRegularExpression trig(R"(^(?:arc)?(?:sin|cos|tan|cot)$)");
+    static const QRegularExpression argument(R"(^(?=[A-Za-zα-ω]*[α-ω])[A-Za-zα-ω]{2,4}[,.;:]?$)");
+    return trig.match(name).hasMatch() && argument.match(product).hasMatch();
+}
+
+bool thetaProductInk(const QImage &gray, const Line &line, const QRect &box)
+{
+    if (gray.format()!=QImage::Format_Grayscale8 || box.height()<14) return false;
+    for (const auto &g : line.glyphs) {
+        if (box.contains(g.center()) && g.height()>=.60*box.height() &&
+            g.left()-box.left()>=.40*g.height() && box.right()-g.right()>=.35*g.height() &&
+            gray.rect().contains(g) && barredOval(gray,g)) return true;
+    }
+    return false;
+}
+
+// Never infer a character position in a joined or damaged word. For an
+// isolated mark the native box may cover only the middle of the stroke.
+// Follow that component out to the paper, keeping punctuation separate.
+QRect suspectGlyph(const QImage &gray, const OcrWord &word)
+{
+    const auto &s=word.text;
+    static const QRegularExpression single(R"(^[([]?[§@£€$][)\]]?[,.;:]?$)");
+    static const QRegularExpression call(R"(^(?:\p{L}\([§@£€$]\)|[§@£€$]\(\p{L}\))[,.;]?$)");
+    static const QRegularExpression sign(R"([§@£€$])");
+    const auto box=word.bounds;
+    const bool round=s=="6" || s=="0" || s=="O";
+    if ((!round && !single.match(s).hasMatch() && !call.match(s).hasMatch()) || !word.inlineScripts().empty() ||
+        gray.format()!=QImage::Format_Grayscale8 ||
+        !gray.rect().contains(box) || box.height()<9 || box.height()>240 || box.width()>6*box.height())
+        return {};
+    const int pad=std::clamp(box.height()*2/3,6,64);
+    const auto search=box.adjusted(-pad,-pad,pad,pad)&gray.rect();
+    QVector<QRect> parts;
+    for (const auto &b : inkComponents(gray,search)) {
+        const auto covered=b&box;
+        if (covered.isEmpty() || b.width()*b.height()<5) continue;
+        if (covered.width()<.18*b.width() || covered.height()<.35*b.height()) continue;
+        parts.append(b);
+    }
+    if (parts.size()!=s.size()) return {};
+    std::ranges::sort(parts,{},&QRect::left);
+    const int pos=round ? 0 : s.indexOf(sign);
+    const auto b=parts[pos];
+    if (!search.adjusted(1,1,-1,-1).contains(b) || b.height()<9 || b.width()<5 ||
+        b.height()<.40*box.height() || b.width()>2.2*b.height() ||
+        (pos && parts[pos-1].right()>=b.left()) ||
+        (pos+1<parts.size() && parts[pos+1].left()<=b.right())) return {};
+    if (round && !barredOval(gray,b)) return {};
+    return b;
+}
+
+// The open side of ∈ has three horizontal bands. A euro has two
+// crossbars. When searching all the ink on a line, also require a curved
+// left edge and open spaces between the bars to exclude E, B and e.
+bool membershipInk(const QImage &gray, QRect box, bool requireArc)
+{
+    box=inkBox(gray,box);
+    const int w=box.width(), h=box.height();
+    if (w<7 || h<9 || w<.55*h || w>1.3*h) return false;
+    for (int threshold : {145,195}) {
+        QVector<int> bands;
+        int last=-2, spine=0, open=0;
+        int upper=0, lower=0;
+        for (int y=0;y<h;++y) {
+            const auto *row=gray.constScanLine(box.top()+y)+box.left();
+            const int left=std::find_if(row,row+w,[&](uchar c){return c<threshold;})-row;
+            if (left<=w/3) ++spine;
+            const int start=w/2;
+            const int count=std::count_if(row+start,row+w,[&](uchar c){return c<threshold;});
+            if (!count) ++open;
+            if (count<.55*(w-start)) continue;
+            if (y>last+1) bands.append(y);
+            if (y<.16*h) upper=std::max(upper,left);
+            if (y>=.80*h) lower=std::max(lower,left);
+            last=y;
+        }
+        if (requireArc && (open<.30*h || std::min(upper,lower)<.14*w || upper+lower<.45*w)) continue;
+        if (spine>=.65*h && bands.size()==3 && bands[0]<.2*h &&
+            bands[1]>=.32*h && bands[1]<=.6*h && bands[2]>=.73*h) return true;
+    }
+    return false;
 }
 
 // A slashed equals sign can be transcribed as #, ¥ or a narrow 4.

@@ -191,6 +191,11 @@ bool completeFallbackExpression(const QString &latex, int components, int words)
     QString surface=visibleOperators(unstyled).remove('~');
     static const QRegularExpression prose(R"(^(?:\p{L}\.){2}(?=.)|·{4,}|(?:^|·)lim[.,;:]*$)");
     if (surface.contains(prose)) return false;
+    // Text glued to variables can give the fallback two clauses in one
+    // crop. A full stop and a new capital between two relations mark the
+    // sentence boundary even when the words were wrapped in \mathrm.
+    static const QRegularExpression sentence(R"([=<>][^=<>]*\.[A-Z][^=<>]*[=<>])");
+    if (latex.contains("\\mathrm{") && surface.contains(sentence)) return false;
     while (!surface.isEmpty() && QStringLiteral(".,;:").contains(surface.back())) surface.chop(1);
     if (surface.isEmpty() || surface.contains(reference) || (!surface.contains(math) && !unstyled.contains(formulaCommand)) ||
         (binary+QStringLiteral("=+*/.,;:^_")).contains(surface.front()) ||

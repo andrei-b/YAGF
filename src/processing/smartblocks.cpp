@@ -904,6 +904,7 @@ static std::expected<core::OcrPage, OcrError> recognizeBlocks(const QImage &imag
                             word.text = word.originalText = prior->text;
                             word.scripts = prior->scripts;
                             word.confidence = prior->confidence;
+                            word.formulaConfidence = prior->formulaConfidence;
                         }
                         word.atOcrCropEdge = core::touchesOcrCropEdge(word,crop);
                         word.id = QUuid::createUuid().toString(QUuid::WithoutBraces);
@@ -1189,14 +1190,11 @@ static std::expected<core::OcrPage, OcrError> recognizeBlocks(const QImage &imag
         windows+=equations.inlineWindows(primary);
         windows.removeIf([&](const auto &w){return scanExclusions->intersects(w);});
         if (stop.stop_requested()) return std::unexpected(OcrError{{},true});
-        const int first=regions.size();
-        reservePageFormulas(regions,windows);
-        // Reservation only appends children or disjoint new blocks. No
-        // existing formula changes ownership or needs a second request.
-        if (regions.size()>first) {
+        const auto reserved=reservePageFormulas(regions,windows,gray);
+        if (!reserved.isEmpty()) {
             page.imageRegions=regions;
             QPainter mask(&uncovered);
-            for (int i=first;i<regions.size();++i) {
+            for (int i : reserved) {
                 if (core::nestedFormula(regions[i],regions)) generated.insert(i);
                 for (auto part : regions[i].shape()) mask.fillRect(part,Qt::white);
             }
@@ -1746,6 +1744,7 @@ static std::expected<core::OcrPage, OcrError> recognizeBlocks(const QImage &imag
             word.originalText = word.text;
             word.readingEngine = formulas->words[i].readingEngine;
             word.confidence = formulas->words[i].confidence;
+            word.formulaConfidence = formulas->words[i].formulaConfidence;
             word.geometryInferred = formulas->words[i].geometryInferred;
             word.sourceBoxes = formulas->words[i].sourceBoxes;
             readIsolatedSymbol(word,symbolEvidence,image,settings,types[word.block-1] == "mixed",formulas->recognitionHistory);
@@ -2009,7 +2008,11 @@ std::expected<core::OcrPage, OcrError> recognizeSmartBlocks(const QImage &image,
         auto outlines = regions;
         for (const auto &r : result->imageRegions) {
             auto saved = std::ranges::find(outlines,r.id,&core::ImageRegion::id);
-            if (saved != outlines.end()) saved->content = r.content;
+            if (saved != outlines.end()) {
+                if (isScannedFormula(r) && saved->autoDetected && saved->detectedLabel=="inline_formula" &&
+                    saved->content=="mixed") *saved=r;
+                else saved->content = r.content;
+            }
             else if (outlines.size() < 1000 && !std::ranges::any_of(regions,[&](const auto &old){
                 if (isScannedFormula(r) && core::containsFormula(old,r)) return false;
                 return ink.shapeConflicts(old.shape(),r.shape());

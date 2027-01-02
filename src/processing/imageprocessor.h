@@ -25,6 +25,8 @@ public:
     static std::expected<core::CoordinatePipeline, QString> coordinatePipeline(
         QSize sourceSize, const core::PreprocessSettings &settings, int pdfDpi = 0);
     [[nodiscard]] static QImage normalizedTextPilot(const QImage &pilot);
+    // Keep the original pixel coordinates for single-line OCR and script boxes.
+    [[nodiscard]] static QImage descreenTextLine(const QImage &line);
     [[nodiscard]] static std::optional<double> estimateBendPercent(const QImage &upright);
     // Estimate ink/paper separation from confident word boxes on the same pilot image.
     [[nodiscard]] static int estimateInkThreshold(const QImage &pilot, const QVector<QRect> &words);

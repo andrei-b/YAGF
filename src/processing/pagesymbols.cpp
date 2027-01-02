@@ -2,6 +2,7 @@
 #include "scriptanalysis.h"
 #include "inlinemathreader.h"
 #include "formulagrowth.h"
+#include "pageformulaink.h"
 #include "formulatext.h"
 
 #include <QRegularExpression>
@@ -38,10 +39,12 @@ bool betweenOperands(const core::OcrPage &page, int i, bool membership=false)
             // A set-builder expression may end in a brace or a misread
             // single symbol. A following amount is never a set name.
             static const QRegularExpression setEnd(R"(^\p{L}\}[\.,;]?$)");
+            static const QRegularExpression setStart(
+                R"(^(?:[\[({/][\p{L}\d]|[A-Z][A-Z]?['"*,;.^₀-₉]|[\p{L}]\()[^\s]{0,8}$)");
             static const QRegularExpression symbol(R"(^\d[,;]$)");
             if (!membership) return false;
             if (j>i) {
-                if (!setEnd.match(other.text).hasMatch() &&
+                if (!setEnd.match(other.text).hasMatch() && !setStart.match(other.text).hasMatch() &&
                     !(symbol.match(other.text).hasMatch() && i>=2 &&
                       page.words[i-2].text.compare("element",Qt::CaseInsensitive)==0)) return false;
             } else if (!setEnd.match(page.words[i+1].text).hasMatch()) return false;
@@ -52,46 +55,35 @@ bool betweenOperands(const core::OcrPage &page, int i, bool membership=false)
     return true;
 }
 
-// On the open side of ∈ there are three bands, with one at mid-height.
-// A euro has two crossbars, and a solid or broken blob lacks the left arc.
-bool membershipInk(const QImage &gray, QRect box)
-{
-    box=inkBox(gray,box);
-    const int w=box.width(), h=box.height();
-    if (w<7 || h<9 || w<.55*h || w>1.3*h) return false;
-    for (int threshold : {145,195}) {
-        QVector<int> bands;
-        int last=-2, spine=0;
-        for (int y=0;y<h;++y) {
-            const auto *row=gray.constScanLine(box.top()+y)+box.left();
-            if (std::any_of(row,row+w/3+1,[&](uchar c){return c<threshold;})) ++spine;
-            const int start=w/2;
-            if (std::count_if(row+start,row+w,[&](uchar c){return c<threshold;})<.6*(w-start)) continue;
-            if (y>last+1) bands.append(y);
-            last=y;
-        }
-        if (spine>=.65*h && bands.size()==3 && bands[0]<.2*h &&
-            bands[1]>=.32*h && bands[1]<=.6*h && bands[2]>=.73*h) return true;
-    }
-    return false;
-}
-
 void checkMembership(const core::OcrPage &page, int i, OcrWord &word, const QImage &gray)
 {
     const int pos=word.text.indexOf(QChar(0x20ac));
     if (pos<0 || !word.scripts.isEmpty()) return;
     auto box=word.bounds;
+    bool splitOperand=false;
     if (word.text.size()==1) {
-        if (!betweenOperands(page,i,true)) return;
+        if (!membershipContext(page,i)) return;
     } else {
-        static const QRegularExpression compact(R"(^\p{L}€\p{L}[.,;]?$)");
+        static const QRegularExpression compact(R"(^\p{L}?€(?:\p{L}|[A-Z]{2})?['"!]?[.,;]?$)");
         if (!compact.match(word.text).hasMatch()) return;
+        // A space may be missing on just one side of the relation.
+        // The opposite operand must still be close, on this line.
+        const bool left=pos>0, right=pos+1<word.text.size() && word.text[pos+1].isLetter();
+        if (!left && !right) return;
+        if (!left || !right) {
+            const int j=left ? i+1 : i-1;
+            if (j<0 || j>=page.words.size()) return;
+            const auto &other=page.words[j];
+            const int gap=left ? other.bounds.left()-box.right() : box.left()-other.bounds.right();
+            if (!sameLine(word,other) || !mathOperand(other) || gap<0 || gap>2*box.height()) return;
+            splitOperand=true;
+        }
         auto parts=inkComponents(gray,box);
         if (parts.size()!=word.text.size()) return;
         std::ranges::sort(parts,{},&QRect::left);
         box=parts[pos];
     }
-    if (membershipInk(gray,box)) {
+    if (pageink::membershipInk(gray,box,splitOperand)) {
         word.text[pos]=QChar(0x2208);
         word.originalText=word.text;
     }
@@ -1205,6 +1197,12 @@ bool suspiciousRelation(const core::OcrPage &page, int index)
     const auto &text = page.words[index].text;
     return text.size()==1 && text.front().category()==QChar::Symbol_Currency &&
         betweenOperands(page,index);
+}
+
+bool membershipContext(const core::OcrPage &page, int index)
+{
+    return index>=0 && index<page.words.size() && page.words[index].text.size()==1 &&
+        betweenOperands(page,index,true);
 }
 
 bool keepNativePower(const QImage &gray, const OcrWord &word, const OcrWord &formula)

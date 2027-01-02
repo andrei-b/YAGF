@@ -21,13 +21,15 @@ public:
     static bool useUniMERNet();
     QJsonObject lastStructuredOutput() const override { return structuredOutput; }
     bool supportsCropMasks() const { return inlineOnly; }
+    bool supportsSymbolCheck() const { return inlineOnly; }
     bool supportsDisplayScan() const { return fastImr && !inlineOnly; }
     // With warnings, individual failed crops are omitted so the caller can
     // retain native text there. Without warnings, any crop failure is an error.
     std::expected<core::OcrPage, OcrError> recognizeBoxes(
         const QImage &image, const OcrOptions &options, std::stop_token stop, const QList<QRect> &boxes,
         QStringList *warnings = nullptr, int timeBudgetMs = 300000,
-        const QHash<QRect,QRegion> &masks = {}, Pass pass = Pass::Full);
+        const QHash<QRect,QRegion> &masks = {}, Pass pass = Pass::Full,
+        const QSet<int> &symbolCrops = {});
     std::expected<RecognitionResult, OcrError> recognizeResult(
         const QImage &image, const OcrOptions &options, std::stop_token stop) override;
 private:

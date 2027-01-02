@@ -15,6 +15,239 @@ class PageFormulasTests : public QObject, private test::ScanFixture {
     QTemporaryDir temporary;
 
 private slots:
+    void membershipSurvivesJoinedOrMissingOcrTokens()
+    {
+        const auto source=reading({word(1,1,{8,10,38,20},"ze"),
+                                   word(1,1,{54,10,14,20},"A")},{104,40});
+        auto image=scan(source);
+        QPainter ink(&image);
+        ink.fillRect(22,10,24,20,Qt::white);
+        // The middle bar joins a curved edge. The native "ze" box
+        // covers both the z and the complete printed relation.
+        ink.fillRect(30,18,2,8,Qt::black);
+        for (int y : {15,25}) ink.fillRect(31,y,3,4,Qt::black);
+        for (int y : {14,28}) ink.fillRect(34,y,12,2,Qt::black);
+        ink.fillRect(30,21,16,2,Qt::black);
+        ink.end();
+        const auto windows=processing::pageFormulaWindows(image,source.words);
+        QCOMPARE(windows.size(),1);
+        QVERIFY(windows[0].contains(QPoint(15,18)) && windows[0].contains(QPoint(60,18)));
+        QCOMPARE(source.words[0].text,"ze");
+        auto reviewed=source.words;
+        reviewed[0].reviewed=true;
+        QVERIFY(processing::pageFormulaWindows(image,reviewed).isEmpty());
+        // A lowercase e in prose and a blurred currency sign can also
+        // have three bands. The surrounding text must still make sense.
+        auto prose=word(1,1,{8,10,60,20},"per");
+        prose.confidence=96;
+        QVERIFY(processing::pageFormulaWindows(image,{prose}).isEmpty());
+        auto amount=word(1,1,{54,10,14,20},"2");
+        auto price=word(1,1,{30,14,16,16},"€");
+        auto item=word(1,1,{8,10,14,20},"A");
+        QVERIFY(processing::pageFormulaWindows(image,{item,price,amount}).isEmpty());
+        // A capital E (flat spine) or a currency symbol (extra bar)
+        // between two words is insufficient evidence.
+        ink.begin(&image);
+        ink.fillRect(30,18,16,1,Qt::black);
+        ink.end();
+        QVERIFY(processing::pageFormulaWindows(image,source.words).isEmpty());
+        ink.begin(&image);
+        ink.fillRect(30,14,4,16,Qt::black);
+        ink.fillRect(34,18,12,1,Qt::white);
+        ink.end();
+        QVERIFY(processing::pageFormulaWindows(image,source.words).isEmpty());
+    }
+
+    void suspectFunctionIncludesItsArgument()
+    {
+        auto name=word(1,1,{8,10,20,20},"@");
+        name.confidence=48;
+        auto page=reading({name,word(1,1,{35,9,38,23},"(x)"),word(1,1,{79,10,32,20},"=0")},{120,42});
+        auto gray=scan(page).convertToFormat(QImage::Format_Grayscale8);
+        auto windows=processing::pageFormulaWindows(gray,page.words);
+        QVERIFY(std::ranges::any_of(windows,[](const QRegion &crop) {
+            return crop.contains(QPoint(15,18)) && crop.contains(QPoint(58,18)) && crop.contains(QPoint(86,18));
+        }));
+        page.words[0].text=page.words[0].originalText="¢";
+        windows=processing::pageFormulaWindows(gray,page.words);
+        QVERIFY(std::ranges::any_of(windows,[](const QRegion &crop) {
+            return crop.contains(QPoint(15,18)) && crop.contains(QPoint(58,18));
+        }));
+        page.words.removeLast();
+        page.words[1].text=page.words[1].originalText="(24),";
+        windows=processing::pageFormulaWindows(gray,page.words);
+        QCOMPARE(windows.size(),1);
+        QVERIFY(windows[0].contains(QPoint(15,18)) && windows[0].contains(QPoint(58,18)));
+        page.words[0].reviewed=true;
+        windows=processing::pageFormulaWindows(gray,page.words);
+        QVERIFY(std::ranges::none_of(windows,[](const QRegion &crop){return crop.contains(QPoint(15,18));}));
+    }
+
+    void printedArrowCanExplainAGarbledComparison()
+    {
+        auto native=word(1,1,{4,5,84,26},"&*+>0");
+        native.confidence=24;
+        auto answer=word(1,1,{2,3,88,30},R"(\xi^{1-s}\to0)");
+        answer.readingEngine="fastimr";
+        const auto accepted=[&](const QImage &image) {
+            return processing::plausiblePageFormula({native},{0},answer,image);
+        };
+        QImage gray(100,40,QImage::Format_Grayscale8);
+        gray.fill(Qt::white);
+        QPainter ink(&gray);
+        ink.fillRect(4,5,9,26,Qt::black);
+        ink.fillRect(75,6,13,20,Qt::black);
+        ink.fillRect(42,17,26,2,Qt::black);
+        ink.end();
+        QVERIFY(!accepted(gray)); // A minus on its own.
+        ink.begin(&gray);
+        ink.setPen(QPen(Qt::black,2));
+        ink.drawLine(56,13,67,18);
+        ink.drawLine(56,22,67,18);
+        ink.end();
+        QVERIFY(accepted(gray));
+        auto comparison=word(1,1,{53,10,35,20},">0");
+        comparison.confidence=48;
+        const auto operand=word(1,1,{4,5,33,26},"(n)");
+        auto pair=answer;
+        pair.text=R"((n)\to0)";
+        QVERIFY(processing::plausiblePageFormula({operand,comparison},{0,1},pair,gray));
+        comparison.text="−0";
+        QVERIFY(processing::plausiblePageFormula({operand,comparison},{0,1},pair,gray));
+        comparison.text="-0";
+        QVERIFY(processing::plausiblePageFormula({operand,comparison},{0,1},pair,gray));
+        comparison.text=">0";
+        comparison.bounds.setLeft(69); // The arrow belongs to a different token.
+        QVERIFY(!processing::plausiblePageFormula({operand,comparison},{0,1},pair,gray));
+        const auto sign=word(1,1,{50,10,14,20},"→");
+        const auto target=word(1,1,{75,6,13,20},"0");
+        auto joined=word(1,1,{4,5,84,26},"(n)→");
+        QVERIFY(processing::plausiblePageFormula({joined,sign,target},{0,1,2},pair,gray));
+        joined.bounds.setRight(48);
+        QVERIFY(!processing::plausiblePageFormula({joined,sign,target},{0,1,2},pair,gray));
+        answer.readingEngine="rapid-latex-ocr";
+        QVERIFY(!accepted(gray));
+        answer.readingEngine="fastimr-book";
+        answer.confidence=85;
+        QVERIFY(!accepted(gray));
+        answer.confidence=95;
+        native.text="x+y>0";
+        QVERIFY(!accepted(gray)); // An independent plus must survive.
+        native.text="x>0";
+        ink.begin(&gray);
+        ink.fillRect(40,14,17,8,Qt::white);
+        ink.end();
+        QVERIFY(!accepted(gray)); // Genuine inequality, no shaft.
+        native.text="x-0";
+        answer.text=R"(x\to0)";
+        QVERIFY(!accepted(gray));
+        native.text="x>0";
+        answer.text="x>0";
+        QVERIFY(accepted(gray));
+    }
+
+    void scriptNotationRequiresOneDisplacedGlyphAndUnchangedOperands()
+    {
+        QImage gray(117,64,QImage::Format_Grayscale8);
+        gray.fill(Qt::white);
+        QPainter ink(&gray);
+        ink.fillRect(6,16,20,24,Qt::black);
+        ink.fillRect(31,8,14,18,Qt::black);
+        ink.fillRect(57,21,26,3,Qt::black);
+        ink.fillRect(57,30,26,3,Qt::black);
+        ink.fillRect(92,16,18,24,Qt::black);
+        ink.end();
+        auto native=word(1,1,{6,8,104,32},"x^(a)=n");
+        native.confidence=64;
+        auto answer=word(1,1,{3,5,111,38},"x^{q}=n");
+        answer.readingEngine="fastimr";
+        answer.confidence=99;
+        const auto accepted=[&] {
+            return processing::plausiblePageFormula({native},{0},answer,gray);
+        };
+        QVERIFY(accepted());
+        for (auto changed : {"x_{q}=n","x^{q}=m","y^{q}=n","x^{q}","x^{qr}=n","xq=n"}) {
+            answer.text=changed;
+            QVERIFY(!accepted());
+        }
+        answer.text="x^{q}=n";
+        native.reviewed=true;
+        QVERIFY(!accepted());
+        native.reviewed=false;
+        native.originalText="x^(z)=n";
+        QVERIFY(!accepted());
+        native.originalText=native.text;
+        answer.confidence=80;
+        QVERIFY(!accepted());
+        answer.confidence=99;
+        ink.begin(&gray);
+        ink.fillRect(27,6,2,23,Qt::black);
+        ink.fillRect(48,6,2,23,Qt::black);
+        ink.end();
+        QVERIFY(!accepted()); // Real parentheses around a printed exponent.
+        ink.begin(&gray);
+        ink.fillRect(26,5,30,46,Qt::white);
+        ink.fillRect(31,22,14,18,Qt::black);
+        ink.end();
+        QVERIFY(!accepted()); // A baseline letter cannot be an exponent.
+        native.text=native.originalText="T_(o)";
+        answer.text="T_{a}";
+        native.bounds=answer.bounds={4,8,44,45};
+        QVERIFY(!accepted());
+        ink.begin(&gray);
+        ink.fillRect(31,22,14,18,Qt::white);
+        ink.fillRect(31,30,14,18,Qt::black);
+        ink.end();
+        QVERIFY(accepted());
+    }
+
+    void nestedOperatorBoxesKeepTheCompleteCall()
+    {
+        for (const auto &sign : {QStringLiteral("="),QStringLiteral("→")}) {
+            const auto page=reading({word(1,1,{7,11,101,25},"ϕ(n)"),
+                                     word(1,1,{65,11,15,25},sign),
+                                     word(1,1,{89,11,19,25},"0.")},{149,50});
+            const auto windows=processing::pageFormulaWindows(scan(page),page.words);
+            QCOMPARE(windows.size(),1);
+            QVERIFY(windows[0].contains(QPoint(10,23)));
+            QVERIFY(windows[0].contains(QPoint(68,23)));
+            QVERIFY(windows[0].contains(QPoint(98,23)));
+        }
+    }
+
+    void arrowAndTargetMissingFromNativeBoxes()
+    {
+        auto base=word(1,1,{50,12,24,26},"a");
+        base.confidence=39;
+        const auto page=reading({word(1,1,{3,13,35,20},"then"),base,
+                                 word(1,1,{140,13,18,20},"as")},{166,52});
+        auto gray=scan(page).convertToFormat(QImage::Format_Grayscale8);
+        QPainter ink(&gray);
+        ink.fillRect(85,25,26,2,Qt::black);
+        ink.fillRect(117,13,13,20,Qt::black);
+        ink.end();
+        const auto full=[&] {
+            const auto areas=processing::pageFormulaWindows(gray,page.words);
+            return std::ranges::any_of(areas,[](const QRegion &area){
+                return area.contains(QPoint(51,21)) && area.contains(QPoint(128,26)) &&
+                    !area.contains(QPoint(31,20)) && !area.contains(QPoint(142,20));
+            });
+        };
+        auto answer=word(1,1,{48,10,84,30},R"(\xi^{1-s}\to0)");
+        answer.readingEngine="fastimr-book";
+        QVERIFY(!full());
+        QVERIFY(!processing::plausiblePageFormula(page.words,{1},answer,gray));
+        ink.begin(&gray);
+        ink.setPen(QPen(Qt::black,2));
+        ink.drawLine(99,21,110,26);
+        ink.drawLine(99,30,110,26);
+        ink.end();
+        QVERIFY(full());
+        QVERIFY(processing::plausiblePageFormula(page.words,{1},answer,gray));
+        answer.confidence=79;
+        QVERIFY(!processing::plausiblePageFormula(page.words,{1},answer,gray));
+    }
+
     void formulaVerificationRequiresAUsableSourceSpan()
     {
         const auto answer=word(1,1,{10,10,90,25},"x=1");
@@ -207,6 +440,52 @@ print(json.dumps([{'box':[80,53,84,52],'mode':'expression','confidence':.97,'tex
         QCOMPARE(result.displays,processing::pageDisplayCandidates(gray,raw.words));
     }
 
+    void completeProductCanReplaceAnAutomaticMixedHintOnlyWithAllItsInk()
+    {
+        QImage gray(220,90,QImage::Format_Grayscale8);
+        gray.fill(Qt::white);
+        QPainter ink(&gray);
+        ink.fillRect(100,30,35,20,Qt::black);
+        ink.end();
+        const QRegion crop(QRect(55,25,90,30));
+        // The old hint extends one pixel past the bottom of its paragraph.
+        // Only blank padding may cross that boundary.
+        const core::ImageRegion parent{"paragraph",{5,5,205,54},{},false,"mixed",true,"text"};
+        const core::ImageRegion hint{"old",{95,20,45,40},{},false,"mixed",true,"inline_formula"};
+        QVector<core::ImageRegion> blocks{parent,hint};
+        // Whitespace alone is no reason to replace the previous hint.
+        QVERIFY(processing::reservePageFormulas(blocks,{crop},gray).isEmpty());
+        ink.begin(&gray);
+        ink.fillRect(60,30,30,20,Qt::black);
+        ink.end();
+        QCOMPARE(processing::reservePageFormulas(blocks,{crop},gray),QVector<int>({1}));
+        QCOMPARE(blocks.size(),2);
+        QCOMPARE(blocks[1].id,hint.id);
+        QCOMPARE(blocks[1].shape(),crop);
+        QVERIFY(processing::isScannedFormula(blocks[1]));
+        QVERIFY(processing::reservePageFormulas(blocks,{crop},gray).isEmpty());
+        for (int guard=0;guard<7;++guard) {
+            blocks={parent,hint};
+            if (guard==0) blocks[0].autoDetected=false;
+            if (guard==1) blocks[1].autoDetected=false;
+            if (guard==2) blocks[1].notText=true;
+            if (guard==3) blocks[1].roleOverride="caption";
+            if (guard==4) blocks[1].content="math";
+            if (guard==5) blocks[1].language="deu";
+            if (guard==6) blocks.append({"manual",{57,26,10,26},{},false,"math"});
+            QVERIFY(processing::reservePageFormulas(blocks,{crop},gray).isEmpty());
+            QCOMPARE(blocks[1].bounds,hint.bounds);
+        }
+        blocks={parent,hint};
+        gray.setPixelColor(105,59,Qt::black);
+        QVERIFY(processing::reservePageFormulas(blocks,{crop},gray).isEmpty());
+        QCOMPARE(blocks[1].bounds,hint.bounds);
+        gray.setPixelColor(105,59,Qt::white);
+        gray.setPixelColor(105,23,Qt::black);
+        QVERIFY(processing::reservePageFormulas(blocks,{crop},gray).isEmpty());
+        QCOMPARE(blocks[1].bounds,hint.bounds);
+    }
+
     void sourceWindowsRespectNeighboursAndManualBlocks()
     {
         processing::PageEquations scan;
@@ -321,6 +600,8 @@ print(json.dumps([{'box':[80,53,84,52],'mode':'expression','confidence':.97,'tex
             QVERIFY2(!valid(tex),tex);
         answer.text=R"({\textbf{a}}_{\theta})";
         QVERIFY(!processing::plausiblePageFallback(gray,answer,3));
+        answer.text=R"(\mathrm{unless}\cdot s=1.\mathrm{If}.s>1)";
+        QVERIFY(!processing::plausiblePageFallback(gray,answer,2));
         // A tight crop is fine until a cut crosses a stroke.
         ink.begin(&gray);
         ink.fillRect(29,34,1,16,Qt::black);
@@ -986,6 +1267,111 @@ print(json.dumps([{'box':[x,y,r-x,b-y],'mode':'inline-book','confidence':.99,'te
         QCOMPARE(spans.size(),1);
         for (int i=1;i<=3;++i) QVERIFY(spans[0].contains(raw.words[i].bounds.center()));
         QVERIFY(!spans[0].intersects(raw.words[5].bounds));
+    }
+
+    void pageScanKeepsDamagedProductsWithTheirFunction()
+    {
+        auto raw=reading({word(1,1,{6,20,45,20},"since"),word(1,1,{61,20,88,20},"sinnOéx."),
+                          word(1,1,{170,20,30,20},"sin"),word(1,1,{209,20,65,21},"(x+1)"),
+                          word(1,1,{283,20,26,20},"67"),word(1,1,{321,20,48,20},"costs")},{390,65});
+        for (auto &w : raw.words) w.confidence=25;
+        const auto image=scan(raw);
+        const auto spans=processing::pageFormulaWindows(image,raw.words);
+        QCOMPARE(spans.size(),2);
+        QVERIFY(spans[0].contains(raw.words[1].bounds.center()));
+        for (int i=2;i<=4;++i) QVERIFY(spans[1].contains(raw.words[i].bounds.center()));
+        QVERIFY(!spans[0].intersects(raw.words.first().bounds));
+        QVERIFY(!spans[1].intersects(raw.words.last().bounds));
+        raw.words[4].reviewed=true;
+        for (const auto &span : processing::pageFormulaWindows(image,raw.words))
+            QVERIFY(!span.intersects(raw.words[4].bounds));
+        raw.words[4].reviewed=false;
+        raw.words[4].text=raw.words[4].originalText="and";
+        for (const auto &span : processing::pageFormulaWindows(image,raw.words))
+            QVERIFY(!span.intersects(raw.words[4].bounds));
+    }
+
+    void suspectTrigProductNeedsTheCrossbarAndConfirmedFunction()
+    {
+        auto raw=reading({word(1,1,{5,20,45,20},"that"),word(1,1,{60,20,28,20},"sin"),
+                          word(1,1,{97,20,44,20},"n@m"),word(1,1,{152,20,43,20},"lies")},{210,64});
+        raw.words[2].confidence=12;
+        auto image=scan(raw).convertToFormat(QImage::Format_Grayscale8);
+        QPainter ink(&image);
+        ink.fillRect(108,20,22,20,Qt::white);
+        ink.fillRect(113,20,12,20,Qt::black);
+        ink.fillRect(115,22,8,16,Qt::white);
+        ink.end();
+        QVERIFY(processing::pageFormulaWindows(image,raw.words).isEmpty());
+        ink.begin(&image);
+        ink.fillRect(113,29,12,2,Qt::black);
+        ink.end();
+        const auto windows=processing::pageFormulaWindows(image,raw.words);
+        QCOMPARE(windows.size(),1);
+        const auto b=windows.first().boundingRect();
+        QVERIFY(b.contains(raw.words[1].bounds.center()) && b.contains(raw.words[2].bounds.center()));
+        QVERIFY(!b.intersects(raw.words[0].bounds) && !b.intersects(raw.words[3].bounds));
+        auto answer=word(1,1,b,R"(\sin n\theta\pi)");
+        answer.readingEngine="fastimr";
+        QVERIFY(processing::plausiblePageFormula(raw.words,{1,2},answer,image));
+        for (const auto *wrong : {R"(\sin n\pi)", R"(\cos n\theta\pi)"}) {
+            answer.text=wrong;
+            QVERIFY(!processing::plausiblePageFormula(raw.words,{1,2},answer,image));
+        }
+        raw.words[2].reviewed=true;
+        QVERIFY(processing::pageFormulaWindows(image,raw.words).isEmpty());
+        raw.words[2].reviewed=false;
+        raw.words[2].text=raw.words[2].originalText="n@m.net";
+        QVERIFY(processing::pageFormulaWindows(image,raw.words).isEmpty());
+        raw.words[1].bounds|=raw.words[2].bounds;
+        raw.words[1].confidence=35;
+        raw.words.removeAt(2);
+        raw.words[1].text=raw.words[1].originalText="cos$46m";
+        QCOMPARE(processing::pageFormulaWindows(image,raw.words).size(),1);
+        raw.words[1].text=raw.words[1].originalText="cos$46";
+        QVERIFY(processing::pageFormulaWindows(image,raw.words).isEmpty());
+    }
+
+    void greekProductKeepsItsFunctionAndRequiresInkForAnExtraFraction()
+    {
+        auto raw=reading({word(1,1,{4,35,43,20},"that"),word(1,1,{58,35,36,20},"cos"),
+                          word(1,1,{104,28,57,30},"θπ,"),word(1,1,{176,35,42,20},"then")},{230,90});
+        auto image=scan(raw).convertToFormat(QImage::Format_Grayscale8);
+        QPainter ink(&image);
+        ink.fillRect(104,28,21,30,Qt::white);
+        ink.fillRect(109,28,8,12,Qt::black);
+        ink.fillRect(106,42,14,2,Qt::black);
+        ink.fillRect(108,45,9,13,Qt::black);
+        ink.end();
+        const auto windows=processing::pageFormulaWindows(image,raw.words);
+        QCOMPARE(windows.size(),1);
+        const auto box=windows[0].boundingRect();
+        QVERIFY(box.contains(raw.words[1].bounds.center()) && box.contains(raw.words[2].bounds.center()));
+        QVERIFY(!box.intersects(raw.words[0].bounds) && !box.intersects(raw.words[3].bounds));
+        auto answer=word(1,1,box,R"(\cos\frac{1}{2}\theta\pi,)");
+        answer.readingEngine="fastimr";
+        QVERIFY(processing::plausiblePageFormula(raw.words,{1,2},answer,image));
+        for (const auto *wrong : {R"(\sin\theta\pi,)", R"(\cos\theta,)", R"(\cos\theta\pi)"}) {
+            auto candidate=answer;
+            candidate.text=wrong;
+            QVERIFY(!processing::plausiblePageFormula(raw.words,{1,2},candidate,image));
+        }
+        // The text reader sometimes also reports the entire product
+        // inside the function box, with the fraction as a stray digit.
+        raw.words[1].bounds|=raw.words[2].bounds;
+        raw.words[2].bounds.setLeft(125);
+        raw.words.insert(2,word(1,1,{107,26,13,35},"3"));
+        const auto nested=processing::pageFormulaWindows(image,raw.words);
+        QCOMPARE(nested.size(),1);
+        for (int i=1;i<=3;++i) QVERIFY(nested[0].contains(raw.words[i].bounds.center()));
+        QVERIFY(processing::plausiblePageFormula(raw.words,{1,2,3},answer,image));
+        ink.begin(&image);
+        ink.fillRect(106,42,14,2,Qt::white);
+        ink.end();
+        QVERIFY(!processing::plausiblePageFormula(raw.words,{1,2,3},answer,image));
+        raw.words[2].reviewed=true;
+        for (const auto &w : processing::pageFormulaWindows(image,raw.words))
+            QVERIFY(!w.intersects(raw.words[2].bounds));
     }
 
     void pageScanKeepsBothTermsOfATrigonometricSum()
